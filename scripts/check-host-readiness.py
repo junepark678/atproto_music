@@ -270,7 +270,7 @@ def check_host(
     return checks, paths
 
 
-def main(argv=None, *, observations=None, path_exists=Path.exists, stat=os.stat, statvfs=os.statvfs):
+def main(argv=None, *, observations=None, stat=os.stat, statvfs=os.statvfs):
     parser = argparse.ArgumentParser(
         description="Read-only candidate atmusic host observations; not readiness certification."
     )
@@ -283,12 +283,19 @@ def main(argv=None, *, observations=None, path_exists=Path.exists, stat=os.stat,
     if args.release_bytes is not None or args.state_bytes is not None:
         total = (args.release_bytes or 0) + (args.state_bytes or 0) + RESERVE
         existing = []
-        for p in (paths[1], paths[5]):
-            while not path_exists(p) and p != p.parent:
-                p = p.parent
-            existing.append(p)
+        devices = set()
         try:
-            devices = {stat(p).st_dev for p in existing}
+            # Path.exists() can hide permission errors. Only skip missing paths.
+            for destination in (paths[1], paths[5]):
+                for p in (destination, *destination.parents):
+                    try:
+                        devices.add(stat(p).st_dev)
+                    except FileNotFoundError:
+                        if p == p.parent:
+                            raise
+                        continue
+                    existing.append(p)
+                    break
             if len(devices) == 1:
                 v = statvfs(existing[0])
                 free = v.f_bavail * v.f_frsize

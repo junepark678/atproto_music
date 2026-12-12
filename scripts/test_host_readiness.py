@@ -26,6 +26,7 @@ class HostReadinessTests(unittest.TestCase):
         path_tools=None,
         node_exists=True,
         pidfd_raise=False,
+        environ=None,
     ):
         calls = []
 
@@ -74,7 +75,7 @@ class HostReadinessTests(unittest.TestCase):
             proc=Path("/fake/proc"),
             reader=reader,
             home=Path("/candidate"),
-            environ={},
+            environ=environ or {},
             pidfd_check=pidfd,
         )
         return checks, paths, calls
@@ -183,6 +184,31 @@ class HostReadinessTests(unittest.TestCase):
         )
         self.assertTrue(any(n == "prospective paths" and s == "FAIL" for n, s, _ in checks))
 
+    def test_empty_xdg_settings_use_installer_defaults(self):
+        _, paths, _ = self.fixture(environ={"XDG_CONFIG_HOME": "", "XDG_STATE_HOME": ""})
+        self.assertIn(Path("/candidate/.config/atmusic/atmusic.env"), paths)
+        self.assertIn(Path("/candidate/.local/state/atmusic/atmusic.db"), paths)
+
+    def test_unreadable_ancestor_preserves_report_and_warns_about_disk(self):
+        checks, paths, _ = self.fixture(absent=False)
+
+        def inaccessible(path):
+            if path == paths[1]:
+                raise FileNotFoundError()
+            raise PermissionError("cannot inspect parent")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = hostcheck.main(
+                ["--release-bytes", "1"],
+                observations=lambda: (checks, paths),
+                stat=inaccessible,
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("WARN prospective paths", out.getvalue())
+        self.assertIn("WARN combined disk estimate", out.getvalue())
+        self.assertIn("cannot inspect parent", out.getvalue())
+
     def test_cli_rejects_negative_estimates(self):
         out = io.StringIO()
         with contextlib.redirect_stderr(out), self.assertRaises(SystemExit) as e:
@@ -201,9 +227,10 @@ class HostReadinessTests(unittest.TestCase):
             Path("/state/imports"),
             Path("/state/revocations"),
         ]
-        exists = lambda p: p in (Path("/release"), Path("/state"))
 
         def stat(p):
+            if p not in (Path("/release"), Path("/state")):
+                raise FileNotFoundError()
             return type("S", (), {"st_dev": 1})()
 
         def statvfs(p):
@@ -214,7 +241,6 @@ class HostReadinessTests(unittest.TestCase):
             code = hostcheck.main(
                 ["--release-bytes", "1", "--state-bytes", "2"],
                 observations=lambda: ([], paths),
-                path_exists=exists,
                 stat=stat,
                 statvfs=statvfs,
             )
@@ -233,15 +259,18 @@ class HostReadinessTests(unittest.TestCase):
             Path("/state/imports"),
             Path("/state/revocations"),
         ]
-        exists = lambda p: p in (Path("/release"), Path("/state"))
-        stat = lambda p: type("S", (), {"st_dev": 1 if str(p) == "/release" else 2})()
+
+        def stat(p):
+            if p not in (Path("/release"), Path("/state")):
+                raise FileNotFoundError()
+            return type("S", (), {"st_dev": 1 if str(p) == "/release" else 2})()
+
         statvfs = lambda p: type("V", (), {"f_bavail": hostcheck.RESERVE + 10, "f_frsize": 1})()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = hostcheck.main(
                 ["--release-bytes", "5", "--state-bytes", "6"],
                 observations=lambda: ([], paths),
-                path_exists=exists,
                 stat=stat,
                 statvfs=statvfs,
             )
