@@ -20,9 +20,8 @@ Deployment values: the public origin `https://music.214510.xyz` (so the OAuth `c
 - `loginctl enable-linger` for your user, so the user manager (and atmusic) starts at boot without a login. It is allowed for yourself without authentication on this host (polkit `set-self-linger`).
 - A way for public traffic to reach the port: [exposure.md](exposure.md) (Cloudflare Tunnel recommended).
 
-For a prospective host move, start with the read-only [host move plan](host-move.md).
-It includes the single candidate-host observation command; its output is not a
-readiness certification and does not change the current deployment NO-GO gates.
+To try another machine while the desktop keeps running, follow the
+[host check and rehearsal guide](host-move.md).
 
 ## First install
 
