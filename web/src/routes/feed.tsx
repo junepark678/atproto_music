@@ -67,15 +67,8 @@ export default function Feed() {
   return (
     <section aria-labelledby="page-title">
       <header class="feed-masthead">
-        <div>
-          <p class="eyebrow">AT MUSIC · LISTENING</p>
-          <h1 id="page-title">Your listening, in time.</h1>
-        </div>
-        {session !== null && state.canPublish.value ? (
-          <a class="button button-primary" href="/scrobble">
-            Add scrobble
-          </a>
-        ) : null}
+        <span class="masthead-record" aria-hidden="true" />
+        <h1 id="page-title">Feed</h1>
       </header>
       {session !== null ? (
         <>

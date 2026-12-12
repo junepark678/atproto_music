@@ -59,62 +59,56 @@ export function ScrobbleText({
 }) {
   const durationSeconds = scrobble.durationSeconds ?? scrobble.musicbrainz?.durationSeconds;
   return (
-    <div class="scrobble-copy">
-      <span class="track">
-        <MusicBrainzLink
-          kind="recording"
-          mbid={isMbid(scrobble.recordingMbid) ? scrobble.recordingMbid : scrobble.musicbrainz?.recordingMbid}
-        >
-          {scrobble.track}
-        </MusicBrainzLink>
-      </span>
-      {' by '}
-      <span class="artist">
-        <MusicBrainzLink
-          kind="artist"
-          mbid={unambiguousMbid(scrobble.artistMbids) ?? unambiguousMbid(scrobble.musicbrainz?.artistMbids)}
-        >
-          {scrobble.artist}
-        </MusicBrainzLink>
-      </span>
-      {scrobble.album !== undefined || scrobble.musicbrainz?.releaseTitle !== undefined ? (
-        <>
-          {' from '}
-          {scrobble.album !== undefined ? (
-            <span class="album">
+    <div class="scrobble-row">
+      <div class="scrobble-time">
+        <time dateTime={scrobble.listenedAt}>{formatLocalTime(scrobble.listenedAt)}</time>
+      </div>
+      <div class="scrobble-copy">
+        <span class="track">
+          <MusicBrainzLink
+            kind="recording"
+            mbid={isMbid(scrobble.recordingMbid) ? scrobble.recordingMbid : scrobble.musicbrainz?.recordingMbid}
+          >
+            {scrobble.track}
+          </MusicBrainzLink>
+        </span>
+        <span class="scrobble-artist">
+          <span class="visually-hidden">by </span>
+          <span class="artist">
+            <MusicBrainzLink
+              kind="artist"
+              mbid={unambiguousMbid(scrobble.artistMbids) ?? unambiguousMbid(scrobble.musicbrainz?.artistMbids)}
+            >
+              {scrobble.artist}
+            </MusicBrainzLink>
+          </span>
+        </span>
+        {scrobble.album !== undefined || scrobble.musicbrainz?.releaseTitle !== undefined ? (
+          <span class={scrobble.album === undefined ? 'album album-muted' : 'album'}>
+            <span class="visually-hidden">from </span>
+            {scrobble.album !== undefined ? (
               <MusicBrainzLink
                 kind="release"
                 mbid={isMbid(scrobble.releaseMbid) ? scrobble.releaseMbid : scrobble.musicbrainz?.releaseMbid}
               >
                 {scrobble.album}
               </MusicBrainzLink>
-            </span>
-          ) : (
-            <span class="album album-muted" title="From MusicBrainz">
-              <MusicBrainzLink kind="release" mbid={scrobble.musicbrainz?.releaseMbid}>
-                {scrobble.musicbrainz?.releaseTitle}
-              </MusicBrainzLink>
-            </span>
-          )}
-        </>
-      ) : null}{' '}
-      <span class="scrobble-meta">
-        <time dateTime={scrobble.listenedAt}>{formatLocalTime(scrobble.listenedAt)}</time>
-        {durationSeconds !== undefined ? (
-          <>
-            {' · '}
-            {formatDuration(durationSeconds)}
-          </>
+            ) : (
+              <span title="From MusicBrainz">
+                <MusicBrainzLink kind="release" mbid={scrobble.musicbrainz?.releaseMbid}>
+                  {scrobble.musicbrainz?.releaseTitle}
+                </MusicBrainzLink>
+              </span>
+            )}
+          </span>
         ) : null}
         {showActor ? (
-          <>
-            {' · '}
-            <a href={`/u/${scrobble.did}`} class="actor">
-              {scrobble.handle ? `@${scrobble.handle}` : 'Unknown account'}
-            </a>
-          </>
+          <a href={`/u/${scrobble.did}`} class="actor">
+            {scrobble.handle ? `@${scrobble.handle}` : 'Unknown account'}
+          </a>
         ) : null}
-      </span>
+      </div>
+      {durationSeconds !== undefined ? <span class="scrobble-duration">{formatDuration(durationSeconds)}</span> : null}
     </div>
   );
 }
