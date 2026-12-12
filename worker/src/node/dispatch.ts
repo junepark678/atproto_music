@@ -57,18 +57,11 @@ import {
 } from '../http/routes';
 import type { RequestCtx, RouteDef } from '../http/types';
 import type { StaticAssets } from './static-assets';
+import { isInternalPath, isRootHandshake, isRouterPath, ROUTER_EXACT_PATHS, ROUTER_PREFIXES } from '@atmusic/core/host-routing';
 
 /** Prefixes the route table always answers (ADR 0005 §3.7). */
-export const ROUTER_PREFIXES: readonly string[] = Object.freeze([
-  '/api/',
-  '/health/',
-  '/oauth/',
-  '/2.0/',
-  '/1/',
-  '/audioscrobbler/',
-]);
+export { ROUTER_PREFIXES, ROUTER_EXACT_PATHS, isRouterPath, isRootHandshake };
 /** Exact paths the route table answers besides the prefixes (`/2.0` without the slash, §7.1). */
-export const ROUTER_EXACT_PATHS: readonly string[] = Object.freeze(['/2.0']);
 
 /** Labels of the request log for answers no route gave. */
 export const LOG_ROUTE = {
@@ -103,19 +96,6 @@ export interface DispatcherOptions {
 export type Dispatcher = (request: Request, info: DispatchInfo) => Promise<Response>;
 
 /** Whether `pathname` (still percent-encoded) belongs to the route table. */
-export function isRouterPath(pathname: string): boolean {
-  return ROUTER_EXACT_PATHS.includes(pathname) || ROUTER_PREFIXES.some((prefix) => pathname.startsWith(prefix));
-}
-
-/** `GET /?hs=true` (or HEAD): an Audioscrobbler 1.2 handshake sent to the root (ADR §7.10). */
-export function isRootHandshake(method: string, url: URL): boolean {
-  return (method === 'GET' || method === 'HEAD') && url.pathname === '/' && url.searchParams.get('hs') === 'true';
-}
-
-function isInternalPath(pathname: string): boolean {
-  return pathname === '/internal' || pathname.startsWith('/internal/');
-}
-
 function isLastfmPath(pathname: string): boolean {
   return pathname === '/2.0' || pathname === '/2.0/';
 }
