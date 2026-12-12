@@ -40,6 +40,13 @@
 // `(unlisted)`.
 
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
+import {
+  isInternalPath,
+  isRootHandshake,
+  isRouterPath,
+  ROUTER_EXACT_PATHS,
+  ROUTER_PREFIXES,
+} from '@atmusic/core/host-routing';
 import type { Logger } from '../do/contracts';
 import { errorResponse } from '../http/error';
 import { newRequestId } from '../http/request-id';
@@ -57,10 +64,9 @@ import {
 } from '../http/routes';
 import type { RequestCtx, RouteDef } from '../http/types';
 import type { StaticAssets } from './static-assets';
-import { isInternalPath, isRootHandshake, isRouterPath, ROUTER_EXACT_PATHS, ROUTER_PREFIXES } from '@atmusic/core/host-routing';
 
 /** Prefixes the route table always answers (ADR 0005 §3.7). */
-export { ROUTER_PREFIXES, ROUTER_EXACT_PATHS, isRouterPath, isRootHandshake };
+export { isRootHandshake, isRouterPath, ROUTER_EXACT_PATHS, ROUTER_PREFIXES };
 /** Exact paths the route table answers besides the prefixes (`/2.0` without the slash, §7.1). */
 
 /** Labels of the request log for answers no route gave. */
