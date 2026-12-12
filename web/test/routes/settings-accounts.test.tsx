@@ -210,6 +210,64 @@ it('starts a history import and shows its progress state', async () => {
   render(null, root);
 });
 
+it('pauses hidden import polling and catches up once when the tab becomes visible', async () => {
+  let hidden = true;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  let reads = 0;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'https://music.test').pathname;
+    if (path === '/api/v1/imports') {
+      reads += 1;
+      return Response.json({ items: [] });
+    }
+    if (path === '/api/v1/auth/session') return Response.json(session);
+    throw new Error(`unexpected request GET ${path}`);
+  });
+  const root = mount(SettingsImports);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(reads).toBe(0);
+  hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await vi.waitFor(() => expect(reads).toBe(1));
+  render(null, root);
+  delete (document as { hidden?: boolean }).hidden;
+});
+
+it('ignores a late import list response after the signed-in owner changes', async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'https://music.test').pathname;
+    if (path === '/api/v1/imports') {
+      reads += 1;
+      return reads === 1 ? pending : Response.json({ items: [] });
+    }
+    throw new Error(`unexpected request GET ${path}`);
+  });
+  const state = createAppState();
+  setSession(state, session);
+  const root = document.createElement('div');
+  const draw = () =>
+    render(
+      <AppStateContext.Provider value={state}>
+        <SettingsImports />
+      </AppStateContext.Provider>,
+      root,
+    );
+  draw();
+  await vi.waitFor(() => expect(reads).toBe(1));
+  setSession(state, { ...session, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' });
+  draw();
+  await vi.waitFor(() => expect(reads).toBe(2));
+  release(Response.json({ items: [{ id: 'stale', source: 'lastfm_api', state: 'failed' }] }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(root.textContent).not.toContain('stale');
+  render(null, root);
+});
+
 it('reauth_required settings pages show account data without mutation forms', async () => {
   const reauth = { ...session, handle: null, status: 'reauth_required' as const };
   vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {

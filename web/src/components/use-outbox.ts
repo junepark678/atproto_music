@@ -78,36 +78,70 @@ export function useOutboxOps(
     if (outbox === null) return;
     let active = true;
     let generation = 0;
+    let refreshing = false;
+    let catchUpQueued = false;
     let stopTicker: (() => void) | null = null;
     const syncTicker = (rows: readonly OutboxOperation[]) => {
-      const wanted = liveRef.current(rows);
-      if (wanted && stopTicker === null) stopTicker = services.ticker.every(OUTBOX_REFRESH_MS, reload);
+      const wanted = liveRef.current(rows) && !document.hidden;
+      if (wanted && stopTicker === null) stopTicker = services.ticker.every(OUTBOX_REFRESH_MS, () => reload(true));
       if (!wanted && stopTicker !== null) {
         stopTicker();
         stopTicker = null;
       }
     };
-    function reload(): void {
+    const publishLocal = async (mine: number) => {
+      const rows = await outbox.list();
+      if (!active || mine !== generation) return rows;
+      setOps(rows);
+      syncTicker(rows);
+      return rows;
+    };
+    const reload = (remote: boolean): void => {
+      if (!active) return;
+      if (refreshing && remote) {
+        if (!document.hidden) catchUpQueued = true;
+        return;
+      }
+      if (!remote) {
+        void publishLocal(generation).catch(() => undefined);
+        return;
+      }
       const mine = ++generation;
-      outbox
-        ?.refresh()
-        .then(() => outbox.list())
-        .then(
-          (rows) => {
-            if (!active || mine !== generation) return;
-            setOps(rows);
-            syncTicker(rows);
-          },
-          () => undefined,
-        );
-    }
-    const unsubscribe = outbox.subscribe(reload);
-    reload();
+      refreshing = remote;
+      void (async () => {
+        try {
+          if (remote && !document.hidden) await outbox.refresh();
+          const rows = await publishLocal(mine);
+          if (remote) syncTicker(rows);
+        } catch {
+          // Keep the last locally available rows when the server is unavailable.
+        } finally {
+          if (remote) refreshing = false;
+          if (active && catchUpQueued && !document.hidden) {
+            catchUpQueued = false;
+            reload(true);
+          }
+        }
+      })();
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden) reload(true);
+      else if (stopTicker !== null) {
+        stopTicker();
+        stopTicker = null;
+      }
+    };
+    const unsubscribe = outbox.subscribe(() => reload(false));
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    reload(true);
     return () => {
       active = false;
+      generation += 1;
       unsubscribe();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       stopTicker?.();
       stopTicker = null;
+      catchUpQueued = false;
     };
   }, [outbox, services]);
 

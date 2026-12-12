@@ -18,22 +18,74 @@ export default function SettingsImports() {
   const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const refresh = async () => {
-    try {
-      setJobs((await listImports()).items);
-      setError(null);
-    } catch (e) {
-      setError(e);
+  const generation = useRef(0);
+  const refreshing = useRef(false);
+  const catchUp = useRef(false);
+  const refreshRef = useRef<(remote?: boolean, manual?: boolean) => Promise<void>>(() => Promise.resolve());
+  const refresh = (remote = true, manual = false) => {
+    const mine = generation.current;
+    if (!remote || (document.hidden && !manual)) return Promise.resolve();
+    if (refreshing.current) {
+      catchUp.current = true;
+      return Promise.resolve();
     }
+    refreshing.current = true;
+    return listImports()
+      .then(
+        ({ items }) => {
+          if (mine !== generation.current) return;
+          setJobs(items);
+          setError(null);
+        },
+        (e: unknown) => {
+          if (mine === generation.current) setError(e);
+        },
+      )
+      .finally(() => {
+        if (mine !== generation.current) return;
+        refreshing.current = false;
+        if (mine === generation.current && catchUp.current && !document.hidden) {
+          catchUp.current = false;
+          void refreshRef.current(true);
+        }
+      });
   };
+  refreshRef.current = refresh;
   useEffect(() => {
-    if (session) void refresh();
-  }, [session]);
+    generation.current += 1;
+    const mine = generation.current;
+    const onVisibility = () => {
+      if (!document.hidden) void refreshRef.current(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    if (session) refreshRef.current(true);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (generation.current === mine) {
+        generation.current += 1;
+        refreshing.current = false;
+      }
+      catchUp.current = false;
+    };
+  }, [session?.did, session?.status]);
   useEffect(() => {
     if (!session || !jobs?.some((job) => active(job) && job.state !== 'paused')) return;
-    const timer = window.setInterval(() => void refresh(), 2500);
-    return () => window.clearInterval(timer);
-  }, [session, jobs]);
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      timer = undefined;
+    };
+    const start = () => {
+      if (timer === undefined && !document.hidden) timer = window.setInterval(() => refreshRef.current(true), 2500);
+    };
+    const onVisibility = () => (document.hidden ? stop() : start());
+    start();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [session?.did, session?.status, jobs]);
   if (!session)
     return (
       <section aria-labelledby="page-title">
@@ -50,7 +102,7 @@ export default function SettingsImports() {
     setError(null);
     try {
       await fn();
-      await refresh();
+      await refreshRef.current(true, true);
     } catch (e) {
       setError(e);
     } finally {
@@ -71,7 +123,13 @@ export default function SettingsImports() {
       <h1 id="page-title">Import listening history</h1>
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing imports.</p>}
-      {error && <ErrorState title="Imports could not be updated." error={error} onRetry={() => void refresh()} />}
+      {error && (
+        <ErrorState
+          title="Imports could not be updated."
+          error={error}
+          onRetry={() => refreshRef.current(true, true)}
+        />
+      )}
       <section aria-labelledby="account-import-title">
         <h2 id="account-import-title">Import from an account</h2>
         {canManage ? (
