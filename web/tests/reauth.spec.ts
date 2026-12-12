@@ -1,11 +1,13 @@
 import { account, authorizeOnFixtureAs, readNetwork } from '../../scripts/e2e/dev-env';
+import { toLocalInput } from '../src/components/format';
 import { expect, test } from './fixtures';
 
 test('same-account OAuth reauthentication in a popup preserves the scrobble draft across the callback redirect', async ({
   page,
 }) => {
   test.setTimeout(90_000);
-  const alice = account(readNetwork(), 'alice');
+  const network = readNetwork();
+  const alice = account(network, 'alice');
   let refusedWrite = false;
   await page.route('**/api/v1/scrobbles', async (route) => {
     if (!refusedWrite && route.request().method() === 'POST') {
@@ -29,7 +31,9 @@ test('same-account OAuth reauthentication in a popup preserves the scrobble draf
   await page.goto('/scrobble');
   await page.getByLabel('Artist').fill('Draft Artist');
   await page.getByLabel('Track').fill('Draft Track');
-  await page.getByLabel('Listened at').fill(new Date(Date.now() - 60_000).toISOString().slice(0, 19));
+  const listenedAt = toLocalInput(network.fixtureNowMs - 60_000, 'UTC').slice(0, 16);
+  await page.getByLabel('Listened at').fill(listenedAt);
+  await expect(page.getByLabel('Listened at')).toHaveValue(listenedAt);
   await page.getByRole('button', { name: 'Publish scrobble' }).click();
   await expect(page.getByRole('alert')).toContainText('Your session has ended');
   await expect(page.locator('input[name="artist"]')).toHaveCount(0);
