@@ -28,7 +28,10 @@ describe('standalone Fetch static runtime artifact', () => {
       env(
         async (r) => {
           seen = r;
-          return Response.json({ ok: true }, { headers: { 'cdn-cache-control': 'public' } });
+          return Response.json(
+            { ok: true },
+            { headers: { 'cdn-cache-control': 'public', 'cloudflare-cdn-cache-control': 'public, max-age=3600' } },
+          );
         },
         async () => new Response('asset'),
       ),
@@ -39,6 +42,7 @@ describe('standalone Fetch static runtime artifact', () => {
     expect(seen?.headers.has('x-forwarded-for')).toBe(false);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(response.headers.has('cdn-cache-control')).toBe(false);
+    expect(response.headers.has('cloudflare-cdn-cache-control')).toBe(false);
   });
 
   it('dispatches every API prefix and root handshake, and leaves API misses out of SPA fallback', async () => {
@@ -139,10 +143,11 @@ describe('standalone Fetch static runtime artifact', () => {
     );
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('index');
-    expect(seen?.url).toBe('https://public.test/');
+    expect(seen?.url).toBe('https://public.test/index.html');
     expect([...(seen?.headers ?? [])].length).toBe(0);
     expect(response.headers.get('cache-control')).toBe('no-cache');
     expect(response.headers.has('cdn-cache-control')).toBe(false);
+    expect(response.headers.has('cloudflare-cdn-cache-control')).toBe(false);
     const head = await entry.fetch(
       new Request('https://public.test/', { method: 'HEAD' }),
       env(
@@ -195,6 +200,27 @@ describe('standalone Fetch static runtime artifact', () => {
     expect(calls).toBe(0);
   });
 
+  it('serves root and SPA paths from an exact file binding and isolates users', async () => {
+    const bindings = env(
+      async (r) => new Response(r.headers.get('cookie'), { headers: { 'cloudflare-cdn-cache-control': 'public' } }),
+      async (r) =>
+        new URL(r.url).pathname === '/index.html' ? new Response('exact index') : new Response(null, { status: 404 }),
+    );
+    for (const path of ['/', '/settings'])
+      expect(await (await entry.fetch(new Request(`https://public.test${path}`), bindings)).text()).toBe('exact index');
+    for (const cookie of ['user=a', 'user=b']) {
+      const response = await entry.fetch(new Request('https://public.test/api/me', { headers: { cookie } }), bindings);
+      expect(await response.text()).toBe(cookie);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.has('cloudflare-cdn-cache-control')).toBe(false);
+    }
+    const missing = await entry.fetch(new Request('https://public.test/api/me', { method: 'HEAD' }), {
+      ASSETS: bindings.ASSETS,
+    } as StaticEnvironment);
+    expect(missing.status).toBe(503);
+    expect(missing.body).toBeNull();
+  });
+
   it('returns generic no-store 503 if the trusted API binding fails', async () => {
     const response = await entry.fetch(
       new Request('https://public.test/oauth/callback'),
@@ -208,6 +234,7 @@ describe('standalone Fetch static runtime artifact', () => {
     expect(response.status).toBe(503);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(response.headers.has('cdn-cache-control')).toBe(false);
+    expect(response.headers.has('cloudflare-cdn-cache-control')).toBe(false);
     expect(await response.text()).not.toContain('secret');
   });
 });

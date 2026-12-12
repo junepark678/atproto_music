@@ -74,6 +74,7 @@ function noStore(response: Response, head = false): Response {
   const headers = new Headers(response.headers);
   headers.set('cache-control', 'no-store');
   headers.delete('cdn-cache-control');
+  headers.delete('cloudflare-cdn-cache-control');
   headers.delete('surrogate-control');
   if (head) {
     void response.body?.cancel().catch(() => undefined);
@@ -94,6 +95,7 @@ function staticResponse(response: Response, path: string, head: boolean): Respon
     if (new RegExp(`^${source}$`).test(path)) for (const [name, value] of rule.headers) headers.set(name, value);
   }
   headers.delete('cdn-cache-control');
+  headers.delete('cloudflare-cdn-cache-control');
   headers.delete('surrogate-control');
   if (head) void response.body?.cancel().catch(() => undefined);
   return new Response(head ? null : response.body, {
@@ -122,7 +124,7 @@ async function dispatch(request: Request, env: StaticEnvironment): Promise<Respo
   const path = safeWebPath(url.pathname);
   if (path === null || reserved(path) || !['GET', 'HEAD'].includes(request.method)) return missing();
   const key = path === '/' ? '/index.html' : path;
-  const assetPath = STATIC_FILES.has(key) ? path : isSpaWebPath(path) ? '/' : null;
+  const assetPath = STATIC_FILES.has(key) ? key : isSpaWebPath(path) ? '/index.html' : null;
   if (assetPath === null) return missing();
   try {
     const response = await env.ASSETS.fetch(assetRequest(request, assetPath));
@@ -130,7 +132,7 @@ async function dispatch(request: Request, env: StaticEnvironment): Promise<Respo
       await response.body?.cancel().catch(() => undefined);
       return missing();
     }
-    return staticResponse(response, assetPath, request.method === 'HEAD');
+    return staticResponse(response, assetPath === '/index.html' ? '/' : assetPath, request.method === 'HEAD');
   } catch {
     return missing();
   }
