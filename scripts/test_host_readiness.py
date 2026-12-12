@@ -18,6 +18,8 @@ class HostReadinessTests(unittest.TestCase):
         calls=[]
         def run(args, **kwargs):
             calls.append(args)
+            if args[0] == '/usr/bin/node':
+                self.assertEqual(kwargs['env'], {'PATH':'/usr/bin:/bin','LANG':'C','LC_ALL':'C'})
             if command: return command(args)
             if args[0]=='/usr/bin/node' and '-p' in args: return Result('26.12.0')
             if args[0]=='systemctl': return Result('261')
@@ -53,7 +55,7 @@ class HostReadinessTests(unittest.TestCase):
 
     def test_missing_tools_and_node_are_failures_and_python_pidfd_is_only_observation(self):
         checks,_,_=self.fixture(path_tools={'systemd-analyze':None,'node':None,'npm':None,'git':None},node_exists=False,pidfd_raise=True)
-        self.assertTrue(any(n=='PATH node' and s=='WARN' for n,s,_ in checks))
+        self.assertTrue(any(n=='PATH node' and s=='FAIL' for n,s,_ in checks))
         self.assertTrue(all(any(n==tool and s=='FAIL' for n,s,_ in checks) for tool in ('Node','git','npm')))
         self.assertTrue(any(n=='Python pidfd' and s=='WARN' for n,s,_ in checks))
 
@@ -75,6 +77,28 @@ class HostReadinessTests(unittest.TestCase):
         checks,_,_=self.fixture(command=command,absent=False,listener_files={'tcp':'h\n','tcp6':'h\n'})
         self.assertTrue(any(n=='Node' and s=='FAIL' for n,s,_ in checks))
         self.assertTrue(any(n=='prospective paths' and s=='WARN' for n,s,_ in checks))
+
+    def test_malformed_listener_tables_are_unknown(self):
+        for table in ('', 'header\nmalformed\n', 'sl local_address rem_address st\nmalformed\n'):
+            self.assertIsNone(hostcheck.listener_state(lambda p: table, Path('/fake')))
+
+    def test_deployment_artifacts_are_checked_with_lstat(self):
+        checks, paths, _ = self.fixture()
+        for suffix in ('atmusic.socket', 'atmusic-deploy.service', 'atmusic-deploy.timer',
+                       'secrets.json', 'atmusic.db-wal', 'atmusic.db-shm', 'atmusic.db-journal'):
+            self.assertTrue(any(p.name == suffix for p in paths), suffix)
+        observed = []
+        def occupied(path):
+            observed.append(path)
+            if path.name == 'atmusic.socket':
+                return object()
+            raise FileNotFoundError()
+        from unittest.mock import patch
+        with patch.object(hostcheck, 'check_host', wraps=hostcheck.check_host):
+            checks, _ = hostcheck.check_host(run=lambda *a, **k: Result('261'),
+                exists=lambda p: False, lstat=occupied, which=lambda n: None,
+                reader=lambda p: '', home=Path('/candidate'), environ={}, pidfd_check=lambda: None)
+        self.assertTrue(any(n == 'prospective paths' and s == 'FAIL' for n,s,_ in checks))
 
     def test_cli_rejects_negative_estimates(self):
         out=io.StringIO()

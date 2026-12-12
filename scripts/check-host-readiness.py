@@ -17,14 +17,26 @@ RESERVE = 2_147_483_648
 def listener_state(reader, proc):
     """Return True if a TCP listener covers 127.2.0.1:8888, False if clear."""
     try:
-        rows = []
         for name, ipv6 in (("net/tcp", False), ("net/tcp6", True)):
             content = reader(proc / name)
             if content is None:
                 raise OSError(f"{name} unavailable")
-            for row in content.splitlines()[1:]:
+            lines = content.splitlines()
+            if not lines or "local_address" not in lines[0] or "st" not in lines[0].split():
+                raise ValueError("invalid TCP table header")
+            for row in lines[1:]:
                 fields = row.split()
-                if len(fields) < 4 or fields[3] != "0A":
+                if len(fields) < 4:
+                    raise ValueError("invalid TCP table row")
+                address, port = fields[1].split(":")
+                if len(address) != (32 if ipv6 else 8) or len(port) != 4:
+                    raise ValueError("invalid TCP endpoint")
+                bytes.fromhex(address)
+                int(port, 16)
+                if len(fields[3]) != 2:
+                    raise ValueError("invalid TCP state")
+                int(fields[3], 16)
+                if fields[3] != "0A":
                     continue
                 address, port = fields[1].split(":")
                 if int(port, 16) != 8888:
@@ -59,6 +71,10 @@ def check_host(*, run=subprocess.run, exists=Path.exists, lstat=os.lstat, which=
              config_home/'atmusic/secrets.cred', state_home/'atmusic/atmusic.db',
              state_home/'atmusic/backups', state_home/'atmusic/imports',
              state_home/'atmusic/revocations.log']
+    paths += [home/'.local/lib/atmusic', config_home/'atmusic', state_home/'atmusic']
+    paths += [config_home/'systemd/user'/name for name in ('atmusic.socket', 'atmusic-deploy.service', 'atmusic-deploy.timer')]
+    paths += [config_home/'atmusic/secrets.json', *[state_home/'atmusic'/('atmusic.db'+suffix) for suffix in ('-wal', '-shm', '-journal')]]
+    probe_env = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
     if system() != 'Linux': add(('Linux', 'FAIL', f'platform is {system()}'))
     else: add(('Linux', 'PASS', platform.release()))
 
@@ -67,14 +83,14 @@ def check_host(*, run=subprocess.run, exists=Path.exists, lstat=os.lstat, which=
         add(('Node', 'FAIL', f'{node} is missing (service ExecStart uses this exact path)'))
     else:
         try:
-            version = run([node, '-p', 'process.versions.node'], capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+            version = run([node, '-p', 'process.versions.node'], capture_output=True, text=True, timeout=10, check=True, env=probe_env).stdout.strip()
             if tuple(int(p) for p in version.split('.')[:2]) < (26, 12): raise ValueError(f'{version} is below 26.12')
-            probe = "const s=require('node:sqlite'); const d=new s.DatabaseSync(':memory:'); if(typeof d.prepare!=='function')process.exit(3); d.exec('create table t(x integer) strict'); if(d.prepare('select json(?) as j').get('{}').j!=='{}')process.exit(4); d.close();"
-            run([node, '-e', probe], capture_output=True, text=True, timeout=10, check=True)
+            probe = "const s=require('node:sqlite'); const d=new s.DatabaseSync(':memory:'); if(typeof s.backup!=='function'||typeof d.prepare!=='function')process.exit(3); d.exec('create table t(x integer) strict'); if(d.prepare('select json(?) as j').get('{}').j!=='{}')process.exit(4); d.close();"
+            run([node, '-e', probe], capture_output=True, text=True, timeout=10, check=True, env=probe_env)
             add(('Node', 'PASS', f'{version}; in-memory node:sqlite DatabaseSync, STRICT tables, and JSON probe passed (WAL is not exercised)'))
         except Exception as e: add(('Node', 'FAIL', f'version or node:sqlite probe failed: {e}'))
     path_node = which('node')
-    add(('PATH node', 'WARN' if not path_node or os.path.realpath(path_node) != os.path.realpath(node) else 'PASS', f'{path_node or "node not on PATH"}; compare build/runtime versions'))
+    add(('PATH node', 'FAIL' if not path_node else 'WARN' if os.path.realpath(path_node) != os.path.realpath(node) else 'PASS', f'{path_node or "node not on PATH"}; compare build/runtime versions'))
     for tool in ('git', 'npm'): add((tool, 'PASS' if which(tool) else 'FAIL', f'{which(tool) or "not found on PATH; required by installer"}'))
 
     analyze = which('systemd-analyze')
