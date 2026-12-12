@@ -13,6 +13,7 @@ import {
   revokeListenbrainzToken,
 } from '../api/account';
 import { formatLocalDate } from '../components/format';
+import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import { useAppState } from '../state/store';
 
@@ -48,6 +49,7 @@ export default function SettingsCredentials() {
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Credentials</h1>
+        <SettingsNav />
         <SignInPrompt>Sign in to manage credentials.</SignInPrompt>
       </section>
     );
@@ -80,6 +82,7 @@ export default function SettingsCredentials() {
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Credentials</h1>
+      <SettingsNav />
       <p>New secrets are shown once. Copy and save them before leaving this page.</p>
       {!canManage && <p role="status">Sign in again before changing credentials.</p>}
       {error && <ErrorState title="Credentials could not be updated." error={error} onRetry={() => void refresh()} />}
