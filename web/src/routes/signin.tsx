@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useServices } from '../components/services';
+import { useSessionHandle } from '../components/session-identity';
 import { useAppState } from '../state/store';
 
 type Phase = { kind: 'idle' } | { kind: 'redirecting' } | { kind: 'error' };
@@ -15,6 +16,8 @@ export default function SignIn() {
   const state = useAppState();
   const services = useServices();
   const session = state.session.value;
+  const verifiedHandle = state.handle.value;
+  useSessionHandle();
   const [handle, setHandleState] = useState('');
   // The latest input, updated synchronously, so a submit right after typing uses it.
   const handleRef = useRef(handle);
@@ -75,8 +78,8 @@ export default function SignIn() {
       <section aria-labelledby="page-title">
         <h1 id="page-title">Sign in</h1>
         <p>
-          You are signed in as <code>{session.did}</code>. <a href="/feed">Go to the feed</a> or{' '}
-          <a href="/settings">manage your session</a>.
+          You are signed in as <strong>{verifiedHandle ? `@${verifiedHandle}` : 'your account'}</strong>.{' '}
+          <a href="/feed">Go to the feed</a> or <a href="/settings">manage your session</a>.
         </p>
         {canResumeDraft ? (
           <p>
