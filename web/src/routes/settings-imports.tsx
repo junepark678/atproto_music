@@ -3,6 +3,7 @@ import { cancelImport, type ImportJob, listImports, resumeImport, startImport, u
 import { scrubDids } from '../components/format';
 import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
 const active = (job: ImportJob) => ['waiting_index', 'fetching', 'writing', 'paused'].includes(job.state);
@@ -12,6 +13,22 @@ export default function SettingsImports() {
   const session = useAppState().session.value;
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
+  if (!session)
+    return (
+      <section aria-labelledby="page-title">
+        <h1 id="page-title">Import listening history</h1>
+        <SettingsNav />
+        <SignInPrompt>Sign in to import listening history.</SignInPrompt>
+      </section>
+    );
+  const expectedDid = ownerDid.current ?? session.did;
+  const canManage = session.status === 'active' && session.did === expectedDid;
+  return <ImportPanel key={session.did} expectedDid={expectedDid} canManage={canManage} />;
+}
+
+// Remount on account changes so the previous account's jobs and draft fields
+// disappear immediately, even when the new account's first read fails.
+function ImportPanel({ expectedDid, canManage }: { expectedDid: Session['did']; canManage: boolean }) {
   const [jobs, setJobs] = useState<ImportJob[] | null>(null);
   const [source, setSource] = useState<'lastfm' | 'listenbrainz'>('lastfm');
   const [username, setUsername] = useState('');
@@ -21,10 +38,10 @@ export default function SettingsImports() {
   const generation = useRef(0);
   const refreshing = useRef(false);
   const catchUp = useRef(false);
-  const refreshRef = useRef<(remote?: boolean, manual?: boolean) => Promise<void>>(() => Promise.resolve());
-  const refresh = (remote = true, manual = false) => {
+  const refreshRef = useRef<(manual?: boolean) => Promise<void>>(() => Promise.resolve());
+  const refresh = (manual = false) => {
     const mine = generation.current;
-    if (!remote || (document.hidden && !manual)) return Promise.resolve();
+    if (document.hidden && !manual) return Promise.resolve();
     if (refreshing.current) {
       catchUp.current = true;
       return Promise.resolve();
@@ -44,21 +61,22 @@ export default function SettingsImports() {
       .finally(() => {
         if (mine !== generation.current) return;
         refreshing.current = false;
-        if (mine === generation.current && catchUp.current && !document.hidden) {
+        if (catchUp.current && !document.hidden) {
           catchUp.current = false;
-          void refreshRef.current(true);
+          void refreshRef.current();
         }
       });
   };
   refreshRef.current = refresh;
   useEffect(() => {
-    generation.current += 1;
+    setBusy(false);
     const mine = generation.current;
     const onVisibility = () => {
-      if (!document.hidden) void refreshRef.current(true);
+      if (document.hidden) catchUp.current = false;
+      else void refreshRef.current();
     };
     document.addEventListener('visibilitychange', onVisibility);
-    if (session) refreshRef.current(true);
+    void refreshRef.current();
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       if (generation.current === mine) {
@@ -67,16 +85,20 @@ export default function SettingsImports() {
       }
       catchUp.current = false;
     };
-  }, [session?.did, session?.status]);
+  }, [canManage]);
+  const polling = jobs?.some((job) => active(job) && job.state !== 'paused');
   useEffect(() => {
-    if (!session || !jobs?.some((job) => active(job) && job.state !== 'paused')) return;
+    if (!polling) return;
     let timer: number | undefined;
     const stop = () => {
       if (timer !== undefined) window.clearInterval(timer);
       timer = undefined;
     };
     const start = () => {
-      if (timer === undefined && !document.hidden) timer = window.setInterval(() => refreshRef.current(true), 2500);
+      if (timer === undefined && !document.hidden)
+        timer = window.setInterval(() => {
+          if (!refreshing.current) void refreshRef.current();
+        }, 2500);
     };
     const onVisibility = () => (document.hidden ? stop() : start());
     start();
@@ -85,28 +107,19 @@ export default function SettingsImports() {
       stop();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [session?.did, session?.status, jobs]);
-  if (!session)
-    return (
-      <section aria-labelledby="page-title">
-        <h1 id="page-title">Import listening history</h1>
-        <SettingsNav />
-        <SignInPrompt>Sign in to import listening history.</SignInPrompt>
-      </section>
-    );
-  const expectedDid = ownerDid.current ?? session.did;
-  const canManage = session.status === 'active' && session.did === expectedDid;
+  }, [polling]);
   const run = async (fn: () => Promise<unknown>) => {
     if (!canManage) return;
+    const mine = generation.current;
     setBusy(true);
     setError(null);
     try {
       await fn();
-      await refreshRef.current(true, true);
+      if (mine === generation.current) await refreshRef.current(true);
     } catch (e) {
-      setError(e);
+      if (mine === generation.current) setError(e);
     } finally {
-      setBusy(false);
+      if (mine === generation.current) setBusy(false);
     }
   };
   const upload = async (event: Event) => {
@@ -124,11 +137,7 @@ export default function SettingsImports() {
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing imports.</p>}
       {error && (
-        <ErrorState
-          title="Imports could not be updated."
-          error={error}
-          onRetry={() => refreshRef.current(true, true)}
-        />
+        <ErrorState title="Imports could not be updated." error={error} onRetry={() => refreshRef.current(true)} />
       )}
       <section aria-labelledby="account-import-title">
         <h2 id="account-import-title">Import from an account</h2>

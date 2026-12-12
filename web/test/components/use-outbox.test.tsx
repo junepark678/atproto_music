@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
 import { expect, it, vi } from 'vitest';
 import type { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
@@ -66,6 +67,35 @@ it('keeps hidden local outbox updates local, catches up on visibility, and clean
   document.dispatchEvent(new Event('visibilitychange'));
   await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   await vi.waitFor(() => expect(tick).toBeTypeOf('function'));
-  render(null, root);
+  await act(() => render(null, root));
   delete (document as { hidden?: boolean }).hidden;
+});
+
+it('never starts a ticker when the initial refresh finishes after unmount', async () => {
+  const pendingRefresh = Promise.withResolvers<void>();
+  const refresh = vi.fn(() => pendingRefresh.promise);
+  const unsubscribe = vi.fn();
+  const every = vi.fn(() => vi.fn());
+  const outbox = {
+    subscribe: () => unsubscribe,
+    refresh,
+    list: async () => [pending],
+  } as unknown as OutboxService;
+  function Probe() {
+    useOutboxOps(outbox);
+    return null;
+  }
+  const root = document.createElement('div');
+  render(
+    <ServicesProvider value={{ ticker: { every } } as unknown as ScreenServices}>
+      <Probe />
+    </ServicesProvider>,
+    root,
+  );
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  await act(() => render(null, root));
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  pendingRefresh.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(every).not.toHaveBeenCalled();
 });

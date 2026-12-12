@@ -3,10 +3,8 @@
 // `useOutbox()` yields the OutboxService once the session is signed in and the
 // deployment can publish (meta advertises `publication` with an owned prefix);
 // otherwise the write UI stays hidden. `useOutboxOps()` keeps the DID's rows
-// current: it re-reads them after every change the local runner reports and,
-// while `live(rows)` holds (something is still moving), on a ticker as well,
-// because another tab may hold the runner lock. The ticker stops as soon as
-// nothing is live, so a terminal state ends all refreshing.
+// current from local notifications. While visible, it also polls the server
+// until no operations are live.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { OutboxOperation } from '../outbox/overlay';
@@ -83,7 +81,11 @@ export function useOutboxOps(
     let stopTicker: (() => void) | null = null;
     const syncTicker = (rows: readonly OutboxOperation[]) => {
       const wanted = liveRef.current(rows) && !document.hidden;
-      if (wanted && stopTicker === null) stopTicker = services.ticker.every(OUTBOX_REFRESH_MS, () => reload(true));
+      if (wanted && stopTicker === null) {
+        stopTicker = services.ticker.every(OUTBOX_REFRESH_MS, () => {
+          if (!refreshing) reload(true);
+        });
+      }
       if (!wanted && stopTicker !== null) {
         stopTicker();
         stopTicker = null;
@@ -91,10 +93,9 @@ export function useOutboxOps(
     };
     const publishLocal = async (mine: number) => {
       const rows = await outbox.list();
-      if (!active || mine !== generation) return rows;
+      if (!active || mine !== generation) return;
       setOps(rows);
       syncTicker(rows);
-      return rows;
     };
     const reload = (remote: boolean): void => {
       if (!active) return;
@@ -107,16 +108,15 @@ export function useOutboxOps(
         return;
       }
       const mine = ++generation;
-      refreshing = remote;
+      refreshing = true;
       void (async () => {
         try {
-          if (remote && !document.hidden) await outbox.refresh();
-          const rows = await publishLocal(mine);
-          if (remote) syncTicker(rows);
+          if (!document.hidden) await outbox.refresh();
+          if (active) await publishLocal(mine);
         } catch {
           // Keep the last locally available rows when the server is unavailable.
         } finally {
-          if (remote) refreshing = false;
+          refreshing = false;
           if (active && catchUpQueued && !document.hidden) {
             catchUpQueued = false;
             reload(true);
@@ -126,8 +126,9 @@ export function useOutboxOps(
     };
     const onVisibilityChange = () => {
       if (!document.hidden) reload(true);
-      else if (stopTicker !== null) {
-        stopTicker();
+      else {
+        catchUpQueued = false;
+        stopTicker?.();
         stopTicker = null;
       }
     };
