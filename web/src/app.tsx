@@ -16,7 +16,8 @@ const APP_NAME = 'atmusic';
 
 function NavLink({ href, children }: { href: string; children: ComponentChildren }) {
   const { path } = useLocation();
-  const current = path === href || (href === '/feed' && path === '/');
+  const current =
+    path === href || (href === '/feed' && path === '/') || (href === '/settings' && path.startsWith('/settings/'));
   return (
     <a href={href} aria-current={current ? 'page' : undefined}>
       {children}

@@ -16,6 +16,7 @@
 
 import AxeBuilder from '@axe-core/playwright';
 import type { APIRequestContext, Locator, Page } from '@playwright/test';
+import profile from '../../api/examples/profile.json' with { type: 'json' };
 import scrobblePage from '../../api/examples/scrobble-page.json' with { type: 'json' };
 import {
   account,
@@ -221,6 +222,27 @@ async function tabTo(page: Page, target: Locator, label: string, max = 80): Prom
 }
 
 // ---------------------------------------------------------------------------
+
+test('long verified handles fit signed-in screens on a narrow phone', async ({ page, request }) => {
+  await signIn(page, request, carol);
+  await page.setViewportSize({ width: 320, height: 700 });
+  const handle = `${'w'.repeat(60)}.${'a'.repeat(50)}.test`;
+  await page.route('**/api/v1/users/*/profile', (route) =>
+    route.fulfill({ json: { ...profile, did: carol.did, handle } }),
+  );
+  for (const path of ['/settings', '/signin', `/u/${carol.did}`]) {
+    await page.goto(path);
+    const main = page.getByRole('main');
+    await expect(main).toContainText(`@${handle}`);
+    await expect(main).not.toContainText(carol.did);
+    await expect(page.locator('[data-state="loading"]')).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBe(320);
+    for (const link of await nav(page).getByRole('link').all()) {
+      await expect(link).toBeInViewport();
+      await link.click({ trial: true });
+    }
+  }
+});
 
 test('long track titles fit a narrow feed and scope tabs work from the keyboard', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 700 });
