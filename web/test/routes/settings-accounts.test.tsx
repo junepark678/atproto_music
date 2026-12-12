@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
 import { afterEach, expect, it, vi } from 'vitest';
 import LastfmAuthorize from '../../src/routes/lastfm-authorize';
 import SettingsCredentials from '../../src/routes/settings-credentials';
@@ -60,7 +61,7 @@ it('creates an app password and keeps its one-time secret in the screen only', a
     expect(root.querySelector<HTMLInputElement>('input[readonly]')?.value).toBe('ABCD-EFGH');
   });
   expect(location.href).not.toContain('ABCD-EFGH');
-  render(null, root);
+  await act(() => render(null, root));
 });
 
 it('cancels an import through the authenticated route and refreshes to the cancelled server state', async () => {
@@ -148,7 +149,7 @@ it('cancels an import through the authenticated route and refreshes to the cance
   expect(
     requests.filter((request) => request.path === '/api/v1/imports' && request.method === 'GET').length,
   ).toBeGreaterThanOrEqual(2);
-  render(null, root);
+  await act(() => render(null, root));
 });
 
 it('starts a history import and shows its progress state', async () => {
@@ -207,7 +208,83 @@ it('starts a history import and shows its progress state', async () => {
   };
   await vi.waitFor(() => expect(root.textContent).toContain('Estimated time remaining'));
   expect(root.querySelector('progress')).not.toBeNull();
-  render(null, root);
+  await act(() => render(null, root));
+});
+
+it('never fetches imports when a signed-out visitor returns to the tab', async () => {
+  const fetch = vi.fn(async () => Response.json({ items: [] }));
+  vi.stubGlobal('fetch', fetch);
+  const root = document.createElement('div');
+  await act(() => {
+    render(
+      <AppStateContext.Provider value={createAppState()}>
+        <SettingsImports />
+      </AppStateContext.Provider>,
+      root,
+    );
+  });
+  expect(root.textContent).toContain('Sign in to import');
+  document.dispatchEvent(new Event('visibilitychange'));
+  await act(() => render(null, root));
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('pauses hidden import polling and catches up once when the tab becomes visible', async () => {
+  let hidden = true;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  let reads = 0;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'https://music.test').pathname;
+    if (path === '/api/v1/imports') {
+      reads += 1;
+      return Response.json({ items: [] });
+    }
+    if (path === '/api/v1/auth/session') return Response.json(session);
+    throw new Error(`unexpected request GET ${path}`);
+  });
+  const root = mount(SettingsImports);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(reads).toBe(0);
+  hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await vi.waitFor(() => expect(reads).toBe(1));
+  await act(() => render(null, root));
+  delete (document as { hidden?: boolean }).hidden;
+});
+
+it('ignores a late import list response after the signed-in owner changes', async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'https://music.test').pathname;
+    if (path === '/api/v1/imports') {
+      reads += 1;
+      return reads === 1 ? pending : Response.json({ items: [] });
+    }
+    throw new Error(`unexpected request GET ${path}`);
+  });
+  const state = createAppState();
+  setSession(state, session);
+  const root = document.createElement('div');
+  const draw = () =>
+    render(
+      <AppStateContext.Provider value={state}>
+        <SettingsImports />
+      </AppStateContext.Provider>,
+      root,
+    );
+  draw();
+  await vi.waitFor(() => expect(reads).toBe(1));
+  setSession(state, { ...session, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' });
+  draw();
+  await vi.waitFor(() => expect(reads).toBe(2));
+  release(Response.json({ items: [{ id: 'old-job', remoteUser: 'stale', source: 'lastfm_api', state: 'failed' }] }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(root.textContent).not.toContain('stale');
+  await act(() => render(null, root));
 });
 
 it('reauth_required settings pages show account data without mutation forms', async () => {
@@ -225,7 +302,7 @@ it('reauth_required settings pages show account data without mutation forms', as
     await vi.waitFor(() => expect(root.textContent).toContain('Sign in again'));
     expect(root.querySelector('form')).toBeNull();
     expect([...root.querySelectorAll('button')].map((button) => button.textContent?.trim())).not.toContain('Revoke');
-    render(null, root);
+    await act(() => render(null, root));
   }
 
   const links = mount(SettingsLinks, reauth);
@@ -253,5 +330,5 @@ it('labels unissued Last.fm clients and exposes the callback host without render
   expect(root.textContent).toContain('desktop.example');
   expect(root.textContent).not.toContain('deadbeef');
   expect(root.querySelector('button')?.textContent).toBe('Deny');
-  render(null, root);
+  await act(() => render(null, root));
 });
