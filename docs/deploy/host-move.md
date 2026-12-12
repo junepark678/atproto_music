@@ -19,26 +19,37 @@ Optional disk estimates can be supplied explicitly, in bytes:
 python3 scripts/check-host-readiness.py --release-bytes <estimate> --state-bytes <estimate>
 ```
 
-PASS/WARN/FAIL describe only observed conditions. The checker reads executable
-versions and systemd unit compatibility, makes a TCP connect probe (never binds
-the port), and checks whether standard destination paths exist using metadata
-only. It never reads state/config contents or secrets, writes files, activates
-units, or calls the installer. The `/usr/bin/node` runtime probe exercises the
-`node:sqlite` APIs used by this service; a Node found on `PATH` may differ from
-the service's absolute executable. `systemd-analyze --user verify` can validate
-the unit parser on the candidate but does not prove the deployed user manager
-will successfully decrypt `LoadCredentialEncrypted=`. That credential is
-machine and UID bound; portability of the ciphertext is uncertain. Rewrap the
-same plaintext secrets document for the destination UID and host using the
-approved secrets procedure; never copy `secrets.cred` between hosts.
+Exit status is 0 when there are no FAIL results (WARN is advisory/unknown), 1
+when any check fails, and 2 for invalid CLI arguments. The checker uses only
+injected host observations in tests. On a real host, it reads executable
+versions, `/proc/net/tcp*`, path metadata, and filesystem capacity; it does not
+open a TCP connection, write files, activate units, or call the installer.
+Existing configured target paths (including symlinks, via `lstat`) FAIL the
+empty-target check; inaccessible metadata is WARN. The checker honors `HOME`,
+`XDG_CONFIG_HOME`, and `XDG_STATE_HOME` for the standard release/config/state
+destinations. `/usr/bin/node` is checked because that is
+the service executable; PATH `node`, `git`, and `npm` are installer
+prerequisites. Its in-memory `node:sqlite` probe checks `DatabaseSync`, STRICT
+tables and JSON support; it does not exercise file-backed WAL behavior.
 
-Python pidfd API presence is checked without launching an init child. Kernel
-pidfd operation is ultimately exercised only by the separately rehearsed
-installer path. A free loopback connect result means no accepting listener was
-observed at that moment, not that the port is reserved. Clock synchronization
-and linger are advisory operational checks and are not certified by this
-program. It does not inspect environment values, database contents, or prove
-available disk headroom unless explicit byte estimates are supplied.
+The listener check parses TCP LISTEN rows for the requested address and port,
+including wildcard listeners. An occupied candidate is FAIL; unavailable or
+unparseable proc data is WARN. `systemd-analyze --user verify` warnings naming
+unknown lvalues/keys/directives fail even if the tool exits zero. The manager
+version must be at least 254 for the unit features used here. Neither check
+proves that the live manager can decrypt `LoadCredentialEncrypted=`. That
+credential is machine and UID bound; rewrap the same plaintext secrets document
+for the destination UID and host using the approved secrets procedure; never
+copy `secrets.cred` between hosts.
+
+The pidfd check opens a pidfd for this process and sends signal 0, matching the
+safe kernel capability used by `run_init.py`; it does not launch an init child.
+Clock synchronization and linger are advisory. Optional nonnegative release
+and state byte estimates are checked against the nearest existing ancestors of
+the actual release and state destinations, adding a 2 GiB reserve. Estimates
+on a shared filesystem are summed; split filesystems are checked separately.
+Without estimates, disk capacity is not assessed. The checker does not inspect
+environment values, database contents, or secret material.
 
 ## Rehearsal and cutover constraints
 
@@ -64,12 +75,21 @@ available disk headroom unless explicit byte estimates are supplied.
    and manual writers. Stop the timer first and wait for or stop the deploy
    service before stopping the remaining units. Confirm the source cannot
    restart or receive traffic before final state capture.
-5. Start the target only under the separately approved procedure. Its first
-   possible writer includes startup background workers before traffic is
-   routed. That is the rollback cut line: after it, never restart the stale
-   desktop copy and never restore with `--accept-loss`. Recovery requires a
-   fresh owner-approved decision that preserves revocations and acknowledged
-   writes; backup restore is disaster recovery, not routine rollback.
+5. Record a final coherent source capture checkpoint: timer/deploy job fenced,
+   socket/service stopped, no manual writer or route, database and sidecars
+   captured together, and hashes/identities for the capture and release. At
+   the target, record destination ownership/modes, complete state-file list and
+   hashes, release commit and bundle digest, unit/config identity, and successful
+   secret rewrap for the target UID/host. Verify all records and target
+   integrity before startup. Do not start if any item differs or is unknown.
+6. Before the target's first writer, rollback is possible only after fencing
+   the target again, confirming no target writer ran, and refencing the source
+   against traffic and autostart. Record both fences before restoring source
+   service. The target's first possible writer includes startup background
+   workers before traffic is routed. After that point, never restart the stale
+   desktop copy and never restore with `--accept-loss`; recovery requires a
+   fresh owner-approved decision preserving revocations and acknowledged
+   writes. Backup restore is disaster recovery, not routine rollback.
 
 Executable stop/install/restore steps remain those documented in
 [local-node.md](local-node.md), [operations.md](../operations.md), and

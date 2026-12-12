@@ -6,119 +6,145 @@ import argparse
 import os
 import platform
 import shutil
-import socket
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
+RESERVE = 2_147_483_648
 
-def check_host(*, run=subprocess.run, exists=Path.exists, which=shutil.which,
-               statvfs=os.statvfs, system=platform.system, proc=Path('/proc')):
-    checks: list[tuple[str, str, str]] = []
 
-    def add(name, status, detail):
-        checks.append((name, status, detail))
+def listener_state(reader, proc):
+    """Return True if a TCP listener covers 127.2.0.1:8888, False if clear."""
+    try:
+        rows = []
+        for name, ipv6 in (("net/tcp", False), ("net/tcp6", True)):
+            content = reader(proc / name)
+            if content is None:
+                raise OSError(f"{name} unavailable")
+            for row in content.splitlines()[1:]:
+                fields = row.split()
+                if len(fields) < 4 or fields[3] != "0A":
+                    continue
+                address, port = fields[1].split(":")
+                if int(port, 16) != 8888:
+                    continue
+                if not ipv6:
+                    ip = bytes.fromhex(address)[::-1]
+                    if ip in (bytes((127, 2, 0, 1)), bytes(4)):
+                        return True
+                else:
+                    raw = bytes.fromhex(address)
+                    # Linux renders each 32-bit word little-endian.
+                    ip = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+                    if ip == bytes(16) or ip == bytes(10) + bytes.fromhex("ffff7f020001"):
+                        return True
+        return False
+    except (OSError, ValueError, IndexError):
+        return None
 
-    if system() != 'Linux':
-        add('Linux', 'FAIL', f'platform is {system()}')
-    else:
-        add('Linux', 'PASS', platform.release())
+
+def check_host(*, run=subprocess.run, exists=Path.exists, lstat=os.lstat, which=shutil.which,
+               statvfs=os.statvfs, system=platform.system, proc=Path('/proc'), reader=None,
+               home=None, environ=None, pidfd_check=None):
+    checks = []
+    add = checks.append
+    reader = reader or (lambda path: path.read_text())
+    home = Path(home if home is not None else Path.home())
+    environ = os.environ if environ is None else environ
+    config_home = Path(environ.get('XDG_CONFIG_HOME', home/'.config'))
+    state_home = Path(environ.get('XDG_STATE_HOME', home/'.local/state'))
+    paths = [home/'.local/lib/atmusic/current', home/'.local/lib/atmusic/releases',
+             config_home/'systemd/user/atmusic.service', config_home/'atmusic/atmusic.env',
+             config_home/'atmusic/secrets.cred', state_home/'atmusic/atmusic.db',
+             state_home/'atmusic/backups', state_home/'atmusic/imports',
+             state_home/'atmusic/revocations.log']
+    if system() != 'Linux': add(('Linux', 'FAIL', f'platform is {system()}'))
+    else: add(('Linux', 'PASS', platform.release()))
 
     node = '/usr/bin/node'
     if not exists(Path(node)):
-        add('Node', 'FAIL', f'{node} is missing (service ExecStart uses this exact path)')
+        add(('Node', 'FAIL', f'{node} is missing (service ExecStart uses this exact path)'))
     else:
         try:
             version = run([node, '-p', 'process.versions.node'], capture_output=True, text=True, timeout=10, check=True).stdout.strip()
-            parts = tuple(int(p) for p in version.split('.')[:2])
-            if parts < (26, 12):
-                add('Node', 'FAIL', f'{version} is below 26.12')
-            else:
-                probe = "const s=require('node:sqlite'); const d=new s.DatabaseSync(':memory:'); const b=s.backup; if(typeof d.prepare!=='function'||typeof b!=='function')process.exit(3); d.exec('create table t(x integer) strict'); if(d.prepare('select json(?) as j').get('{}').j!=='{}')process.exit(4); d.close();"
-                run([node, '-e', probe], capture_output=True, text=True, timeout=10, check=True)
-                add('Node', 'PASS', f'{version}; node:sqlite DatabaseSync/backup/STRICT/WAL/JSON probe passed')
-        except Exception as e:
-            add('Node', 'FAIL', f'version or node:sqlite probe failed: {e}')
+            if tuple(int(p) for p in version.split('.')[:2]) < (26, 12): raise ValueError(f'{version} is below 26.12')
+            probe = "const s=require('node:sqlite'); const d=new s.DatabaseSync(':memory:'); if(typeof d.prepare!=='function')process.exit(3); d.exec('create table t(x integer) strict'); if(d.prepare('select json(?) as j').get('{}').j!=='{}')process.exit(4); d.close();"
+            run([node, '-e', probe], capture_output=True, text=True, timeout=10, check=True)
+            add(('Node', 'PASS', f'{version}; in-memory node:sqlite DatabaseSync, STRICT tables, and JSON probe passed (WAL is not exercised)'))
+        except Exception as e: add(('Node', 'FAIL', f'version or node:sqlite probe failed: {e}'))
     path_node = which('node')
-    if path_node and os.path.realpath(path_node) != os.path.realpath(node):
-        add('PATH node', 'WARN', f'{path_node} differs from service {node}; builds may use another Node')
-    else:
-        add('PATH node', 'PASS', f'{path_node or "node not on PATH"}; compare build/runtime versions')
-    for tool in ('git', 'npm'):
-        add(tool, 'PASS' if which(tool) else 'WARN', f'{which(tool) or "not found on PATH"}')
+    add(('PATH node', 'WARN' if not path_node or os.path.realpath(path_node) != os.path.realpath(node) else 'PASS', f'{path_node or "node not on PATH"}; compare build/runtime versions'))
+    for tool in ('git', 'npm'): add((tool, 'PASS' if which(tool) else 'FAIL', f'{which(tool) or "not found on PATH; required by installer"}'))
 
-    systemd = which('systemd-analyze')
-    if not systemd:
-        add('systemd units', 'WARN', 'systemd-analyze unavailable; unit parser/features unverified')
+    analyze = which('systemd-analyze')
+    if not analyze: add(('systemd units', 'WARN', 'systemd-analyze unavailable; unit parser/features unverified'))
     else:
         try:
-            p = run([systemd, '--user', 'verify', 'config/systemd/atmusic.service', 'config/systemd/atmusic.socket', 'config/systemd/atmusic-deploy.service', 'config/systemd/atmusic-deploy.timer'], capture_output=True, text=True, timeout=20)
-            add('systemd units', 'PASS' if p.returncode == 0 else 'FAIL', (p.stdout + p.stderr).strip() or 'all candidate units verified')
-        except Exception as e:
-            add('systemd units', 'WARN', f'verification unavailable: {e}')
+            cmd = [analyze, '--user', 'verify', *[str(Path(__file__).resolve().parents[1]/'config/systemd'/n) for n in ('atmusic.service','atmusic.socket','atmusic-deploy.service','atmusic-deploy.timer')]]
+            p = run(cmd, capture_output=True, text=True, timeout=20)
+            output = (p.stdout + p.stderr).strip()
+            unknown = any('unknown lvalue' in line.lower() or 'unknown key' in line.lower() or 'unknown directive' in line.lower() for line in output.splitlines())
+            add(('systemd units', 'FAIL' if p.returncode or unknown else 'PASS', output or 'all candidate units verified'))
+        except Exception as e: add(('systemd units', 'WARN', f'verification unavailable: {e}'))
     try:
-        p = run(['systemctl', '--user', 'show', '--property=Version', '--value'], capture_output=True, text=True, timeout=10)
-        version = p.stdout.strip()
-        if p.returncode or not version:
-            add('systemd features', 'WARN', 'user manager version unavailable; RestartSteps/RestartMaxDelaySec and LoadCredentialEncrypted compatibility uncertain')
-        else:
-            number = int(version.split('.')[0])
-            add('systemd features', 'PASS' if number >= 254 else 'FAIL', f'user manager {version}; encrypted credential support depends on host key/TPM and remains unverified')
-    except Exception:
-        add('systemd features', 'WARN', 'user manager version unavailable; encrypted credential portability remains unverified')
-
-    if not hasattr(os, 'pidfd_open') or not hasattr(__import__('signal'), 'pidfd_send_signal'):
-        add('Python pidfd', 'FAIL', 'Python lacks pidfd_open/pidfd_send_signal')
-    else:
-        add('Python pidfd', 'PASS', f'Python {sys.version_info.major}.{sys.version_info.minor} exposes pidfd APIs; kernel support not actively exercised')
+        p = run(['systemctl','--user','show','--property=Version','--value'], capture_output=True, text=True, timeout=10)
+        v=p.stdout.strip(); number=int(v.split('.')[0]) if v else 0
+        add(('systemd features', 'PASS' if p.returncode == 0 and number >= 254 else ('FAIL' if p.returncode == 0 and v else 'WARN'), f'user manager {v or "version unavailable"}; LoadCredentialEncrypted host-key portability remains unverified'))
+    except Exception: add(('systemd features','WARN','user manager version unavailable; encrypted credential portability remains unverified'))
 
     try:
-        p = run(['loginctl', 'show-user', '--property=Linger', '--value'], capture_output=True, text=True, timeout=5)
-        value = p.stdout.strip().lower()
-        add('linger', 'PASS' if p.returncode == 0 and value == 'yes' else 'WARN', f'Linger={value or "unknown"}; advisory')
-    except Exception:
-        add('linger', 'WARN', 'loginctl user linger state unavailable; advisory')
-    try:
-        p = run(['timedatectl', 'show', '--property=NTPSynchronized', '--value'], capture_output=True, text=True, timeout=5)
-        value = p.stdout.strip().lower()
-        add('clock', 'PASS' if p.returncode == 0 and value == 'yes' else 'WARN', f'NTPSynchronized={value or "unknown"}; advisory')
-    except Exception:
-        add('clock', 'WARN', 'clock synchronization state unavailable; advisory')
+        if pidfd_check is None:
+            fd=os.pidfd_open(os.getpid(), 0)
+            try: signal.pidfd_send_signal(fd, 0)
+            finally: os.close(fd)
+        else: pidfd_check()
+        add(('Python pidfd','PASS',f'Python {sys.version_info.major}.{sys.version_info.minor} pidfd_open plus signal-0 self check passed'))
+    except Exception as e: add(('Python pidfd','WARN',f'pidfd self check unavailable/failed: {e}'))
 
-    # A connect probe is read-only and does not bind or create a listener.
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(.25)
-        result = s.connect_ex(('127.2.0.1', 8888)); s.close()
-        add('127.2.0.1:8888', 'WARN' if result == 0 else 'PASS', 'connect succeeded (occupied/listening)' if result == 0 else f'no accepting listener observed (connect_ex={result})')
-    except OSError as e:
-        add('127.2.0.1:8888', 'WARN', f'availability unknown: {e}')
+    for name, cmd, expected in [('linger',['loginctl','show-user','--property=Linger','--value'],'yes'),('clock',['timedatectl','show','--property=NTPSynchronized','--value'],'yes')]:
+        try:
+            p=run(cmd,capture_output=True,text=True,timeout=5); v=p.stdout.strip().lower()
+            add((name, 'PASS' if p.returncode == 0 and v == expected else 'WARN', f'{name}={v or "unknown"}; advisory'))
+        except Exception: add((name,'WARN',f'{name} state unavailable; advisory'))
 
-    paths = [Path.home()/'.local/lib/atmusic/current', Path.home()/'.local/lib/atmusic/releases', Path.home()/'.config/systemd/user/atmusic.service', Path.home()/'.config/atmusic/atmusic.env', Path.home()/'.config/atmusic/secrets.cred', Path.home()/'.local/state/atmusic/atmusic.db', Path.home()/'.local/state/atmusic/backups', Path.home()/'.local/state/atmusic/imports', Path.home()/'.local/state/atmusic/revocations.log']
-    occupied = [str(p) for p in paths if exists(p)]
-    add('prospective paths', 'WARN' if occupied else 'PASS', ('existing paths (metadata only): ' + ', '.join(occupied)) if occupied else 'standard release/config/state destinations appear absent')
-    return checks
+    state = listener_state(reader, proc)
+    add(('127.2.0.1:8888', 'FAIL' if state is True else 'WARN' if state is None else 'PASS', 'listener found in /proc/net/tcp* (candidate occupied)' if state is True else 'listener state unknown from /proc/net/tcp*' if state is None else 'no covering listener found in /proc/net/tcp*'))
+    occupied=[]; inaccessible=[]
+    for path in paths:
+        try: lstat(path); occupied.append(str(path))
+        except FileNotFoundError: pass
+        except OSError as e: inaccessible.append(f'{path} ({e})')
+    add(('prospective paths','FAIL' if occupied else 'WARN' if inaccessible else 'PASS', ('occupied target paths: '+', '.join(occupied)) if occupied else ('path metadata unavailable: '+', '.join(inaccessible)) if inaccessible else 'standard release/config/state destinations appear absent'))
+    return checks, paths
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Read-only candidate atmusic host observations; not readiness certification.')
-    parser.add_argument('--release-bytes', type=int, help='optional caller estimate of release bytes')
-    parser.add_argument('--state-bytes', type=int, help='optional caller estimate of initial state bytes')
-    args = parser.parse_args()
-    checks = check_host()
-    for key, value in (('release', args.release_bytes), ('state', args.state_bytes)):
-        if value is not None:
-            try:
-                v = os.statvfs(Path.home())
-                free = v.f_bavail * v.f_frsize
-                checks.append((f'{key} disk estimate', 'PASS' if free >= value else 'WARN', f'estimate={value} bytes, available={free} bytes; metadata-based estimate only'))
-            except OSError as e:
-                checks.append((f'{key} disk estimate', 'WARN', f'free space unavailable: {e}'))
-    for name, status, detail in checks:
-        print(f'{status} {name}: {detail}')
+def main(argv=None, *, observations=None, path_exists=Path.exists, stat=os.stat, statvfs=os.statvfs):
+    parser=argparse.ArgumentParser(description='Read-only candidate atmusic host observations; not readiness certification.')
+    parser.add_argument('--release-bytes',type=int,help='optional nonnegative release size estimate')
+    parser.add_argument('--state-bytes',type=int,help='optional nonnegative initial state estimate')
+    args=parser.parse_args(argv)
+    if any(v is not None and v < 0 for v in (args.release_bytes,args.state_bytes)):
+        parser.error('byte estimates must be nonnegative')
+    checks, paths=(observations or check_host)()
+    if args.release_bytes is not None or args.state_bytes is not None:
+        total=(args.release_bytes or 0)+(args.state_bytes or 0)+RESERVE
+        existing=[]
+        for p in (paths[1], paths[5]):
+            while not path_exists(p) and p != p.parent: p=p.parent
+            existing.append(p)
+        try:
+            devices={stat(p).st_dev for p in existing}
+            if len(devices)==1:
+                v=statvfs(existing[0]); free=v.f_bavail*v.f_frsize
+                checks.append(('combined disk estimate','PASS' if free>=total else 'FAIL',f'release+state+2 GiB reserve={total} bytes, available on shared filesystem={free}'))
+            else:
+                for label,p,estimate in zip(('release','state'),existing,(args.release_bytes or 0,args.state_bytes or 0)):
+                    v=statvfs(p); free=v.f_bavail*v.f_frsize; required=estimate+RESERVE
+                    checks.append((f'{label} disk estimate','PASS' if free>=required else 'FAIL',f'estimate+2 GiB reserve={required} bytes, available on destination filesystem={free}'))
+        except OSError as e: checks.append(('combined disk estimate','WARN',f'destination filesystem space unavailable: {e}'))
+    for n,s,d in checks: print(f'{s} {n}: {d}')
     print('NOTE: observations are limited to checks above; this is not readiness certification.')
-    return 1 if any(s == 'FAIL' for _, s, _ in checks) else 0
+    return 1 if any(s=='FAIL' for _,s,_ in checks) else 0
 
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+if __name__=='__main__': raise SystemExit(main())
