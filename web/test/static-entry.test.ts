@@ -2,15 +2,16 @@
 // @ts-expect-error Node APIs are available to the Vitest runner only.
 import { execFileSync } from 'node:child_process';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { ApiClient } from '../src/api/client';
 import type { StaticEnvironment } from '../static-entry';
 
 // Build the offline artifact on demand so clean `npm test` needs no prior generated output.
 let entry: { fetch(request: Request, env: StaticEnvironment): Promise<Response> };
 beforeAll(async () => {
-  execFileSync('npm', ['run', 'build:static-web'], { cwd: '.', stdio: 'inherit' });
+  execFileSync('npm', ['run', 'build:static-web'], { cwd: new URL('../../', import.meta.url), stdio: 'inherit' });
   // @ts-expect-error generated build artifact
   entry = (await import('../runtime/_worker.js')).default;
-});
+}, 90_000);
 function env(
   api: (request: Request) => Promise<Response>,
   assets: (request: Request) => Promise<Response>,
@@ -92,6 +93,9 @@ describe('standalone Fetch static runtime artifact', () => {
       ),
     );
     expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({
+      error: { code: 'not_found', requestId: response.headers.get('x-request-id') },
+    });
     expect(calls).toBe(0);
   });
 
@@ -219,6 +223,18 @@ describe('standalone Fetch static runtime artifact', () => {
     } as StaticEnvironment);
     expect(missing.status).toBe(503);
     expect(missing.body).toBeNull();
+  });
+
+  it('reports an unavailable API as a typed error to the web client', async () => {
+    const client = new ApiClient({
+      fetch: (path) => entry.fetch(new Request(new URL(String(path), 'https://public.test')), {} as StaticEnvironment),
+    });
+    await expect(client.meta()).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 503,
+      code: 'not_ready',
+      requestId: expect.any(String),
+    });
   });
 
   it('returns generic no-store 503 if the trusted API binding fails', async () => {

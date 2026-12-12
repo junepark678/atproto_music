@@ -1,4 +1,6 @@
 import { STATIC_FILES, STATIC_HEADER_RULES } from 'virtual:atmusic-static-manifest';
+import type { ErrorEnvelope } from '@atmusic/core/api-types';
+import { DEFAULT_STATUS } from '@atmusic/core/errors';
 import { isInternalPath, isRootHandshake, isRouterPath } from '@atmusic/core/host-routing';
 import { isSpaWebPath, safeWebPath } from '@atmusic/core/static-web-policy';
 
@@ -104,37 +106,41 @@ function staticResponse(response: Response, path: string, head: boolean): Respon
     headers,
   });
 }
-function missing(): Response {
-  return noStore(Response.json({ code: 404, error: 'not_found' }, { status: 404 }));
-}
-function unavailable(): Response {
-  return noStore(Response.json({ code: 503, error: 'service_unavailable' }, { status: 503 }));
+function failure(code: 'not_found' | 'not_ready'): Response {
+  const requestId = crypto.randomUUID();
+  const message =
+    code === 'not_ready' ? 'The service is temporarily unavailable.' : 'The resource is absent or inactive.';
+  const body: ErrorEnvelope = { error: { code, message, requestId } };
+  return Response.json(body, {
+    status: DEFAULT_STATUS[code],
+    headers: { 'cache-control': 'no-store', 'x-request-id': requestId },
+  });
 }
 
 async function dispatch(request: Request, env: StaticEnvironment): Promise<Response> {
   const url = new URL(request.url);
-  if (isInternalPath(url.pathname)) return missing();
+  if (isInternalPath(url.pathname)) return failure('not_found');
   if (isRouterPath(url.pathname) || isRootHandshake(request.method, url)) {
     try {
       return noStore(await env.API.fetch(cleanApiRequest(request)), request.method === 'HEAD');
     } catch {
-      return unavailable();
+      return failure('not_ready');
     }
   }
   const path = safeWebPath(url.pathname);
-  if (path === null || reserved(path) || !['GET', 'HEAD'].includes(request.method)) return missing();
+  if (path === null || reserved(path) || !['GET', 'HEAD'].includes(request.method)) return failure('not_found');
   const key = path === '/' ? '/index.html' : path;
   const assetPath = STATIC_FILES.has(key) ? key : isSpaWebPath(path) ? '/index.html' : null;
-  if (assetPath === null) return missing();
+  if (assetPath === null) return failure('not_found');
   try {
     const response = await env.ASSETS.fetch(assetRequest(request, assetPath));
     if (response.status === 404) {
       await response.body?.cancel().catch(() => undefined);
-      return missing();
+      return failure('not_found');
     }
     return staticResponse(response, assetPath === '/index.html' ? '/' : assetPath, request.method === 'HEAD');
   } catch {
-    return missing();
+    return failure('not_found');
   }
 }
 
