@@ -9,6 +9,13 @@
     "jsxImportSource": "preact",
     "types": ["vite/client"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "test/**/*.ts", "test/**/*.tsx"],
+  "include": [
+    "static-entry.ts",
+    "static-manifest.d.ts",
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "test/**/*.ts",
+    "test/**/*.tsx"
+  ],
   "references": [{ "path": "../packages/core" }]
 }

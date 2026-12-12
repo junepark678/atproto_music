@@ -1,11 +1,24 @@
 # Standalone static web Fetch runtime
 
-`npm run build:static-web` generates `web/public/_headers`, builds the ordinary Vite static output, and bundles a small `_worker.js` Fetch entry into `web/dist`. The output consists of static files, generated `/_headers`, and the on-demand runtime module. The runtime uses standard `Request`, `Response`, `URL`, and Fetch bindings; it has no Node imports, package dependencies, Cloudflare configuration, or deployment step. This is a runnable host adapter slice, not a production compatibility or deployment claim.
+`npm run build:static-web` generates `web/public/_headers`, builds the ordinary SPA into `web/dist`, then bundles the adapter at `web/runtime/_worker.js`. The adapter output is deliberately outside `web/dist`: the Node server continues to load only the ordinary site directory. The bundle embeds an exact allowlist of files found in the completed SPA build and the parsed `_headers` policy; it cannot expose the adapter, `_headers`, `_redirects`, or files added later to a generic asset store.
 
-The host wires `ASSETS.fetch(request)` to the generated static directory and `API.fetch(request)` to the current API service. `API` is an explicitly trusted injected binding selected by host configuration. The runtime never derives a destination from a request URL, accepts a proxy target, or implements an arbitrary URL proxy. Routed requests preserve their original public origin, path, query, method, headers, and body; redirect handling is manual. Forwarded host and client address headers are removed. API answers, including errors, are `no-store`; an unavailable API gives a generic `503` while static files remain available.
+A host can import the built module and provide two explicit bindings:
 
-The runtime rejects `/internal` before dispatch, routes `/api/`, `/health/`, `/oauth/`, `/2.0`, `/2.0/`, `/1/`, `/audioscrobbler/`, and `GET`/`HEAD /?hs=true` to the API binding. API misses never reach the SPA. Static requests are limited to GET/HEAD, have their query, cookies, authorization and other private headers removed, and use manual redirects. Static misses fall back to `index.html` only for the shared SPA route table. The existing path safety rules reject encoded separators and percent signs, malformed UTF-8, controls, backslashes, and dot segments.
+```ts
+import runtime from './web/runtime/_worker.js';
 
-The Fetch `Request` URL may already have normalized raw target dot segments before this runtime receives it. A host that needs the Node host's raw-target guarantees must reject or preserve such targets at its HTTP boundary; this adapter cannot reconstruct bytes already normalized by the host. Host metadata is not inferred from `Host` or forwarded headers; supply trusted metadata through explicit bindings if a future API contract requires it.
+export default {
+  fetch(request: Request) {
+    return runtime.fetch(request, {
+      ASSETS: { fetch: (assetRequest) => staticSite.fetch(assetRequest) },
+      API: { fetch: (apiRequest) => nodeApi.fetch(apiRequest) },
+    });
+  },
+};
+```
 
-This work covers serving existing static output and forwarding to the existing API service only. A later roadmap slice can add scheduled jobs and authoritative on-demand data refreshes behind explicit host bindings, with separate acceptance for timing, retries, freshness, and failure behavior.
+`ASSETS.fetch` must implement exact-path lookup and return 404 for a missing file; the runtime performs the SPA fallback using the bundled route table. The API binding is trusted and selected by host configuration, never by request input. It must honor `redirect: 'manual'`; the runtime itself also never follows API or asset redirects. Routed API requests preserve public URL, method, query, cookies, authorization and body while stripping forwarded/proxy/hop-by-hop metadata (including headers named by `Connection`). Static requests carry no caller headers or query. API responses are `no-store`, including CDN cache override headers; static responses receive the generated `_headers` rules even when the asset binding ignores that file. HEAD responses always have no body.
+
+The runtime rejects `/internal` before dispatch and routes `/api/`, `/health/`, `/oauth/`, `/2.0`, `/2.0/`, `/1/`, `/audioscrobbler/`, and `GET`/`HEAD /?hs=true` to the API binding. API misses never reach the SPA. Static paths must pass the shared Node/Rust path policy and be either an exact manifest file or a known SPA route. The Fetch `Request` URL may already have normalized raw dot segments before the adapter receives it. A host requiring the Node host's raw-target guarantees must reject or preserve such targets at its HTTP boundary.
+
+This is an importable host adapter, not a production deployment claim. A later roadmap slice can add scheduled jobs and authoritative on-demand data refreshes behind explicit host bindings, with separate acceptance for timing, retries, freshness, and failure behavior.

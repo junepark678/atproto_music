@@ -33,8 +33,11 @@ import { createHash } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import { join } from 'node:path';
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
+import { safeStaticPath } from '@atmusic/core/static-web-policy';
 import { errorResponse } from '../http/error';
 import { newRequestId } from '../http/request-id';
+
+export { safeStaticPath } from '@atmusic/core/static-web-policy';
 
 /** The part of node:fs the loader uses; injected by tests to record every access. */
 export interface StaticFs {
@@ -183,47 +186,6 @@ export function headersFor(rules: readonly { regexp: RegExp; rule: HeaderRule }[
 
 // ---------------------------------------------------------------------------
 // Paths
-
-const HEX = /^[0-9A-Fa-f]{2}$/;
-// fatal: invalid UTF-8 is rejected; ignoreBOM: a BOM is kept, as Rust's from_utf8 keeps it.
-const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-/**
- * The oracle's `safe_path` (crates/server/src/http/assets.rs), also ported in
- * worker/src/router.ts for the Workers entry: `rawPath` percent-decoded once,
- * or null when it encodes `/`, `\` or `%`, holds a control character or `\`,
- * has a malformed escape, does not decode to UTF-8, or has a `.` or `..`
- * segment.
- */
-export function safeStaticPath(rawPath: string): string | null {
-  const bytes: number[] = [];
-  for (let i = 0; i < rawPath.length; ) {
-    let byte: number;
-    if (rawPath[i] === '%') {
-      const hex = rawPath.slice(i + 1, i + 3);
-      if (!HEX.test(hex)) return null;
-      byte = Number.parseInt(hex, 16);
-      if (byte === 0x2f || byte === 0x5c || byte === 0x25) return null;
-      i += 3;
-    } else {
-      byte = rawPath.charCodeAt(i);
-      // A request target is ASCII; anything else did not come from the HTTP parser.
-      if (byte > 0x7f) return null;
-      i += 1;
-    }
-    if (byte < 0x20 || byte === 0x7f || byte === 0x5c) return null;
-    bytes.push(byte);
-  }
-  let path: string;
-  try {
-    path = UTF8.decode(new Uint8Array(bytes));
-  } catch {
-    return null;
-  }
-  if (!path.startsWith('/')) return null;
-  if (path.split('/').some((segment) => segment === '.' || segment === '..')) return null;
-  return path;
-}
 
 /** The path part of a raw request target (`/a/b?x` → `/a/b`). */
 function targetPath(rawTarget: string): string {

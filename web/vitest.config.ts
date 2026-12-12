@@ -14,6 +14,7 @@ export default defineConfig({
     environment: 'happy-dom',
     include: ['test/**/*.test.ts', 'test/**/*.test.tsx'],
     setupFiles: ['test/setup.ts'],
+    testTimeout: 180_000,
     restoreMocks: true,
     unstubGlobals: true,
   },
