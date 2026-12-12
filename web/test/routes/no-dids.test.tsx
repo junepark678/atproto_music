@@ -74,6 +74,10 @@ describe('web/test/routes/no-dids.test.tsx', () => {
       missing.cleanup();
     }
 
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/v1/account') return Response.json({ shareNowPlaying: false });
+      throw new Error(`unexpected request ${String(input)}`);
+    });
     const settings = mount('/settings');
     settings.state.session.value = SESSION;
     await vi.waitFor(() => expect(settings.root.querySelector('a.export-link')).not.toBeNull());

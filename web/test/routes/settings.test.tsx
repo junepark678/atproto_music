@@ -12,6 +12,11 @@ import { sessionClient } from '../../src/session/client';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
 import { META, mount, SESSION } from './support';
 
+async function accountRead(input: RequestInfo | URL) {
+  if (String(input) === '/api/v1/account') return Response.json({ shareNowPlaying: false });
+  throw new Error(`unexpected request ${String(input)}`);
+}
+
 describe('web/test/routes/settings.test.tsx', () => {
   it('isolates sharing reads and pending writes across A to B to A account changes', async () => {
     const accountA = SESSION;
@@ -72,6 +77,7 @@ describe('web/test/routes/settings.test.tsx', () => {
   });
 
   it('shows server session identity and the public export link without a local browser outbox', async () => {
+    vi.stubGlobal('fetch', accountRead);
     const app = mount('/settings');
     app.state.session.value = SESSION;
     await vi.waitFor(() => expect(app.root.querySelector('a.export-link')).not.toBeNull());
@@ -138,6 +144,7 @@ describe('web/test/routes/settings.test.tsx', () => {
   });
 
   it('sign out calls the server-session port and removes authenticated UI', async () => {
+    vi.stubGlobal('fetch', accountRead);
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/settings');
     const api = new ApiClient({
       fetch: async () =>
@@ -180,6 +187,7 @@ describe('web/test/routes/settings.test.tsx', () => {
   });
 
   it('does not show signed-out UI or erase a different account after a late sign-out', async () => {
+    vi.stubGlobal('fetch', accountRead);
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/settings');
     const api = new ApiClient({ fetch: async () => new Response(null, { status: 404 }) });
     const state = createAppState({ api });
