@@ -136,4 +136,11 @@ async function dispatch(request: Request, env: StaticEnvironment): Promise<Respo
   }
 }
 
-export default { fetch: dispatch };
+export default {
+  async fetch(request: Request, env: StaticEnvironment): Promise<Response> {
+    const response = await dispatch(request, env);
+    if (request.method !== 'HEAD' || response.body === null) return response;
+    await response.body.cancel().catch(() => undefined);
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+  },
+};
