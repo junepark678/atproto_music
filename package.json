@@ -19,6 +19,7 @@
     "typecheck": "tsc -b",
     "lint": "biome check .",
     "build:web": "npm run build --workspace @atmusic/web",
+    "build:static-web": "tsx scripts/gen-config.ts --out web/public && npm run build:web && vite build --config web/vite.static.config.ts",
     "dev": "npm run dev --workspace @atmusic/web",
     "test:e2e": "playwright test",
     "check": "bash scripts/check-ts.sh"

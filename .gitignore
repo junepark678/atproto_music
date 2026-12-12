@@ -3,6 +3,7 @@
 /.env
 /web/node_modules/
 /web/dist/
+/web/runtime/
 /test-results/
 *.sqlite
 *.sqlite-shm
