@@ -159,14 +159,10 @@ section[aria-labelledby="page-title"] strong {
   background: var(--surface-soft);
 }
 .session-identity {
-  margin-left: auto;
+  margin: 0 0 0 auto;
   padding-right: 0;
   text-align: right;
-}
-
-.session-identity {
   overflow-wrap: anywhere;
-  margin: 0;
   color: var(--muted);
 }
 
@@ -258,7 +254,7 @@ textarea {
   padding: 0.6rem 0.75rem;
   border: 1px solid var(--border);
   border-radius: 0.4rem;
-  background: var(--bg);
+  background: var(--surface);
   color: var(--fg);
   font: inherit;
 }
@@ -292,26 +288,30 @@ fieldset {
 
 @media (max-width: 32rem) {
   .site-header {
-    gap: 0.25rem 0.35rem;
+    justify-content: space-between;
+    gap: 0.4rem;
   }
-  .site-header nav {
-    flex: 1 0 100%;
+  .site-header:has(.session-identity) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .site-header nav,
+  .notice {
+    grid-column: 1 / -1;
     min-width: 0;
   }
-  .site-header nav ul {
-    gap: 0.1rem;
-  }
   .session-identity {
-    flex: 1 0 100%;
-    max-width: none;
-    padding: 0.15rem 0;
-    text-align: right;
+    grid-area: 1 / 2;
+    min-width: 0;
+    padding: 0;
+    font-size: 0.875rem;
   }
   main {
     padding-top: 1.5rem;
   }
   .site-header nav a {
-    padding: 0.4rem 0.3rem;
+    padding: 0.6rem 0.25rem;
+    font-size: 0.875rem;
   }
 }
 

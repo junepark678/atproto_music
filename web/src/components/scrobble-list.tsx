@@ -20,7 +20,7 @@ export interface ListItem {
 export interface ScrobbleListProps {
   items: readonly ListItem[];
   label: string;
-  /** Show the owner's DID with a profile link (feeds). */
+  /** Show the owner's verified handle with a profile link (feeds). */
   showActor?: boolean;
   /** Whether the viewer may delete this record (the signed-in owner, with publication). */
   canDelete?: (scrobble: Scrobble) => boolean;
@@ -73,7 +73,7 @@ export function ScrobbleText({
           </MusicBrainzLink>
         </span>
         <span class="scrobble-artist">
-          <span class="visually-hidden">by </span>
+          <span class="visually-hidden">{' by '}</span>
           <span class="artist">
             <MusicBrainzLink
               kind="artist"
@@ -85,7 +85,7 @@ export function ScrobbleText({
         </span>
         {scrobble.album !== undefined || scrobble.musicbrainz?.releaseTitle !== undefined ? (
           <span class={scrobble.album === undefined ? 'album album-muted' : 'album'}>
-            <span class="visually-hidden">from </span>
+            <span class="visually-hidden">{' from '}</span>
             {scrobble.album !== undefined ? (
               <MusicBrainzLink
                 kind="release"
