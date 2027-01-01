@@ -15,6 +15,10 @@ From this host: `curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health
 
 A Jetstream or PDS outage makes indexing `stale`; it never makes `/health/ready` fail.
 
+## Ingestion coverage
+
+Jetstream events are hints, so no event does not prove a repository stayed unchanged. Active signed-in accounts receive a complete signed snapshot on the hourly owner-resnapshot schedule; bounded admission, snapshot work, or upstream failures can delay completion. Other indexed accounts have no periodic silent-omission check; a later event with proof, `{did}` notify, or gap recovery can repair them. `indexing.state: current` means reconciled to the last observed signed state.
+
 ## Admin CLI
 
 Admin routes are served **only** on the unix socket `$XDG_RUNTIME_DIR/atmusic/admin.sock` (a 0700 directory holding a 0600 socket; filesystem permissions are the authentication). `/internal/admin/*` on the TCP listener is always a 404, because a tunnel cannot tell admin traffic from public traffic.
@@ -38,6 +42,10 @@ The admin socket also reports forwarding storage: counts and a logical text-byte
 `journalctl --user -u atmusic` (add `-f` to follow, `-o cat` for the bare JSON). Every application event is one JSON line `{…fields, "level", "event"}`. Request lines carry method, route pattern, status, duration and request id, and **never a query string or body on any route**: Last.fm and the OAuth callback carry credentials in query strings, so no route is exempt. The only request parameter logged is the Last.fm `method` name, from a fixed allowlist. The logger also drops every field whose name looks like a credential and replaces the configured secret values wherever they occur. Error responses carry a `requestId` that also appears in the matching log line.
 
 Events to watch: `run.config_error` (exit 78), `run.database_locked` (exit 75), `run.migrated`, `run.ready`, `backup.*`, `oauth_store_write_failed` / `oauth_store_write_recovered`, `oauth_session_deleted`, `forward.credential_unreadable`, `alarm.failed`, `jetstream_disconnected`, `verify_failed` counters.
+
+## Sign-out and disconnect
+
+Disconnect always deletes the local OAuth grant, including the refresh token and DPoP key. Ordinary sign-out can keep the grant while active protocol credentials still need it. When either action attempts upstream revocation, it makes one attempt bounded by the 10-second outbound deadline and does not retry. A 204 confirms the local action; it does not prove that the authorization server revoked the grant. If remote revocation matters, the user should remove the authorization at the provider.
 
 ## MusicBrainz metadata sync (draft B23)
 

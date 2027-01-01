@@ -284,9 +284,10 @@
       "case": "M2.1.2/redirect_rebinding",
       "target": "packages/atproto/test/safe-fetch.test.ts › 3xx response is refused and Location is not followed",
       "also": [
-        "packages/atproto/test/doh.test.ts › mixed public+private answer set is rejected"
+        "packages/atproto/test/doh.test.ts › mixed public+private answer set is rejected",
+        "worker/test/node/policy-fetch.test.ts › a POST with a form body is sent through the pinned agent with method, headers and body bytes intact, and a lookup answer of 10.0.0.5 is refused with blocked_address before any connect"
       ],
-      "note": "DNS pinning is impossible on Workers (A5); the rebinding TOCTOU residual is probed live (W6-05)."
+      "note": "On Node, policyFetch pins the checked address at connect time; SafeFetch refuses redirects, and private DNS answers are rejected before connect."
     },
     {
       "case": "M2.1.2/fetch_bounds",
@@ -518,8 +519,11 @@
     },
     {
       "case": "M3.2.1/status_contract",
-      "target": "worker/test/http/record-status.test.ts › states indexed/pending/absent/excluded/unknown with cid and revision",
-      "note": "GET /api/v1/operations/{id} is dropped; public indexing status is GET /api/v1/records/status (N2)."
+      "target": "worker/test/node/http/writes.test.ts › GET /api/v1/operations/{id} is 200 for its owner and 404 for any other session",
+      "also": [
+        "worker/test/node/http/writes.test.ts › an HTTP delete failure hides the local record while reporting failure without claiming remote absence"
+      ],
+      "note": "Node restores the owner-bound operations route; GET /api/v1/records/status remains the separate public indexing-status route."
     },
     {
       "case": "M3.2.1/rkey_persistence",
@@ -632,7 +636,8 @@
       "target": "worker/test/write/apply-record.test.ts › two records with identical track and listenedAt under different rkeys are two rows and two listens",
       "also": [
         "packages/core/test/record-key.test.ts › TIDs are monotonic and valid for fixed clock and seeded random"
-      ]
+      ],
+      "note": "Distinct AT URIs at the same timestamp remain distinct indexed listens. Write ingress separately deduplicates an identical listen key without a second operation (ADR 0005 §7.7)."
     },
     {
       "case": "M3.4.2/kill_after_create",
