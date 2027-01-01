@@ -13,6 +13,8 @@
 // sleeps), the host facts and the suite's named tests. Large fixtures live
 // only in this project (ADR 0005 §15.1 gate duration).
 
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { defineConfig } from 'vitest/config';
 import {
@@ -26,7 +28,16 @@ import {
   REPORT_SCHEMA_ID,
 } from '../scripts/benchmark-read-models.ts';
 
-const readIfPresent = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8').trim() : null);
+/** null only when the file does not exist: an unreadable limit must not look like no limit. */
+function readIfPresent(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8').trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+const bundle = `${REPO_ROOT}/worker/dist/node/main.mjs`;
 
 export default defineConfig({
   test: {
@@ -42,6 +53,9 @@ export default defineConfig({
         intervalMs: process.env.ATMUSIC_BENCH_PACED === '1' ? PACED_INTERVAL_MS : 0,
         repoRoot: REPO_ROOT,
         host: hostFacts(readIfPresent),
+        commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim(),
+        bundleSha256: existsSync(bundle) ? createHash('sha256').update(readFileSync(bundle)).digest('hex') : null,
+        command: process.env.ATMUSIC_BENCH_COMMAND ?? 'vitest run --config vitest.bench.config.ts',
         namedTests: namedTests(),
       },
     },

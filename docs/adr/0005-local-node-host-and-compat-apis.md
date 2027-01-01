@@ -1660,12 +1660,12 @@ Every must-fix finding was checked before it was fixed. "Confirmed in code" mean
 |---|---|---|
 | `M1.1.4/required_auth` | `retired:D` | N3-02: `worker/test/node/http/writes.test.ts › no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled` |
 | `M1.2.1/sqlite_tls_features` | `retired:A4` | N0-01: `worker/test/node/scaffold.test.ts › process.versions.sqlite is 3.45 or newer with WAL, STRICT tables and JSON functions working, and process.versions.openssl is present for TLS` |
-| `M1.2.3/packaged_shutdown` | `retired:D` | N3-07: `scripts/test/build-server.test.ts › the bundled main.mjs started with --init on a temporary state directory answers /health/ready, then on SIGTERM sends STOPPING=1 and exits 0 within 30 s` |
+| `M1.2.3/packaged_shutdown` | `retired:D` | N3-07: `scripts/test/build-server.test.ts › packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM` |
 | `M1.3.1/idempotency_scope` | `retired:A11` | N3-02: `worker/test/node/http/writes.test.ts › the same Idempotency-Key from two DIDs creates two operations` |
 | `M1.3.3/owner_private_read` | `retired:A12` | N3-02: `worker/test/node/http/writes.test.ts › GET /api/v1/operations/{id} is 200 for its owner and 404 for any other session` |
 | `M1.3.4/locked_database` | `retired:A1` | N3-07: `scripts/test/build-server.test.ts › a second main.mjs on the same database exits 75 database_locked after the production busy timeout even with a different ATMUSIC_ADMIN_SOCKET, and a stale socket file is replaced` |
 | `M1.4.1/bind_precedence` | `retired:A1` | N3-07: `worker/test/node/run.test.ts › an inherited LISTEN_FDS socket wins over ATMUSIC_LISTEN, which wins over the 127.2.0.1:8888 default` |
-| `M1.4.3/drain_timeout` | `retired:D` | N3-07: `worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, the database is closed and exit(0) is called; the production drain window is 25 s` |
+| `M1.4.3/drain_timeout` | `retired:D` | N3-07: `worker/test/node/outbox/recovery.test.ts › drain_timeout_before_send closes the listener and restart completes one durable PDS write` |
 | `M2.1.3/issuer_mismatch` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › authorization start rejects AS metadata whose issuer differs from the advertised issuer before state or PAR` |
 | `M2.1.3/unsupported_server` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › authorize refuses an authorization server whose metadata lacks PAR or S256 PKCE and stores no state` |
 | `M2.2.2/par_pkce` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › authorize sends PAR with an S256 code_challenge and a private_key_jwt assertion; the verifier and DPoP key exist only sealed in oauth_states` |

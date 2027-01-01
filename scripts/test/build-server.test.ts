@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import * as http from 'node:http';
-import { createServer as createNetServer } from 'node:net';
+import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as sqlite from 'node:sqlite';
@@ -204,6 +204,21 @@ function startMain(env: Record<string, string>, args: string[] = [], cwd = REPO,
     child.on('exit', (code, signal) => r({ code, signal, atMs: Date.now() })),
   );
   return { child, output: () => output, exited };
+}
+
+/**
+ * Starts main.mjs and waits for READY=1. Another process can take the free port
+ * first, so a bind failure is retried on a new one, and `portOf(f)` follows it.
+ */
+async function startReady(f: Fixture, args: string[] = [], cwd = REPO, entry = MAIN): Promise<Proc> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const proc = startMain(f.env, args, cwd, entry);
+    await waitFor(() => notes(f).includes('READY=1') || proc.child.exitCode !== null, 30_000, 'READY=1');
+    if (proc.child.exitCode === null) return proc;
+    if (!proc.output().includes('EADDRINUSE')) throw new Error(`main.mjs exited before READY=1:\n${proc.output()}`);
+    f.env.ATMUSIC_LISTEN = `127.0.0.1:${await freePort()}`;
+  }
+  throw new Error('main.mjs hit EADDRINUSE on all four attempts');
 }
 
 async function runMain(env: Record<string, string>, args: string[] = [], cwd = REPO) {
@@ -442,15 +457,10 @@ describe('build-server and main.mjs', () => {
     const packagedMain = join(extracted, 'worker', 'dist', 'node', 'main.mjs');
     expect(existsSync(packagedMain)).toBe(true);
     const smoke = await fixture();
-    const smokeEnv = { ...smoke.env };
-    delete smokeEnv.ATMUSIC_ASSETS_DIR;
-    const packaged = startMain(smokeEnv, ['--init'], extracted, packagedMain);
-    await waitFor(
-      () => notes(smoke).includes('READY=1') || packaged.child.exitCode !== null,
-      30_000,
-      'candidate READY=1',
-    );
-    expect(notes(smoke), packaged.output()).toContain('READY=1');
+    delete smoke.env.ATMUSIC_ASSETS_DIR;
+    const emptyCwd = mkdtempSync(join(tmpdir(), 'atmusic-candidate-empty-cwd-'));
+    dirs.push(emptyCwd);
+    const packaged = await startReady(smoke, ['--init'], emptyCwd, packagedMain);
     const packagedReady = await get({ port: portOf(smoke) }, '/health/ready');
     expect([packagedReady.status, JSON.parse(packagedReady.body)]).toEqual([200, { status: 'ready' }]);
     const packagedHome = await get({ port: portOf(smoke) }, '/');
@@ -525,9 +535,7 @@ describe('build-server and main.mjs', () => {
 
   it('the bundled main.mjs started with --init on a temporary state directory answers /health/ready, then on SIGTERM sends STOPPING=1 and exits 0 within 30 s', async () => {
     const f = await fixture();
-    const p = startMain(f.env, ['--init']);
-    await waitFor(() => notes(f).includes('READY=1') || p.child.exitCode !== null, 30_000, 'READY=1');
-    expect(notes(f), p.output()).toContain('READY=1');
+    const p = await startReady(f, ['--init']);
     const ready = await get({ port: portOf(f) }, '/health/ready');
     expect([ready.status, JSON.parse(ready.body)]).toEqual([200, { status: 'ready' }]);
     const meta = await get({ port: portOf(f) }, '/api/v1/meta');
@@ -552,6 +560,63 @@ describe('build-server and main.mjs', () => {
       });
     } finally {
       db.close();
+    }
+  }, 60_000);
+
+  it('packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM', async () => {
+    const f = await fixture();
+    const emptyCwd = mkdtempSync(join(tmpdir(), 'atmusic-empty-cwd-'));
+    dirs.push(emptyCwd);
+    const p = await startReady(f, ['--init'], emptyCwd);
+
+    const live = await get({ port: portOf(f) }, '/health/live');
+    expect([live.status, JSON.parse(live.body)]).toEqual([200, { status: 'live' }]);
+    const ready = await get({ port: portOf(f) }, '/health/ready');
+    expect([ready.status, JSON.parse(ready.body)]).toEqual([200, { status: 'ready' }]);
+    const root = await get({ port: portOf(f) }, '/');
+    expect(root.status).toBe(200);
+    expect(root.body).toContain('<!doctype html');
+    const missing = await get({ port: portOf(f) }, '/api/v1/no-such-route');
+    expect(missing.status).toBe(404);
+    expect(JSON.parse(missing.body)).toMatchObject({
+      error: { code: 'not_found', message: expect.any(String), requestId: expect.any(String) },
+    });
+
+    const sentAt = Date.now();
+    expect(p.child.kill('SIGTERM')).toBe(true);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const exit = await Promise.race([
+      p.exited,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('packaged process did not exit within five seconds')), 5_000);
+      }),
+    ]).finally(() => {
+      if (timeout !== undefined) clearTimeout(timeout);
+    });
+    expect(exit).toMatchObject({ code: 0, signal: null });
+    expect(exit.atMs - sentAt).toBeLessThan(5_000);
+    expect(notes(f)).toContain('STOPPING=1');
+  }, 60_000);
+
+  it('packaged_bind_retry: an occupied port is reported as EADDRINUSE and the smoke harness retries on a free one', async () => {
+    const f = await fixture();
+    const holder = createNetServer();
+    await new Promise<void>((resolveListen, reject) => {
+      holder.once('error', reject);
+      holder.listen(0, '127.0.0.1', resolveListen);
+    });
+    const occupiedPort = (holder.address() as AddressInfo).port;
+    f.env.ATMUSIC_LISTEN = `127.0.0.1:${occupiedPort}`;
+    try {
+      const p = await startReady(f, ['--init']);
+      expect(portOf(f)).not.toBe(occupiedPort);
+      expect((await get({ port: portOf(f) }, '/health/ready')).status).toBe(200);
+      expect(holder.listening).toBe(true);
+      expect(p.child.kill('SIGTERM')).toBe(true);
+      expect(await p.exited).toMatchObject({ code: 0, signal: null });
+      expect(notes(f)).toContain('STOPPING=1');
+    } finally {
+      await new Promise<void>((resolveClose) => holder.close(() => resolveClose()));
     }
   }, 60_000);
 
@@ -613,9 +678,7 @@ describe('build-server and main.mjs', () => {
 
   it('a second main.mjs on the same database exits 75 database_locked after the production busy timeout even with a different ATMUSIC_ADMIN_SOCKET, and a stale socket file is replaced', async () => {
     const f = await fixture();
-    const first = startMain(f.env, ['--init']);
-    await waitFor(() => notes(f).includes('READY=1') || first.child.exitCode !== null, 30_000, 'READY=1');
-    expect(notes(f), first.output()).toContain('READY=1');
+    const first = await startReady(f, ['--init']);
     const socketA = join(f.dir, 'run', 'atmusic', 'admin.sock');
 
     // The second instance: same database, its own socket and port.
