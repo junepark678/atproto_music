@@ -58,11 +58,16 @@ The `counters` table (shown by `status`) holds the monotonic operational counts 
 | Exit | Meaning | systemd |
 |---|---|---|
 | 0 | stopped by SIGTERM after the drain (≤ 25 s; `TimeoutStopSec=30s`) | — |
-| 78 | configuration: a missing or invalid variable, a forbidden runtime variable (`NODE_OPTIONS`, a proxy, `SSL_CERT_*`), unreadable secrets, a missing database without `--init`, or a pre-migration backup refused for lack of space (`ATMUSIC_MIN_FREE_BYTES`). The message names the variable. | never restarted (`RestartPreventExitStatus=78 75`) |
-| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses | never restarted |
+| 78 | configuration: a missing or invalid variable, a forbidden runtime variable (`NODE_OPTIONS`, a proxy, `SSL_CERT_*`), unreadable secrets, a missing database without `--init`, or a pre-migration backup refused for lack of space (`ATMUSIC_MIN_FREE_BYTES`). The message names the variable. | never restarted (`RestartPreventExitStatus=78`) |
+| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses | restarted with the same backoff: a predecessor stuck after a watchdog kill eventually releases the lock |
 | 1 | anything else | `Restart=on-failure`, 2 s growing to 2 min, at most 10 starts in 10 min |
 
-After fixing a 78 or 75: `systemctl --user reset-failed atmusic && systemctl --user start atmusic`.
+After fixing a 78, or when 75 exhausts the start limit: `systemctl --user reset-failed atmusic && systemctl --user start atmusic`. If you enabled `atmusic.socket`, the start limit fails it too, so recover both, socket first:
+
+```sh
+systemctl --user reset-failed atmusic.socket atmusic.service
+systemctl --user start atmusic.socket atmusic.service
+```
 
 ## Secrets
 
@@ -101,7 +106,7 @@ On **compromise**, remove the key at once (steps 5 only): every session bound to
 
 ## Upgrades and rollback
 
-Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. Every green commit on `master` is deployed by `atmusic-deploy.timer`. To roll back, stop the timer, point `~/.local/lib/atmusic/current` back to the retained release, restart `atmusic`, check `/health/ready`, and start the timer again only when `master` has the fix. Never restore a backup to roll back code. See [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback).
+Build outside the service from a separate, clean checkout with `scripts/install-local.sh --no-init --rev "$sha"` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user daemon-reload`, `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. This is a generic local-host runbook, not deployment authorization: the current [M6 deployment safety plan](verification/milestones/m6-deployment-plan.md) is **NO-GO**, and its gates override these steps. For rollback, follow the exact [deploy/local-node.md procedure](deploy/local-node.md#rollback). Never restore a backup to roll back code.
 
 ## Restore is disaster recovery
 
