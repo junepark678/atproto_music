@@ -39,14 +39,14 @@ test('Node defaults come from the example env and only headers are emitted', () 
     expect(result.status).toBe(0);
     expect(files(out)).toEqual(['_headers']);
     const headers = readFileSync(join(out, '_headers'), 'utf8');
-    expect(headers).toContain("connect-src 'self'");
+    expect(headers).toContain("connect-src 'self';");
     expect(headers).not.toContain('https:;');
     expect(headers).not.toContain('oauth');
     expect(headers).toContain("frame-ancestors 'none'");
     expect(headers).toContain("require-trusted-types-for 'script'");
     expect(headers).toContain('/assets/*\n  Cache-Control: public, max-age=31536000, immutable');
     expect(headers).toContain('/\n  Cache-Control: no-cache\n/index.html\n  Cache-Control: no-cache');
-    expect(CSP).toContain("connect-src 'self'");
+    expect(CSP).toContain("connect-src 'self';");
     expect(CLIENT_NAME).toBe('AT Protocol Music');
   } finally {
     rmSync(out, { recursive: true, force: true });
@@ -74,7 +74,7 @@ test("gen-config writes no oauth/client-metadata.json, sets connect-src 'self', 
     const result = run(['--origin', 'https://music.test', '--prefix', 'org.example.music', '--out', out]);
     expect(result.status).toBe(0);
     expect(files(out)).toEqual(['_headers']);
-    expect(readFileSync(join(out, '_headers'), 'utf8')).toContain("connect-src 'self'");
+    expect(readFileSync(join(out, '_headers'), 'utf8')).toContain("connect-src 'self';");
     const paths = SPA_ROUTES.map(({ path }) => path);
     expect(paths).toContain('/lastfm/authorize');
     expect(paths).toContain('/settings/links');

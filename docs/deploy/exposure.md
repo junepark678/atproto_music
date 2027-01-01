@@ -14,6 +14,7 @@ Common to all three:
 
 - `/oauth/client-metadata.json` and `/oauth/jwks.json` must stay publicly reachable: the authorization servers fetch them at every sign-in and refresh, and cache them for 10 minutes.
 - Some scrobbler apps require HTTPS and a real domain; every option provides both.
+- Sign-in works only over HTTPS at the public origin. The session and sign-in cookies are always `Secure`, `HttpOnly` and `__Host-` prefixed, although the proxy reaches the port over plain HTTP. `X-Forwarded-Proto` and `X-Forwarded-Host` are ignored. The proxy must pass `Cookie`, `Set-Cookie` and `Origin` through unchanged.
 - No other process on this host may listen on a trusted proxy address (loopback) and relay public traffic to the port with the configured header taken from the client. A same-host process can always forge the header; that residual is accepted on a single-user host ([operations.md](../operations.md#same-uid-exposure-and-the-dedicated-user-option)).
 
 ## Option A: Cloudflare Tunnel (recommended)
