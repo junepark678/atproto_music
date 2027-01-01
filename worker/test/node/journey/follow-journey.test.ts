@@ -1,8 +1,9 @@
 // Current Node BFF → outbox → DPoP fixture PDS → verified drain → public feed.
 // In-process integration evidence, deliberately not browser/live acceptance.
+import { SUBSCRIBE_NSID } from '@atmusic/atproto/test-support/fake-jetstream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { checkResponse } from '../../acceptance/support/openapi';
-import { closeWorlds, SCROBBLE, startWorld, T0 } from './world';
+import { ALICE, BOB, closeWorlds, SCROBBLE, type Signed, startWorld, T0 } from './world';
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -101,4 +102,90 @@ it('queued and published-but-unverified follows are excluded from following feed
   await w.until(() => w.count('follows', 'actor = ? AND subject = ?', alice.did, bob.did) === 0);
   expect(await feed('following')).toEqual([]);
   expect(await feed('global')).toEqual(global);
+}, 60_000);
+
+it('public_lists: followers and following hold the confirmed Alice edge while Carol → Bob is queued or published but unverified', async () => {
+  const carolDid = 'did:plc:carolcarolcarolcarolcaro';
+  const { w, alice, bob } = await startWorld({ env: { ATMUSIC_SIGNIN_DIDS: `${ALICE},${BOB},${carolDid}` } });
+  const carol = await w.addUser('carol', carolDid);
+  const follow = async (as: Signed) => {
+    const res = await w.send('PUT', `/api/v1/follows/${bob.did}`, { as });
+    expect(res.status).toBe(202);
+    return (res.body as { operation: { id: string } }).operation.id;
+  };
+  const list = async (did: string, direction: 'followers' | 'following') => {
+    const res = await w.send('GET', `/api/v1/users/${did}/${direction}`);
+    expect(res.status).toBe(200);
+    expect(checkResponse('GET', `/api/v1/users/{did}/${direction}`, res)).toBe('valid');
+    return (res.body as { items: unknown[] }).items;
+  };
+  await follow(await w.signIn(alice));
+  await w.until(() => w.count('follows', 'actor = ? AND subject = ?', alice.did, bob.did) === 1);
+  const followers = await list(bob.did, 'followers');
+  const following = await list(alice.did, 'following');
+  expect(followers).toMatchObject([{ actor: alice.did, subject: bob.did }]);
+  expect(following).toEqual(followers);
+
+  // Carol is an active account before she follows, so only the missing proof can hide her edge.
+  const signedCarol = await w.signIn(carol, { current: false });
+  await w.until(() => w.count('users', 'did = ? AND active = 1', carol.did) === 1, { stepMs: 60_000 });
+  const pending = await follow(signedCarol);
+  expect(w.count('operations', 'id = ? AND state = ?', pending, 'queued')).toBe(1);
+  expect(await list(bob.did, 'followers')).toEqual(followers);
+  expect(await list(alice.did, 'following')).toEqual(following);
+
+  // The PDS has Carol's record, but no proof has run.
+  await w.pump({ core: false });
+  expect(w.count('operations', 'id = ? AND state = ?', pending, 'succeeded')).toBe(1);
+  expect(await list(bob.did, 'followers')).toEqual(followers);
+  expect(await list(alice.did, 'following')).toEqual(following);
+
+  await w.until(() => w.count('follows', 'actor = ? AND subject = ?', carol.did, bob.did) === 1);
+  expect(await list(bob.did, 'followers')).toHaveLength(2);
+}, 60_000);
+
+it('upstream_offline: with the PDS and Jetstream down, a write stays queued with bounded requests, health is 200 and the feed says stale', async () => {
+  const { w, alice } = await startWorld();
+  const owner = await w.signIn(alice);
+  const down = { kind: 'status', status: 503, error: 'UpstreamUnavailable', message: 'offline' } as const;
+  w.pds.fail({}, down, Number.POSITIVE_INFINITY);
+  w.jetstream.faults.add({ nsid: SUBSCRIBE_NSID }, down, Number.POSITIVE_INFINITY);
+  for (const c of w.jetstream.live()) c.close(1011, 'fixture outage');
+  await w.pump();
+
+  const pdsCalls = w.pds.calls.entries.length;
+  const jetstreamCalls = w.jetstream.calls.entries.length;
+  const accepted = await w.send('POST', '/api/v1/scrobbles', {
+    as: owner,
+    body: { artist: 'Björk', track: 'Unison', listenedAt: '2026-01-15T11:58:00Z' },
+    headers: { 'idempotency-key': 'upstream-offline-write' },
+  });
+  expect(accepted.status).toBe(202);
+  const { id } = (accepted.body as { operation: { id: string } }).operation;
+  const sent = () => [w.pds.calls.entries.length - pdsCalls, w.jetstream.calls.entries.length - jetstreamCalls];
+  const rounds = 12;
+  for (let i = 0; i < rounds; i++) {
+    await w.pump();
+    // Running again before any delay has passed sends nothing to either upstream.
+    const before = sent();
+    await w.pump();
+    expect(sent()).toEqual(before);
+    w.advance(30_000);
+  }
+
+  // Six minutes of outage: the write is kept, and backoff sends fewer requests than there were rounds.
+  expect(w.count('operations', 'id = ? AND state = ?', id, 'queued')).toBe(1);
+  const writes = w.pds.calls.entries.slice(pdsCalls);
+  expect(writes.map((c) => c.nsid)).toEqual(writes.map(() => 'com.atproto.repo.createRecord'));
+  for (const requests of sent()) {
+    expect(requests).toBeGreaterThan(1);
+    expect(requests).toBeLessThan(rounds);
+  }
+
+  expect(await w.send('GET', '/health/live')).toMatchObject({ status: 200, body: { status: 'live' } });
+  expect(await w.send('GET', '/health/ready')).toMatchObject({ status: 200, body: { status: 'ready' } });
+  const feed = await w.send('GET', '/api/v1/feed?scope=global');
+  expect(feed.status).toBe(200);
+  expect(checkResponse('GET', '/api/v1/feed', feed)).toBe('valid');
+  expect(feed.body).toMatchObject({ items: [], indexing: { state: 'stale', caughtUp: false } });
 }, 60_000);

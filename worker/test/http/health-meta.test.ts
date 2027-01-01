@@ -386,6 +386,9 @@ it('ready 200 and meta indexing stale while the index reports the socket disconn
   expect(checkpoint).toEqual({ connected: 0, updated_at_ms: now - 360_000 });
 
   // Readiness is about storage, not the upstream: still 200 (the composition's probes and the index's).
+  const liveHttp = await outage.send('GET', '/health/live');
+  expect(liveHttp.status).toBe(200);
+  expect(liveHttp.body).toEqual({ status: 'live' });
   const readyHttp = await outage.send('GET', '/health/ready');
   expect(readyHttp.status).toBe(200);
   expect(readyHttp.body).toEqual({ status: 'ready' });
