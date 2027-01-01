@@ -139,6 +139,10 @@ it('verified handle 200; unresolved 404; mismatch 422', async () => {
   expect(missing.body).toEqual(errorOf('not_found', 'The resource is absent or inactive.'));
   expect(missing.res.headers.get('cache-control')).toBe('no-store');
   expect(kit.doh.count(`_atproto.${GONE}`, 'TXT')).toBe(1);
+  // A domain that does not exist is as unresolved.
+  kit.doh.nxdomain('typo.test');
+  const typo = await resolve(ctx, '?handle=typo.test');
+  expect([typo.status, typo.body.error.code]).toEqual([404, 'not_found']);
 
   // --- Mismatch (unverified alias): mallory.test points at Alice's DID, but
   // Alice's document claims alice.test, so the alias is never confirmed.
@@ -194,6 +198,7 @@ it('verified handle 200; unresolved 404; mismatch 422', async () => {
     'alice.test',
     'alice.test',
     GONE,
+    'typo.test',
     'mallory.test',
     'twins.test',
     'bob.test',

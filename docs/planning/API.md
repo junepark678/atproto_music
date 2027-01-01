@@ -144,7 +144,7 @@ The existing [`link.json`](../../api/examples/v1.2/link.json) fixture shows a cu
 | --- | --- | --- | --- |
 | GET `/oauth/jwks.json` | none | none | 200 `{keys: [{kty:"EC", crv:"P-256", x, y, kid, alg:"ES256", use:"sig"}]}`, never `d` (§5.4) |
 | POST `/api/v1/auth/start` | Origin only | `{handle}` | 200 `{authorizeUrl}` and the `__Host-atmusic_oauth` cookie; 403 `csrf_failed` or `signin_not_allowed`, 422 `fields.handle`, 429 (10/min per IP), 502 `oauth_upstream` |
-| GET `/oauth/callback` | `__Host-atmusic_oauth` | `state`, `code`, `iss` or `error` | 303 to `/` (or `/signin?error=denied`) with the session cookie; 403 `oauth_binding_mismatch` or `signin_not_allowed`, 502 `oauth_upstream` |
+| GET `/oauth/callback` | `__Host-atmusic_oauth` | `state`, `code`, `iss` or `error` | 303 to `/` with the session cookie, or to `/signin?error=denied` or `provider` after an AS error; 403 `oauth_binding_mismatch` or `signin_not_allowed`, 502 `oauth_upstream`, which a page navigation accepting `text/html` gets as 303 to `/signin?error=expired`, `mismatch`, `not_allowed` or `provider` |
 | GET `/api/v1/auth/session` | session | none | 200 Session; 401 |
 | POST `/api/v1/auth/logout` | session + CSRF | `{everywhere?}` | 204 |
 | DELETE `/api/v1/account/connection` | session + CSRF | none | 204: OAuth session revoked and deleted, every web session, protocol credential and link deleted, unsent operations cancelled |

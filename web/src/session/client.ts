@@ -208,7 +208,11 @@ export class SessionClient {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ handle }),
     });
-    if (!response.ok) throw new Error(`Sign-in could not be started (${response.status})`);
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null;
+      const code = body?.error?.code;
+      throw new SignInStartError(response.status, typeof code === 'string' ? code : null);
+    }
     const result = (await response.json()) as { authorizeUrl: string };
     if (typeof result.authorizeUrl !== 'string') throw new Error('Invalid sign-in response');
     return result.authorizeUrl;
@@ -254,6 +258,18 @@ export class SessionClient {
 
 function sameSession(a: Session | null, b: Session | null): boolean {
   return a?.did === b?.did && a?.csrfToken === b?.csrfToken && a?.status === b?.status;
+}
+
+/** POST /api/v1/auth/start refused the sign-in. */
+export class SignInStartError extends Error {
+  constructor(
+    readonly status: number,
+    /** The server's error code, when it sent one. */
+    readonly code: string | null,
+  ) {
+    super(`Sign-in could not be started (${status})`);
+    this.name = 'SignInStartError';
+  }
 }
 
 /** A fixed, non-secret error used when a stale account view tries to write. */

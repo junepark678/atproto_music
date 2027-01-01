@@ -99,7 +99,20 @@ export function portsFromEnv(env: NodeJS.ProcessEnv = process.env): E2ePorts {
   };
 }
 
-export type AccountName = 'alice' | 'bob' | 'carol';
+/**
+ * `listener-*` accounts exist only in the Playwright stack and are indexed once
+ * a spec notifies them: alice, bob and carol of docs/planning/TESTING.md with
+ * the shared read-model fixture's scrobbles, one account without records, one
+ * whose only scrobble names no album, and the writer of publishing.spec.ts.
+ */
+export type ListenerName =
+  | 'listener-alice'
+  | 'listener-bob'
+  | 'listener-carol'
+  | 'listener-empty'
+  | 'listener-single'
+  | 'listener-writer';
+export type AccountName = 'alice' | 'bob' | 'carol' | ListenerName;
 
 export interface E2eAccount {
   name: AccountName;
@@ -363,14 +376,16 @@ export interface DevEnv {
   close(): Promise<void>;
 }
 
+type DevAccountName = Exclude<AccountName, ListenerName>;
+
 /** Account passwords: fixed (the network is local and lives only for one run). */
-const PASSWORDS: Readonly<Record<AccountName, string>> = {
+const PASSWORDS: Readonly<Record<DevAccountName, string>> = {
   alice: 'alice-e2e-password',
   bob: 'bob-e2e-password',
   carol: 'carol-e2e-password',
 };
 
-async function createAccount(pds: TestPds, name: AccountName, pdsHost: string): Promise<E2eAccount> {
+async function createAccount(pds: TestPds, name: DevAccountName, pdsHost: string): Promise<E2eAccount> {
   const handle = `${name}.test`;
   const agent = pds.getAgent();
   const res = await agent.createAccount({ email: `${name}@e2e.test`, handle, password: PASSWORDS[name] });

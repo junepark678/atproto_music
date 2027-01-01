@@ -1,9 +1,10 @@
 // The shell shows the signed-in account's verified handle (state.handle) once
-// known, and "your account" until then; it never shows the DID. The AppView's
-// profile carries the handle only after the bidirectional check
-// (Profile.handle is null otherwise), so the screens ask for the session DID's
-// profile once per session and record the handle. A profile that is not
-// indexed yet (404) leaves "your account".
+// known, and "your account" until then; it never shows the DID. The session
+// carries the handle verified at sign-in; the AppView's profile carries the
+// current one only after the bidirectional check (Profile.handle is null
+// otherwise), so the screens ask for the session DID's profile once per session
+// and record the handle. A profile that is not indexed yet (404), as right
+// after the first sign-in, leaves the session's handle.
 
 import type { Did, Handle, Profile } from '@atmusic/core/api-types';
 import { type Signal, signal } from '@preact/signals';

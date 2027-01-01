@@ -6,9 +6,10 @@ import { followView } from '../../src/components/follow-button';
 import type { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import type { OutboxOperation } from '../../src/outbox/overlay';
-import type { Session } from '../../src/session/client';
+import { type Session, sessionClient } from '../../src/session/client';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
-import { DID, example, META, mountOwned, ownTest, SESSION, settleRouteImport } from './support';
+import { signIn, stubServer } from '../cookie-session';
+import { DID, example, META, manualServices, mountOwned, ownTest, SESSION, settleRouteImport } from './support';
 
 /** The owner's profile page with every profile read held until the test answers it with a handle. */
 async function mountOwnProfile(signal: AbortSignal) {
@@ -31,6 +32,73 @@ async function mountOwnProfile(signal: AbortSignal) {
     held,
     heading: () => app.root.querySelector('.profile-header h1')?.textContent,
     shell: () => app.root.querySelector('.session-identity .handle')?.textContent,
+  };
+}
+
+const VISITOR: Session = {
+  ...SESSION,
+  did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'],
+  handle: 'bob.test' as Session['handle'],
+  username: 'bob',
+};
+
+/** Alice's profile on a deployment with publication, first seen by an anonymous viewer. */
+async function mountPublishingProfile(signal: AbortSignal) {
+  const owner = ownTest(signal);
+  const meta: Meta = { ...META, capabilities: [...META.capabilities, 'publication'] };
+  const api = new ApiClient({
+    fetch: owner.wrapFetch(async (input) => {
+      const path = new URL(String(input), 'https://music.test').pathname;
+      if (path === '/api/v1/meta') return Response.json(meta);
+      if (path.endsWith('/profile')) return Response.json(example('profile'));
+      if (path.endsWith('/stats')) return Response.json(example('stats'));
+      if (path.endsWith('/scrobbles')) return Response.json(example('scrobble-page'));
+      if (path.endsWith('/following')) return Response.json(example('follow-page'));
+      return Response.json({ error: { code: 'not_found', message: 'not found', requestId: 'test' } }, { status: 404 });
+    }),
+  });
+  const state = createAppState({ api });
+  state.meta.value = meta;
+  const outbox = {
+    did: DID,
+    session: SESSION,
+    refresh: vi.fn(async () => undefined),
+    list: vi.fn(async () => []),
+    subscribe: vi.fn(() => () => undefined),
+  } as unknown as OutboxService;
+  const mutableOutbox = outbox as unknown as { did: string; session: Session };
+  const services: ScreenServices = {
+    clock: { nowMs: () => Date.parse('2026-01-15T12:00:00Z') },
+    random: { bytes: (n) => new Uint8Array(n), float: () => 0 },
+    ticker: { every: () => () => undefined },
+    session: async () => ({
+      signIn: async () => undefined,
+      signOut: async () => undefined,
+      expiry: async () => null,
+    }),
+    outbox: async () => outbox,
+    closeOutbox: async () => undefined,
+  };
+  owner.setUrl(`/u/${DID}`);
+  const root = document.createElement('div');
+  const ownedRoot = owner.registerRoot(root);
+  ownedRoot.mount(
+    <AppStateContext.Provider value={state}>
+      <ServicesProvider value={services}>
+        <App state={state} loadMetaOnMount={false} />
+      </ServicesProvider>
+    </AppStateContext.Provider>,
+  );
+  await settleRouteImport();
+  await vi.waitFor(() => expect(root.querySelector('.profile-header')).not.toBeNull());
+  // owner cleanup also owns this hand-rendered root.
+  return {
+    root,
+    signInAs(session: Session) {
+      mutableOutbox.did = session.did;
+      mutableOutbox.session = session;
+      state.session.value = session;
+    },
   };
 }
 
@@ -166,9 +234,19 @@ describe('web/test/routes/profile.test.tsx', () => {
   it('a refreshed verified handle updates on the same DID route', async ({ signal }) => {
     const owner = ownTest(signal);
     let reads = 0;
+    let historyReads = 0;
     const profile = example<Record<string, unknown>>('profile');
+    const page = example<{ items: Array<Record<string, unknown>> }>('scrobble-page');
+    const items = ['r03', 'r02', 'r01'].map((rkey) => ({
+      ...page.items[0],
+      uri: `at://${DID}/com.example.atmusic.scrobble/${rkey}`,
+    }));
     const app = mountOwned(owner, `/u/${DID}`, async (input) => {
       const url = new URL(String(input), 'https://music.test');
+      if (url.pathname.endsWith('/scrobbles')) {
+        historyReads++;
+        return Response.json({ ...page, items });
+      }
       if (url.pathname.endsWith('/profile')) {
         reads++;
         return Response.json({ ...profile, handle: reads === 1 ? 'alice.test' : 'new-alice.test' });
@@ -177,9 +255,19 @@ describe('web/test/routes/profile.test.tsx', () => {
     });
     await settleRouteImport();
     await vi.waitFor(() => expect(app.root.textContent).toContain('@alice.test'));
+    const history = () =>
+      [...app.root.querySelectorAll('ol[aria-label="Listening history"] > li')].map((li) =>
+        li.getAttribute('data-uri'),
+      );
+    await vi.waitFor(() => expect(history()).toHaveLength(items.length));
+    const before = history();
+    expect(before).toEqual(items.map((item) => item.uri));
     app.root.querySelector<HTMLButtonElement>('button')!.click();
     await vi.waitFor(() => expect(app.root.textContent).toContain('@new-alice.test'));
     expect(window.location.pathname).toBe(`/u/${DID}`);
+    await new Promise((done) => setTimeout(done, 20));
+    expect(history()).toEqual(before);
+    expect(historyReads).toBe(1);
     app.cleanup();
   });
 
@@ -262,6 +350,114 @@ describe('web/test/routes/profile.test.tsx', () => {
     op.kind = 'follow_delete';
     const stoppedUnfollow = followView({ viewer: SESSION.did, subject: DID, ops: [op], edge: true });
     expect(stoppedUnfollow.action).toBe('unfollow');
+  });
+
+  it('following another person stays pending until the index confirms it, and a failed unfollow keeps the follow and can be retried', async ({
+    signal,
+  }) => {
+    const bob = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+    const follow = `at://${SESSION.did}/com.example.atmusic.follow/fbob`;
+    const profile = example<Record<string, unknown>>('profile');
+    const followPage = example<{ items: Array<Record<string, unknown>> }>('follow-page');
+    /** What the AppView has indexed. */
+    let followed = false;
+    let operation: Record<string, unknown> = {};
+    let recordState = 'unknown';
+    const writes: Array<{ method: string; key: string }> = [];
+    const owner = ownTest(signal);
+    sessionStorage.clear();
+    sessionClient().unauthorized();
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const path = decodeURIComponent(new URL(String(input), 'https://music.test').pathname);
+      if (path === `/api/v1/follows/${bob}`) {
+        writes.push({ method: init.method ?? '', key: new Headers(init.headers).get('Idempotency-Key') ?? '' });
+        recordState = 'unknown';
+        operation = {
+          id: `op-${writes.length}`,
+          kind: init.method === 'PUT' ? 'follow.put' : 'follow.delete',
+          origin: 'web',
+          state: 'queued',
+          attempts: 0,
+          createdAt: '2026-01-15T12:00:00Z',
+          updatedAt: '2026-01-15T12:00:00Z',
+        };
+        return Response.json({ operation }, { status: 202 });
+      }
+      if (path === `/api/v1/operations/${operation.id}`) return Response.json(operation);
+      if (path === '/api/v1/records/status') return Response.json({ uri: follow, state: recordState });
+      throw new Error(`unexpected request ${path}`);
+    });
+    const { services, tick, active } = manualServices();
+    const app = mountOwned(
+      owner,
+      `/u/${bob}`,
+      async (input) => {
+        const path = new URL(String(input), 'https://music.test').pathname;
+        if (path === '/api/v1/meta')
+          return Response.json({ ...META, capabilities: [...META.capabilities, 'publication'] });
+        if (path.endsWith('/profile'))
+          return Response.json({ ...profile, did: bob, handle: 'bob.test', followerCount: followed ? 1 : 0 });
+        if (path.endsWith('/following'))
+          return Response.json({
+            ...followPage,
+            items: followed ? [{ ...followPage.items[0], did: SESSION.did, subject: bob }] : [],
+            nextCursor: null,
+          });
+        return undefined;
+      },
+      services,
+    );
+    await signIn(SESSION, app.state);
+    await settleRouteImport();
+    const status = () => app.root.querySelector('.follow-status')?.textContent;
+    const buttons = () => [...app.root.querySelectorAll<HTMLButtonElement>('.follow-control button')];
+    const labels = () => buttons().map((button) => button.textContent);
+    const followers = () => app.root.querySelector('[data-count="followers"]')?.textContent;
+    const poll = async () => {
+      await vi.waitFor(() => expect(active()).toBeGreaterThan(0));
+      tick();
+      await new Promise((done) => setTimeout(done, 20));
+    };
+    await vi.waitFor(() => expect(status()).toBe('Not following'));
+    expect(labels()).toEqual(['Follow']);
+
+    buttons()[0]!.click();
+    await vi.waitFor(() => expect(status()).toBe('Follow queued'));
+    await poll();
+    expect([status(), labels(), followers()]).toEqual(['Follow queued', [], '0']);
+    operation = { ...operation, state: 'succeeded', uri: follow };
+    await poll();
+    expect([status(), labels(), followers()]).toEqual(['Follow published to your PDS; waiting for the index', [], '0']);
+    recordState = 'indexed';
+    followed = true;
+    await poll();
+    await vi.waitFor(() => expect(followers()).toBe('1'));
+    expect([status(), labels()]).toEqual(['Following (confirmed)', ['Unfollow']]);
+
+    buttons()[0]!.click();
+    await vi.waitFor(() => expect(status()).toBe('Unfollow queued'));
+    operation = { ...operation, state: 'failed', error: 'remote_invalid' };
+    await poll();
+    const failure =
+      'Unfollow failed (remote_invalid). Your follow record was not removed; you still follow this account.';
+    await vi.waitFor(() => expect(active()).toBe(0));
+    expect([status(), labels(), followers()]).toEqual([failure, ['Unfollow'], '1']);
+
+    buttons()[0]!.click();
+    await vi.waitFor(() => expect(status()).toBe('Unfollow queued'));
+    operation = { ...operation, state: 'succeeded', uri: follow };
+    recordState = 'absent';
+    followed = false;
+    await poll();
+    await vi.waitFor(() => expect(followers()).toBe('0'));
+    expect([status(), labels()]).toEqual(['Not following (unfollow confirmed)', ['Follow']]);
+
+    expect(writes.map(({ method }) => method)).toEqual(['PUT', 'DELETE', 'DELETE']);
+    expect(new Set(writes.map(({ key }) => key)).size).toBe(3);
+    app.cleanup();
+    await services.closeOutbox();
+    sessionStorage.clear();
+    sessionClient().unauthorized();
   });
 
   it("a scrobble whose index confirmation stopped reads as not confirmed in the owner's history, not as waiting", async ({
@@ -347,80 +543,30 @@ describe('web/test/routes/profile.test.tsx', () => {
   });
 
   it('owner profiles have no follow control and anonymous viewers get a sign-in action', async ({ signal }) => {
-    const owner = ownTest(signal);
-    const app = mountOwned(owner, `/u/${DID}`);
-    await settleRouteImport();
-    await vi.waitFor(() => expect(app.root.querySelector('.profile-header')).not.toBeNull());
-    expect(app.root.textContent).toContain('Sign in to follow this account');
-    app.state.session.value = SESSION;
-    await vi.waitFor(() => expect(app.root.querySelector('.profile-header')).not.toBeNull());
-    expect(app.root.querySelector('.follow-control')).toBeNull();
-    app.cleanup();
+    const { root, signInAs } = await mountPublishingProfile(signal);
+    const action = root.querySelector('.profile-header [data-state="signin-required"]');
+    expect(action?.textContent).toContain('Sign in to follow this account.');
+    expect(action?.querySelector('a')?.getAttribute('href')).toBe('/signin');
+    expect(root.querySelector('.follow-control')).toBeNull();
+
+    signInAs(VISITOR);
+    await vi.waitFor(() => expect(root.querySelector('.follow-control')).not.toBeNull());
+    expect(root.querySelector('.profile-header [data-state="signin-required"]')).toBeNull();
+
+    signInAs(SESSION);
+    // The owner's outbox is ready, which is all a follow control waits for.
+    await vi.waitFor(() => expect(root.querySelector('button.delete')).not.toBeNull());
+    expect(root.querySelector('.follow-control')).toBeNull();
+    expect(root.querySelector('.profile-header [data-state="signin-required"]')).toBeNull();
   });
 
   it('shows delete controls only on the signed-in owner’s records', async ({ signal }) => {
-    const owner = ownTest(signal);
-    const meta: Meta = { ...META, capabilities: [...META.capabilities, 'publication'] };
-    const api = new ApiClient({
-      fetch: owner.wrapFetch(async (input) => {
-        const path = new URL(String(input), 'https://music.test').pathname;
-        if (path === '/api/v1/meta') return Response.json(meta);
-        if (path.endsWith('/profile')) return Response.json(example('profile'));
-        if (path.endsWith('/stats')) return Response.json(example('stats'));
-        if (path.endsWith('/scrobbles')) return Response.json(example('scrobble-page'));
-        if (path.endsWith('/following')) return Response.json(example('follow-page'));
-        return Response.json(
-          { error: { code: 'not_found', message: 'not found', requestId: 'test' } },
-          { status: 404 },
-        );
-      }),
-    });
-    const state = createAppState({ api });
-    state.meta.value = meta;
-    const outbox = {
-      did: DID,
-      session: SESSION,
-      refresh: vi.fn(async () => undefined),
-      list: vi.fn(async () => []),
-      subscribe: vi.fn(() => () => undefined),
-    } as unknown as OutboxService;
-    const mutableOutbox = outbox as unknown as { did: string; session: Session };
-    const services: ScreenServices = {
-      clock: { nowMs: () => Date.parse('2026-01-15T12:00:00Z') },
-      random: { bytes: (n) => new Uint8Array(n), float: () => 0 },
-      ticker: { every: () => () => undefined },
-      session: async () => ({
-        signIn: async () => undefined,
-        signOut: async () => undefined,
-        expiry: async () => null,
-      }),
-      outbox: async () => outbox,
-      closeOutbox: async () => undefined,
-    };
-    owner.setUrl(`/u/${DID}`);
-    const root = document.createElement('div');
-    const ownedRoot = owner.registerRoot(root);
-    ownedRoot.mount(
-      <AppStateContext.Provider value={state}>
-        <ServicesProvider value={services}>
-          <App state={state} loadMetaOnMount={false} />
-        </ServicesProvider>
-      </AppStateContext.Provider>,
-    );
-    await settleRouteImport();
-    await vi.waitFor(() => expect(root.querySelector('.profile-header')).not.toBeNull());
+    const { root, signInAs } = await mountPublishingProfile(signal);
     expect(root.querySelector('button.delete')).toBeNull();
-    const visitor = { ...SESSION, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb', handle: 'bob.test', username: 'bob' };
-    mutableOutbox.did = visitor.did;
-    mutableOutbox.session = visitor;
-    state.session.value = visitor;
+    signInAs(VISITOR);
     await vi.waitFor(() => expect(root.querySelector('.follow-control')).not.toBeNull());
     expect(root.querySelector('button.delete')).toBeNull();
-    mutableOutbox.did = SESSION.did;
-    mutableOutbox.session = SESSION;
-    state.session.value = SESSION;
+    signInAs(SESSION);
     await vi.waitFor(() => expect(root.querySelector('button.delete')).not.toBeNull());
-    expect(root.querySelectorAll('button.delete').length).toBeGreaterThan(0);
-    // owner cleanup also owns this hand-rendered root.
   });
 });

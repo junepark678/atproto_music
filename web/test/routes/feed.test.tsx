@@ -88,7 +88,7 @@ describe('web/test/routes/feed.test.tsx', () => {
 
   it('page two 503 keeps page one and retry appends page two once', async ({ signal }) => {
     const owner = ownTest(signal);
-    let pageTwo = 0;
+    const cursors: Array<string | null> = [];
     const first = example<{
       items: Array<Record<string, unknown>>;
       nextCursor: string | null;
@@ -103,9 +103,10 @@ describe('web/test/routes/feed.test.tsx', () => {
     const app = mountOwned(owner, '/feed', async (input) => {
       const url = new URL(String(input), 'https://music.test');
       if (url.pathname !== '/api/v1/feed') return undefined;
-      if (!url.searchParams.has('cursor')) return Response.json({ ...first, nextCursor: 'retry-cursor' });
-      pageTwo++;
-      if (pageTwo === 1)
+      const cursor = url.searchParams.get('cursor');
+      cursors.push(cursor);
+      if (cursor === null) return Response.json({ ...first, nextCursor: 'retry-cursor' });
+      if (cursors.length === 2)
         return Response.json(
           {
             error: {
@@ -119,14 +120,20 @@ describe('web/test/routes/feed.test.tsx', () => {
       return Response.json({ ...first, items: [second], nextCursor: null });
     });
     await settleRouteImport();
+    const shown = () =>
+      [...app.root.querySelectorAll('#feed-panel li[data-uri]')].map((li) => li.getAttribute('data-uri'));
+    const pageOne = first.items.map((item) => item.uri);
+    expect(pageOne).not.toEqual([]);
     await vi.waitFor(() => expect(app.root.querySelector('button.load-more')).not.toBeNull());
     app.root.querySelector<HTMLButtonElement>('button.load-more')!.click();
     await vi.waitFor(() => expect(app.root.textContent).toContain('More scrobbles could not be loaded'));
-    expect(app.root.textContent).toContain('Jóga');
+    expect(shown()).toEqual(pageOne);
     const retry = [...app.root.querySelectorAll('button')].find((button) => button.textContent?.includes('Try again'));
     retry?.click();
     await vi.waitFor(() => expect(app.root.textContent).toContain('Recovered Track'));
-    expect(app.root.textContent).toContain('Jóga');
+    expect(shown()).toEqual([...pageOne, second.uri]);
+    expect(cursors).toEqual([null, 'retry-cursor', 'retry-cursor']);
+    expect(app.root.textContent).not.toContain('More scrobbles could not be loaded');
     app.cleanup();
   });
 

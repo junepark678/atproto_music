@@ -1437,7 +1437,7 @@
       "get": {
         "operationId": "oauth_callback",
         "summary": "OAuth callback",
-        "description": "Completes the code exchange (ADR 0005 §5.5–§5.7). It requires the __Host-atmusic_oauth cookie whose SHA-256 equals the state binding, always clears that cookie, applies the sign-in policy to the session sub, checks the identity binding, admits the DID, sets __Host-atmusic_session and answers 303 to / (or a known SPA returnTo). An AS error such as access_denied is 303 to /signin?error=denied. A replayed, expired or unknown state, a cookie mismatch or a definite identity mismatch is 403 oauth_binding_mismatch and stores no session; a refused DID is 403 signin_not_allowed (revoked upstream, nothing stored); an identity-resolution error is 502 oauth_upstream with no session cookie.",
+        "description": "Completes the code exchange (ADR 0005 §5.5–§5.7). It requires the __Host-atmusic_oauth cookie whose SHA-256 equals the state binding, always clears that cookie, applies the sign-in policy to the session sub, checks the identity binding, admits the DID, sets __Host-atmusic_session and answers 303 to / (or a known SPA returnTo). An AS error is 303 to /signin?error=denied (access_denied) or /signin?error=provider. A replayed, expired or unknown state, a cookie mismatch or a definite identity mismatch is 403 oauth_binding_mismatch and stores no session; a refused DID is 403 signin_not_allowed (revoked upstream, nothing stored); an identity-resolution error is 502 oauth_upstream with no session cookie. A browser page navigation that accepts text/html gets each of these refusals as 303 to /signin?error=expired, mismatch, not_allowed or provider instead of the JSON body; the cookies are the same.",
         "x-contract": "1.2",
         "security": [],
         "x-auth-mode": "oauth-binding",
@@ -1460,11 +1460,11 @@
         ],
         "responses": {
           "303": {
-            "description": "Signed in, or the AS reported an error.",
+            "description": "Signed in, the AS reported an error, or a browser page navigation was refused.",
             "headers": {
               "Location": {
                 "required": true,
-                "description": "/ or a known SPA path, or /signin?error=denied.",
+                "description": "/ or a known SPA path, or /signin?error= with denied, expired, mismatch, not_allowed or provider.",
                 "schema": {
                   "type": "string",
                   "pattern": "^/"
@@ -8406,7 +8406,7 @@
           "type": "string",
           "maxLength": 128
         },
-        "description": "An AS error such as access_denied: 303 to /signin?error=denied."
+        "description": "An AS error: 303 to /signin?error=denied (access_denied) or /signin?error=provider."
       },
       "LinkState": {
         "name": "state",
