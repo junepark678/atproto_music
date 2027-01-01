@@ -1,7 +1,6 @@
 import { render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/app';
-import { OperationStatus } from '../../src/components/operation-status';
 import { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import type { OutboxOperation } from '../../src/outbox/overlay';
@@ -9,6 +8,7 @@ import { ScrobbleForm } from '../../src/routes/scrobble';
 import { type Session, sessionClient } from '../../src/session/client';
 import { announceSessionReady, listenForSessionReady } from '../../src/session/reauth-channel';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { META, manualServices, mountOwned, ownTest, settleRouteImport } from './support';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -305,31 +305,90 @@ describe('web/test/routes/scrobble.test.tsx', () => {
     await outbox.stop();
   });
 
-  it('excluded or failed status shows the failure code, stops polling and never shows published success', async () => {
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
-      const path = new URL(String(input), 'https://music.test').pathname;
-      if (path === '/api/v1/auth/session') return Response.json(session);
-      if (path === '/api/v1/scrobbles')
-        return Response.json({ operation: { ...operation, id: 'op-excluded', state: 'queued' } }, { status: 202 });
-      if (path === '/api/v1/operations/op-excluded')
-        return Response.json({ ...operation, id: 'op-excluded', state: 'succeeded', uri });
-      if (path === '/api/v1/records/status')
-        return Response.json({ uri, state: 'excluded', reason: 'record_not_visible' });
-      throw new Error(`unexpected request ${path}`);
-    });
-    const outbox = new OutboxService(session, 'com.example.atmusic');
-    await outbox.scrobble({ artist: 'Artist', track: 'Track', listenedAt: '2026-01-15T12:00:00Z' });
-    await outbox.refresh();
-    const row = (await outbox.list()).find((candidate) => candidate.id === 'op-excluded');
-    expect(row?.state).toBe('failed');
-    expect(row?.failureCode).toBe('record_excluded');
-    expect(row?.reason).toBe('record_not_visible');
-    const root = document.createElement('div');
-    render(<OperationStatus op={row!} />, root);
-    expect(root.textContent).toContain('record_not_visible');
-    expect(root.textContent).not.toContain('published to your PDS');
-    render(null, root);
-    await outbox.stop();
+  it('excluded or failed status shows the failure code, stops polling and never shows published success', async ({
+    signal,
+  }) => {
+    const outcomes = [
+      {
+        end: { state: 'failed', error: 'remote_invalid' },
+        record: null,
+        text: 'Scrobble failed (remote_invalid)',
+        tone: 'failed',
+      },
+      {
+        end: { state: 'succeeded', uri },
+        record: { uri, state: 'excluded', reason: 'record_not_visible' },
+        text: 'Excluded by the index: record_not_visible (record_excluded)',
+        tone: 'failed',
+      },
+      {
+        end: { state: 'succeeded', uri },
+        record: { uri, state: 'indexed' },
+        text: 'Indexed: visible in your public history',
+        tone: 'success',
+      },
+    ];
+    const owner = ownTest(signal);
+    for (const { end, record, text, tone } of outcomes) {
+      sessionStorage.clear();
+      sessionClient().unauthorized();
+      let current: Record<string, unknown> = { state: 'queued' };
+      let polls = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), 'https://music.test').pathname;
+        if (path === '/api/v1/auth/session') return Response.json(session);
+        if (path === '/api/v1/scrobbles') return Response.json({ operation: { ...operation, ...current } });
+        if (path === '/api/v1/operations/op-123') {
+          polls++;
+          return Response.json({ ...operation, ...current });
+        }
+        if (path === '/api/v1/records/status' && record !== null) return Response.json(record);
+        throw new Error(`unexpected request ${path}`);
+      });
+      const { services, tick, active } = manualServices();
+      const app = mountOwned(
+        owner,
+        '/scrobble',
+        async (input) =>
+          String(input).endsWith('/meta')
+            ? Response.json({ ...META, capabilities: [...META.capabilities, 'publication'] })
+            : undefined,
+        services,
+      );
+      setSession(app.state, session);
+      await settleRouteImport();
+      await vi.waitFor(() => expect(app.root.querySelector('input[name="artist"]')).not.toBeNull());
+      for (const name of ['artist', 'track']) {
+        const input = app.root.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+        input.value = `Some ${name}`;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      app.root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      const status = () => app.root.querySelector<HTMLElement>('li[data-op-id] .op-status');
+      await vi.waitFor(() => expect(status()?.textContent).toBe('Scrobble queued'));
+
+      // Still pending at the server: another poll, the same words.
+      await vi.waitFor(() => expect(active()).toBe(1));
+      const pending = polls;
+      tick();
+      await vi.waitFor(() => expect(polls).toBeGreaterThan(pending));
+      expect([status()?.textContent, status()?.dataset.tone]).toEqual(['Scrobble queued', 'pending']);
+
+      current = end;
+      tick();
+      await vi.waitFor(() => expect(status()?.textContent).toBe(text));
+      expect(status()?.dataset.tone).toBe(tone);
+      await vi.waitFor(() => expect(active()).toBe(0));
+      const settled = polls;
+      tick();
+      await new Promise((done) => setTimeout(done, 20));
+      expect(polls).toBe(settled);
+      expect(status()?.textContent).toBe(text);
+      app.cleanup();
+      await services.closeOutbox();
+    }
+    sessionStorage.clear();
+    sessionClient().unauthorized();
   });
 
   it('cancels an in-flight operation poll when the page service stops', async () => {

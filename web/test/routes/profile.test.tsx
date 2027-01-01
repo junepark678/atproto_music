@@ -6,9 +6,9 @@ import { followView } from '../../src/components/follow-button';
 import type { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import type { OutboxOperation } from '../../src/outbox/overlay';
-import type { Session } from '../../src/session/client';
+import { type Session, sessionClient } from '../../src/session/client';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
-import { DID, example, META, mountOwned, ownTest, SESSION, settleRouteImport } from './support';
+import { DID, example, META, manualServices, mountOwned, ownTest, SESSION, settleRouteImport } from './support';
 
 /** The owner's profile page with every profile read held until the test answers it with a handle. */
 async function mountOwnProfile(signal: AbortSignal) {
@@ -247,6 +247,115 @@ describe('web/test/routes/profile.test.tsx', () => {
     op.kind = 'follow_delete';
     const stoppedUnfollow = followView({ viewer: SESSION.did, subject: DID, ops: [op], edge: true });
     expect(stoppedUnfollow.action).toBe('unfollow');
+  });
+
+  it('following another person stays pending until the index confirms it, and a failed unfollow keeps the follow and can be retried', async ({
+    signal,
+  }) => {
+    const bob = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb';
+    const follow = `at://${SESSION.did}/com.example.atmusic.follow/fbob`;
+    const profile = example<Record<string, unknown>>('profile');
+    const followPage = example<{ items: Array<Record<string, unknown>> }>('follow-page');
+    /** What the AppView has indexed. */
+    let followed = false;
+    let operation: Record<string, unknown> = {};
+    let recordState = 'unknown';
+    const writes: Array<{ method: string; key: string }> = [];
+    const owner = ownTest(signal);
+    sessionStorage.clear();
+    sessionClient().unauthorized();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const path = decodeURIComponent(new URL(String(input), 'https://music.test').pathname);
+      if (path === '/api/v1/auth/session') return Response.json(SESSION);
+      if (path === `/api/v1/follows/${bob}`) {
+        writes.push({ method: init.method ?? '', key: new Headers(init.headers).get('Idempotency-Key') ?? '' });
+        recordState = 'unknown';
+        operation = {
+          id: `op-${writes.length}`,
+          kind: init.method === 'PUT' ? 'follow.put' : 'follow.delete',
+          origin: 'web',
+          state: 'queued',
+          attempts: 0,
+          createdAt: '2026-01-15T12:00:00Z',
+          updatedAt: '2026-01-15T12:00:00Z',
+        };
+        return Response.json({ operation }, { status: 202 });
+      }
+      if (path === `/api/v1/operations/${operation.id}`) return Response.json(operation);
+      if (path === '/api/v1/records/status') return Response.json({ uri: follow, state: recordState });
+      throw new Error(`unexpected request ${path}`);
+    });
+    const { services, tick, active } = manualServices();
+    const app = mountOwned(
+      owner,
+      `/u/${bob}`,
+      async (input) => {
+        const path = new URL(String(input), 'https://music.test').pathname;
+        if (path === '/api/v1/meta')
+          return Response.json({ ...META, capabilities: [...META.capabilities, 'publication'] });
+        if (path.endsWith('/profile'))
+          return Response.json({ ...profile, did: bob, handle: 'bob.test', followerCount: followed ? 1 : 0 });
+        if (path.endsWith('/following'))
+          return Response.json({
+            ...followPage,
+            items: followed ? [{ ...followPage.items[0], did: SESSION.did, subject: bob }] : [],
+            nextCursor: null,
+          });
+        return undefined;
+      },
+      services,
+    );
+    app.state.session.value = SESSION;
+    await settleRouteImport();
+    const status = () => app.root.querySelector('.follow-status')?.textContent;
+    const buttons = () => [...app.root.querySelectorAll<HTMLButtonElement>('.follow-control button')];
+    const labels = () => buttons().map((button) => button.textContent);
+    const followers = () => app.root.querySelector('[data-count="followers"]')?.textContent;
+    const poll = async () => {
+      await vi.waitFor(() => expect(active()).toBeGreaterThan(0));
+      tick();
+      await new Promise((done) => setTimeout(done, 20));
+    };
+    await vi.waitFor(() => expect(status()).toBe('Not following'));
+    expect(labels()).toEqual(['Follow']);
+
+    buttons()[0]!.click();
+    await vi.waitFor(() => expect(status()).toBe('Follow queued'));
+    await poll();
+    expect([status(), labels(), followers()]).toEqual(['Follow queued', [], '0']);
+    operation = { ...operation, state: 'succeeded', uri: follow };
+    await poll();
+    expect([status(), labels(), followers()]).toEqual(['Follow published to your PDS; waiting for the index', [], '0']);
+    recordState = 'indexed';
+    followed = true;
+    await poll();
+    await vi.waitFor(() => expect(followers()).toBe('1'));
+    expect([status(), labels()]).toEqual(['Following (confirmed)', ['Unfollow']]);
+
+    buttons()[0]!.click();
+    await vi.waitFor(() => expect(status()).toBe('Unfollow queued'));
+    operation = { ...operation, state: 'failed', error: 'remote_invalid' };
+    await poll();
+    const failure =
+      'Unfollow failed (remote_invalid). Your follow record was not removed; you still follow this account.';
+    await vi.waitFor(() => expect(active()).toBe(0));
+    expect([status(), labels(), followers()]).toEqual([failure, ['Unfollow'], '1']);
+
+    buttons()[0]!.click();
+    await vi.waitFor(() => expect(status()).toBe('Unfollow queued'));
+    operation = { ...operation, state: 'succeeded', uri: follow };
+    recordState = 'absent';
+    followed = false;
+    await poll();
+    await vi.waitFor(() => expect(followers()).toBe('0'));
+    expect([status(), labels()]).toEqual(['Not following (unfollow confirmed)', ['Follow']]);
+
+    expect(writes.map(({ method }) => method)).toEqual(['PUT', 'DELETE', 'DELETE']);
+    expect(new Set(writes.map(({ key }) => key)).size).toBe(3);
+    app.cleanup();
+    await services.closeOutbox();
+    sessionStorage.clear();
+    sessionClient().unauthorized();
   });
 
   it("a scrobble whose index confirmation stopped reads as not confirmed in the owner's history, not as waiting", async ({
