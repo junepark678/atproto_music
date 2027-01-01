@@ -1,5 +1,5 @@
 import { SESSION_DID_HEADER } from '@atmusic/core/api-types';
-import type { BrowserContext, Page } from '@playwright/test';
+import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { chromium } from '@playwright/test';
 import { account, authorizeOnFixtureAs, type E2eAccount, portsFromEnv, readNetwork } from '../../scripts/e2e/dev-env';
 import { E2E_LISTENBRAINZ_USER } from '../../scripts/e2e/fixture-world';
@@ -52,11 +52,22 @@ async function openAliceDraft(page: Page): Promise<void> {
 const seen = (page: Page) =>
   page.evaluate(() => (window as unknown as { seen?: { mixed: boolean; restored: boolean } }).seen);
 
-async function carolCookies(context: BrowserContext) {
-  const page = await context.newPage();
-  await signIn(page, account(readNetwork(), 'carol'));
-  await ensureCarolHistory(page);
-  return context.cookies();
+const sessions = new Map<string, ReturnType<BrowserContext['cookies']>>();
+/** `who`'s session, which no test ends. The server limits sign-ins, so one serves the whole file. */
+function cookiesOf(browser: Browser, who: 'alice' | 'carol') {
+  const cookies =
+    sessions.get(who) ??
+    (async () => {
+      const context = await browser.newContext(contextOptions);
+      const page = await context.newPage();
+      await signIn(page, account(readNetwork(), who));
+      if (who === 'carol') await ensureCarolHistory(page);
+      const found = await context.cookies();
+      await context.close();
+      return found;
+    })();
+  sessions.set(who, cookies);
+  return cookies;
 }
 
 test('a second tab signing in as another account replaces the first tab’s imports and draft together', async ({
@@ -65,9 +76,7 @@ test('a second tab signing in as another account replaces the first tab’s impo
   page,
 }) => {
   const network = readNetwork();
-  const seed = await browser.newContext(contextOptions);
-  await carolCookies(seed);
-  await seed.close();
+  await cookiesOf(browser, 'carol');
   await signIn(page, account(network, 'alice'));
   await openAliceDraft(page);
 
@@ -88,9 +97,7 @@ test('returning by focus or visibility after the cookie changed never shows both
   context,
   page,
 }) => {
-  const other = await browser.newContext(contextOptions);
-  const cookies = await carolCookies(other);
-  await other.close();
+  const cookies = await cookiesOf(browser, 'carol');
   await signIn(page, account(readNetwork(), 'alice'));
   const aliceCookies = await context.cookies();
 
@@ -103,6 +110,140 @@ test('returning by focus or visibility after the cookie changed never shows both
     await expect(page.getByLabel('Username')).toHaveCount(0);
     expect(await seen(page), event).toEqual({ mixed: false, restored: false });
   }
+});
+
+/** Holds the session checks that follow, until the returned function answers them: truly, or with `status`. */
+async function holdSessionChecks(page: Page) {
+  const gate = Promise.withResolvers<number | undefined>();
+  let holding = true;
+  await page.route('**/api/v1/auth/session', async (route) => {
+    const status = holding ? await gate.promise : undefined;
+    await (status === undefined ? route.continue() : route.fulfill({ status }));
+  });
+  return (status?: number) => {
+    holding = false;
+    gate.resolve(status);
+  };
+}
+const comeBack = (page: Page) => page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')));
+/** Alice's credentials page, scrolled, with a one-time password on it and part of a draft label selected. */
+async function openOneTimePassword(browser: Browser, page: Page) {
+  await page.context().addCookies(await cookiesOf(browser, 'alice'));
+  await page.setViewportSize({ width: 900, height: 420 });
+  await page.goto('/settings/credentials');
+  await page.getByLabel('Label').first().fill('gate test');
+  await page.getByRole('button', { name: 'Create app password' }).click();
+  await expect(page.getByLabel('App password', { exact: true })).toBeVisible();
+  await page.getByLabel('Label').first().fill(DRAFT);
+  await page.evaluate(() => {
+    document.querySelector<HTMLInputElement>('#credential-label')!.setSelectionRange(2, 5);
+    window.scrollTo(0, 160);
+  });
+}
+const layout = (page: Page) =>
+  page.evaluate(() => ({
+    scroll: window.scrollY,
+    height: document.documentElement.scrollHeight,
+    boxes: [...document.querySelectorAll('main h1, main h2, main input, main button:not([role=alert] *)')].map(
+      (element) => JSON.stringify(element.getBoundingClientRect()),
+    ),
+  }));
+
+test('a return to the tab hides private content in place, and the same session gets everything back', async ({
+  browser,
+  page,
+}) => {
+  await openOneTimePassword(browser, page);
+  const secret = page.getByLabel('App password', { exact: true });
+  const before = await layout(page);
+  expect(before.scroll).toBe(160);
+  const answer = await holdSessionChecks(page);
+  const atFirstFrame = await page.evaluate(async () => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise(requestAnimationFrame);
+    return [...document.querySelectorAll('main :is(h1, input, button)')].map((e) => getComputedStyle(e).visibility);
+  });
+  expect(new Set(atFirstFrame)).toEqual(new Set(['hidden']));
+  await expect(secret).toBeHidden();
+  await expect(page.getByRole('main').getByRole('textbox')).toHaveCount(0);
+  await expect(page.getByText('Checking your sign-in…')).toBeInViewport();
+  expect(await layout(page)).toEqual(before);
+  await page.locator('#credential-label').evaluate((input: HTMLInputElement) => input.focus());
+  await expect(page.locator('#credential-label')).not.toBeFocused();
+
+  answer();
+  await expect(secret).toBeVisible();
+  await expect(page.locator('#credential-label')).toBeFocused();
+  await expect(page.locator('#credential-label')).toHaveValue(DRAFT);
+  expect(
+    await page
+      .locator('#credential-label')
+      .evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd]),
+  ).toEqual([2, 5]);
+  expect(await layout(page)).toEqual(before);
+});
+
+test('a failed check keeps private content hidden, and a retry shows only the account it finds', async ({
+  browser,
+  context,
+  page,
+}) => {
+  const cookies = await cookiesOf(browser, 'carol');
+  await openOneTimePassword(browser, page);
+  await context.addCookies(cookies);
+  const answer = await holdSessionChecks(page);
+  await comeBack(page);
+  answer(503);
+  await expect(page.getByText('Your sign-in could not be checked.')).toBeInViewport();
+  await expect(page.getByLabel('App password', { exact: true })).toBeHidden();
+  await expect(page.locator('#credential-label')).toBeHidden();
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(page.getByRole('heading', { name: 'App passwords' })).toBeVisible();
+  await expect(page.getByLabel('App password', { exact: true })).toHaveCount(0);
+  await expect(page.locator('#credential-label')).toHaveCount(0);
+});
+
+test('the click that focuses a window in sight is kept, and sent only once its session is confirmed', async ({
+  browser,
+  context,
+  page,
+}) => {
+  const cookies = await cookiesOf(browser, 'carol');
+  await openOneTimePassword(browser, page);
+  const writes: number[] = [];
+  page.on('response', (response) => {
+    if (response.request().method() === 'POST') writes.push(response.status());
+  });
+  const create = page.getByRole('button', { name: 'Create app password' });
+  const focusByClick = async () => {
+    await page.evaluate(() => {
+      const refocus = () => {
+        window.dispatchEvent(new Event('blur'));
+        window.dispatchEvent(new Event('focus'));
+      };
+      document.addEventListener('mousedown', refocus, { once: true, capture: true });
+    });
+    await create.click();
+    await expect(create).toBeDisabled();
+    await expect(page.locator('#credential-label')).toBeVisible();
+    await page.waitForTimeout(300);
+  };
+
+  let answer = await holdSessionChecks(page);
+  await focusByClick();
+  expect(writes).toEqual([]);
+  answer();
+  await expect(create).toBeDisabled();
+  await expect.poll(() => writes).toEqual([201]);
+
+  await page.locator('#credential-label').fill(DRAFT);
+  answer = await holdSessionChecks(page);
+  await context.addCookies(cookies);
+  await focusByClick();
+  answer();
+  await expect(page.locator('#credential-label')).toHaveCount(0);
+  await page.waitForTimeout(300);
+  expect(writes).toEqual([201]);
 });
 
 test('import polling runs while visible, stops while hidden, catches up once, and ends with the import', async ({
@@ -167,7 +308,7 @@ test('a page restored from the back/forward cache reads once and follows the coo
     proxy: { server: `http://127.0.0.1:${portsFromEnv().proxy}`, bypass: '127.0.0.1' },
   });
   try {
-    const cookies = await carolCookies(await browser.newContext(contextOptions));
+    const cookies = await cookiesOf(browser, 'carol');
     const context = await browser.newContext(contextOptions);
     const page = await context.newPage();
     await signIn(page, account(readNetwork(), 'alice'));
