@@ -391,7 +391,7 @@ describe('shutdown', () => {
     const exits: number[] = [];
     const pending = get(bridge.address?.port ?? 0, '/').catch(() => null);
     while (tracker.active() === 0) await new Promise((r) => setTimeout(r, 2));
-    await createShutdown({
+    const shutdown = createShutdown({
       server: bridge,
       tracker,
       notifier: { stopping: async () => {}, flush: async () => {} },
@@ -403,10 +403,64 @@ describe('shutdown', () => {
       stopTimers: async () => {},
       closeServices: async () => {},
       closeDb: () => {},
-    }).shutdown();
+    });
+    try {
+      await shutdown.shutdown();
+    } finally {
+      if (bridge.server.listening) await bridge.close();
+    }
     held.resolve();
     await pending;
     expect(delays[0]).toBe(25_000);
     expect(exits).toEqual([0]);
+  });
+
+  it('a failed unfinished-write count is logged as null and does not interrupt server, database, or exit shutdown steps', async () => {
+    const bridge = createServer({
+      publicOrigin: 'https://music.example.test',
+      listen: { host: '127.0.0.1', port: 0 },
+      handler: async () => new Response('ok'),
+    });
+    await bridge.start();
+    const order: string[] = [];
+    const timerHandle = {};
+    const timers: HostTimers = {
+      setTimeout(callback) {
+        queueMicrotask(callback);
+        return timerHandle;
+      },
+      clearTimeout() {},
+      setInterval: () => timerHandle,
+      clearInterval() {},
+    };
+    const log = captureLog();
+    const shutdown = createShutdown({
+      server: bridge,
+      tracker: { active: () => 1, idle: () => new Promise<void>(() => {}) },
+      notifier: { stopping: async () => {}, flush: async () => {} },
+      drainMs: DRAIN_MS,
+      unfinishedWriteOperations: () => {
+        throw new Error('database count failed');
+      },
+      timers,
+      log: log.logger,
+      exit: () => order.push('exit'),
+      closeJetstream: () => {},
+      stopTimers: async () => {},
+      closeServices: async () => {},
+      closeDb: () => order.push('database'),
+    });
+    try {
+      await shutdown.shutdown();
+    } finally {
+      if (bridge.server.listening) await bridge.close();
+    }
+    order.unshift(bridge.server.listening ? 'server-open' : 'server-closed');
+    expect(order).toEqual(['server-closed', 'database', 'exit']);
+    expect(log.logs.find((entry) => entry.event === 'shutdown.drain_expired')).toMatchObject({
+      inFlight: 1,
+      unfinishedWriteOperations: null,
+      drainMs: DRAIN_MS,
+    });
   });
 });

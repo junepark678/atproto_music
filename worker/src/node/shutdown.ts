@@ -130,9 +130,15 @@ export function createShutdown(deps: ShutdownDeps): Shutdown {
     const outcome = await Promise.race([deps.tracker.idle().then(() => 'drained' as const), expired]);
     if (timer !== null) timers.clearTimeout(timer);
     if (outcome === 'expired') {
+      let unfinishedWriteOperations: number | null;
+      try {
+        unfinishedWriteOperations = deps.unfinishedWriteOperations();
+      } catch {
+        unfinishedWriteOperations = null;
+      }
       log.log('warn', 'shutdown.drain_expired', {
         inFlight: deps.tracker.active(),
-        unfinishedWriteOperations: deps.unfinishedWriteOperations(),
+        unfinishedWriteOperations,
         drainMs,
       });
     }

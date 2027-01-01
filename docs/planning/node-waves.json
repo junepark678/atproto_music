@@ -1074,6 +1074,8 @@
      "worker/test/node/run.test.ts › after run() starts, a call to globalThis.fetch rejects with TransportError unpinned_fetch and the composed app still serves /health/ready",
      "worker/test/node/shutdown.test.ts › SIGTERM closes the listener, lets an in-flight request finish within the injected drain window, closes Jetstream with 1000, closes the database and calls exit(0)",
      "worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, reports unfinished durable write operations, closes the database and exits; reopening the same database preserves the queued hint and operation; the production drain window is 25 s",
+     "worker/test/node/shutdown.test.ts › a failed unfinished-write count is logged as null and does not interrupt server, database, or exit shutdown steps",
+     "worker/test/node/outbox/recovery.test.ts › SIGTERM drain expiry with a create paused %s closes the listener and restart completes one durable PDS write",
      "worker/test/node/admin-socket.test.ts › GET /admin/status over the 0600 unix socket returns adminStatus with backup age and queue depths; POST /admin/backup creates a backup",
      "worker/test/node/backup.test.ts › a backup is written by node:sqlite backup() as .tmp, passes integrity_check in a worker thread on the copy, is renamed to atmusic-YYYYMMDDTHHMMZ.db with mode 0600 and recorded in backup_runs",
      "worker/test/node/backup.test.ts › after 40 simulated days, retention keeps exactly 7 daily and 4 weekly files and never deletes a pre_migration copy",
