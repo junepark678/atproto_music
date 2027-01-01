@@ -153,7 +153,7 @@ describe('web/test/routes/signin.test.tsx', () => {
       input.value = 'alice.test';
       input.dispatchEvent(new Event('input', { bubbles: true }));
       root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      await vi.waitFor(() => expect(reauthenticate).toHaveBeenCalledWith('alice.test'));
+      await vi.waitFor(() => expect(reauthenticate).toHaveBeenCalledWith('alice.test', expect.any(AbortSignal)));
       expect(signIn).not.toHaveBeenCalled();
       expect(root.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
       window.dispatchEvent(new Event('focus'));

@@ -8,7 +8,8 @@ import { announceSignedOut, REAUTH_POPUP_MARKER, SIGN_IN_MARKER } from '../sessi
 import { OutboxService } from './outbox-service';
 
 export interface SessionPort {
-  signIn(handle: string): Promise<void>;
+  /** Goes to the authorization server, unless `signal` is aborted first. */
+  signIn(handle: string, signal?: AbortSignal): Promise<void>;
   signOut(): Promise<unknown>;
   expiry(): Promise<{ sessionEndsAtMs: number | null } | null>;
 }
@@ -26,7 +27,7 @@ export interface ScreenServices {
   ticker: Ticker;
   session(): Promise<SessionPort>;
   /** Opens the OAuth flow in a separate context so the current app and its draft stay in memory. */
-  reauthenticate?(handle: string): Promise<void>;
+  reauthenticate?(handle: string, signal?: AbortSignal): Promise<void>;
   outbox(request: OutboxRequest): Promise<OutboxService>;
   closeOutbox(): Promise<void>;
 }
@@ -44,8 +45,8 @@ export function createDefaultServices(): ScreenServices {
     random: cryptoRandom,
     ticker: intervalTicker,
     session: async () => ({
-      signIn: async (handle) => {
-        const authorizeUrl = await sessionClient().start(handle);
+      signIn: async (handle, signal) => {
+        const authorizeUrl = await sessionClient().start(handle, signal);
         try {
           sessionStorage.setItem(SIGN_IN_MARKER, '1');
         } catch {
@@ -59,7 +60,7 @@ export function createDefaultServices(): ScreenServices {
         return s ? { sessionEndsAtMs: Date.parse(s.expiresAt) } : null;
       },
     }),
-    reauthenticate: async (handle) => {
+    reauthenticate: async (handle, signal) => {
       // Open synchronously during the user's submit gesture, before starting
       // the asynchronous BFF request, so popup blockers can recognize it.
       const popup = window.open('about:blank', '_blank', 'popup,width=520,height=720');
@@ -73,7 +74,7 @@ export function createDefaultServices(): ScreenServices {
           // BroadcastChannel and the parent focus fallback still work if
           // storage is unavailable; only automatic popup closure is lost.
         }
-        popup.location.replace(await sessionClient().start(handle));
+        popup.location.replace(await sessionClient().start(handle, signal));
       } catch (error) {
         try {
           popup.close();
