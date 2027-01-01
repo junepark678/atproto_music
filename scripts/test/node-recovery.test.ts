@@ -68,6 +68,7 @@ async function world() {
   const secrets = join(dir, 'secrets.json');
   writeFileSync(secrets, JSON.stringify(testSecretsDocument()));
   chmodSync(secrets, 0o600);
+  const commitsFile = join(dir, 'jetstream-commits.json');
   const as = new FakeOAuthAs({ clock });
   const pds = new FakePds('pds.example.test', { clock, authorizationServer: as });
   const bobPds = new FakePds(BOB_PDS_HOST, { clock });
@@ -168,6 +169,7 @@ async function world() {
     const listening = new Promise<void>((r) => {
       ready = r;
     });
+    writeFileSync(commitsFile, JSON.stringify(jetstreamCommits));
     proc = spawn(process.execPath, [join(DIST, 'e2e.mjs'), '--init'], {
       env: Object.fromEntries(
         Object.entries({
@@ -181,7 +183,7 @@ async function world() {
           NAMESPACE_OWNERSHIP_REF: 'dns:_lexicon.music.example.org',
           NAMESPACE_PUBLICATION_REF: 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
           INGEST_MODE: 'socket',
-          ATMUSIC_TEST_JETSTREAM_COMMITS: Buffer.from(JSON.stringify(jetstreamCommits)).toString('base64'),
+          ATMUSIC_TEST_JETSTREAM_COMMITS: commitsFile,
         }).filter((p): p is [string, string] => p[1] !== undefined),
       ),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
