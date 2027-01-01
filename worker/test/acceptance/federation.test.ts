@@ -301,10 +301,25 @@ describe('federation acceptance', () => {
     expect(await a.inDo((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri))).toBeNull();
 
     a.kit.pds.Alice.faults.clear();
+    a.kit.clock.advance(retry!.due_at - a.kit.clock.nowMs());
+    await a.alarm();
     await a.alarmsUntil((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri) !== null, { max: 10 });
-    expect(await a.inDo((db) => db.one('SELECT cid FROM scrobbles WHERE uri = ?', uri))).toEqual({
-      cid: put.ops[0]?.cid,
+    const remote = await a.kit.repos.Alice.getRecord(SCROBBLE, 'x02');
+    expect(remote).not.toBeNull();
+    if (!remote) throw new Error('verified remote record disappeared');
+    const indexed = await a.inDo((db) =>
+      db.one<{ cid: string; artist: string; track: string; listened_at: string }>(
+        'SELECT cid, artist, track, listened_at FROM scrobbles WHERE uri = ?',
+        uri,
+      ),
+    );
+    expect(indexed).toEqual({
+      cid: remote.cid,
+      artist: (remote.value as { artist: string }).artist,
+      track: (remote.value as { track: string }).track,
+      listened_at: (remote.value as { listenedAt: string }).listenedAt.replace(/Z$/, '.000000000Z'),
     });
+    expect(indexed?.cid).toBe(put.ops[0]?.cid);
 
     // The bad signature has recovered before the other corruptions are run.
     const changed = await inSocket(a, () =>

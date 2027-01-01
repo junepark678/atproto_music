@@ -395,6 +395,7 @@ describe('POST /api/v1/scrobbles', () => {
     expect(w.kit.pds.Bob.count()).toBe(0);
 
     const invalid: Array<[Record<string, unknown>, string]> = [
+      [{ ...LISTEN, artist: '' }, 'artist'],
       [{ ...LISTEN, artist: '   ' }, 'artist'],
       [{ artist: 'Björk', listenedAt: LISTEN.listenedAt }, 'track'],
       [{ ...LISTEN, track: '' }, 'track'],
