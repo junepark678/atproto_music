@@ -49,13 +49,20 @@ afterEach(async () => {
 
 async function start(
   handler: BridgeHandler,
-  extra: { caps?: (p: string, m: string) => BodyPolicy; host?: string } = {},
+  extra: {
+    caps?: (p: string, m: string) => BodyPolicy;
+    host?: string;
+    writeClient?: (request: Request, peer: string | undefined) => string;
+    onWriteClientError?: (request: Request, requestId: string, error: unknown) => void;
+  } = {},
 ) {
   const bridge = createServer({
     publicOrigin: ORIGIN,
     listen: { host: extra.host ?? '127.0.0.1', port: 0 },
     handler,
     caps: extra.caps,
+    writeClient: extra.writeClient,
+    onWriteClientError: extra.onWriteClientError,
     random: seededRandom(11),
   });
   servers.push(bridge);
@@ -467,6 +474,490 @@ describe('HTTP bridge', () => {
     expect(calls).toHaveLength(3);
   });
 
+  it('limits anonymous slow bodies, holds write slots, and returns protocol overload envelopes', {
+    timeout: 60_000,
+  }, async () => {
+    let active = 0;
+    let slowActive = 0;
+    let releaseSlow!: () => void;
+    const slowHandlersReleased = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let releaseHandlers: () => void = () => undefined;
+    const handlersReleased = new Promise<void>((resolve) => {
+      releaseHandlers = resolve;
+    });
+    const { port, authority } = await start(
+      async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith('/slow')) {
+          slowActive++;
+          await slowHandlersReleased;
+          return Response.json({ accepted: true });
+        }
+        if (path.endsWith('/error')) throw new Error('handler failure');
+        if (path !== '/api/v1/hold') return Response.json({ accepted: true });
+        active++;
+        await handlersReleased;
+        active--;
+        return Response.json({ written: true });
+      },
+      { writeClient: (request) => request.headers.get('cookie') ?? 'client-a' },
+    );
+    const slow = Array.from({ length: 1_024 }, () => rawClient(port));
+    await Promise.all(
+      slow.map((client) =>
+        client.write(
+          `POST /api/v1/slow HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n`,
+        ),
+      ),
+    );
+    await expect.poll(() => slowActive).toBe(128);
+    await expect.poll(() => slow.filter((client) => /HTTP\/1\.1 503/.test(client.received())).length).toBe(896);
+    const signed = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/signed HTTP/1.1\r\nHost: ${authority}\r\nCookie: session=real\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(signed.status).toBe(200);
+    for (const client of slow) client.socket.destroy();
+    releaseSlow();
+    await Promise.all(slow.map((client) => client.ended));
+    // Eight clients with 128 pending writes each fill the process-wide limit.
+    const requests = Array.from({ length: 1_024 }, () => rawClient(port));
+    for (const [i, client] of requests.entries()) {
+      await client.write(
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nCookie: session=${i % 8}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      );
+    }
+    await expect.poll(() => active).toBe(1_024);
+
+    const denied = async (target: string, extraHeaders = '') => {
+      const response = await exchange(
+        port,
+        `POST ${target} HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\n${extraHeaders}Connection: close\r\n\r\n`,
+      );
+      return parseResponse(response);
+    };
+    const api = await denied('/api/v1/write');
+    expect(api.status).toBe(503);
+    expect(api.headers['retry-after']).toBe('1');
+    expect(JSON.parse(api.body).error.code).toBe('service_busy');
+    expect(api.headers['x-request-id']).toBe(JSON.parse(api.body).error.requestId);
+    const notify = await denied('/api/v1/notify');
+    expect(notify.status).toBe(503);
+    expect(JSON.parse(notify.body).error.code).toBe('service_busy');
+    const read = parseResponse(
+      await exchange(port, `GET /api/v1/read HTTP/1.1\r\nHost: ${authority}\r\nConnection: close\r\n\r\n`),
+    );
+    expect(read.status).toBe(200);
+
+    const lastfmXml = await denied('/2.0/?method=track.scrobble');
+    expect(lastfmXml.status).toBe(503);
+    expect(lastfmXml.headers['retry-after']).toBe('1');
+    expect(lastfmXml.headers['access-control-allow-origin']).toBe('*');
+    expect(lastfmXml.body).toContain('<error code="16">There was a temporary error processing your request</error>');
+
+    const lastfmJson = await denied('/2.0/?format=json', 'Accept: application/json\r\n');
+    expect(lastfmJson.status).toBe(503);
+    expect(JSON.parse(lastfmJson.body)).toEqual({
+      error: 16,
+      message: 'There was a temporary error processing your request',
+    });
+    expect(lastfmJson.headers['access-control-allow-origin']).toBe('*');
+    // The query's format wins over Accept, in any case, as on the route.
+    const asked = await denied('/2.0/?format=xml', 'Accept: application/json\r\n');
+    expect(asked.body).toContain('<error code="16">');
+    expect(JSON.parse((await denied('/2.0/?format=JSON')).body)).toMatchObject({ error: 16 });
+
+    const listenbrainz = await denied('/1/submit-listens');
+    expect(listenbrainz.status).toBe(503);
+    expect(listenbrainz.headers['retry-after']).toBe('1');
+    expect(listenbrainz.headers['access-control-allow-origin']).toBe('*');
+    expect(JSON.parse(listenbrainz.body)).toEqual({
+      code: 503,
+      error: 'Cannot submit listens to queue, please try again later.',
+    });
+
+    requests[0]!.socket.destroy();
+    const stillFull = await denied('/api/v1/write');
+    expect(stillFull.status).toBe(503);
+    releaseHandlers();
+    await Promise.all(requests.map((client) => client.ended));
+    expect(active).toBe(0);
+    const acknowledgements = requests.slice(1).map((client) => parseResponse(client.received()));
+    expect(acknowledgements).toHaveLength(1_023);
+    expect(acknowledgements.every((response) => response.status === 200)).toBe(true);
+    expect((await denied('/api/v1/write')).status).toBe(200);
+
+    const failures: Array<ReturnType<typeof parseResponse>> = [];
+    for (let i = 0; i < 1_024; i++) {
+      const failed = parseResponse(
+        await exchange(
+          port,
+          `POST /api/v1/error HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      expect(failed.status).toBe(500);
+      failures.push(failed);
+    }
+    expect(failures).toHaveLength(1_024);
+    expect((await denied('/api/v1/write')).status).toBe(200);
+  });
+
+  it('holds pipelined write slots until response finish, then admits another write', async () => {
+    let handled = 0;
+    let finishFirst!: () => void;
+    const heldBody = new Uint8Array(8 * 1024 * 1024);
+    const { port, authority } = await start(
+      async () => {
+        handled++;
+        if (handled !== 1) return new Response(null, { status: 204 });
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              finishFirst = () => controller.close();
+              controller.enqueue(heldBody);
+            },
+          }),
+        );
+      },
+      { writeClient: () => 'single-client' },
+    );
+    const client = rawClient(port);
+    client.socket.pause();
+    const pipeline = Array.from(
+      { length: 128 },
+      () => `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n`,
+    ).join('');
+    await client.write(pipeline);
+    await expect.poll(() => handled).toBe(128);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await client.write(
+      `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+    );
+
+    finishFirst!();
+    client.socket.resume();
+    const text = await client.ended;
+    const statuses = text.match(/HTTP\/1\.1 \d{3}[^\r\n]*/g) ?? [];
+    expect(statuses).toHaveLength(129);
+    expect(statuses.at(-1)).toMatch(/ 503 /);
+    expect(handled).toBe(128);
+
+    const accepted = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(accepted.status).toBe(204);
+    expect(handled).toBe(129);
+  });
+
+  it('releases a disconnected write while cancellation of the other tee branch stays pending', async () => {
+    let resolvePulled!: () => void;
+    const pulled = new Promise<void>((resolve) => {
+      resolvePulled = resolve;
+    });
+    let releaseHandlers!: () => void;
+    const handlersReleased = new Promise<void>((resolve) => {
+      releaseHandlers = resolve;
+    });
+    let admitted = 0;
+    const parkedBranches: ReadableStream<Uint8Array>[] = [];
+    const { port, authority } = await start(
+      async (request) => {
+        if (new URL(request.url).pathname === '/api/v1/tee') {
+          let sent = false;
+          const source = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) return;
+              sent = true;
+              controller.enqueue(Uint8Array.of(1));
+              resolvePulled();
+            },
+          });
+          const [body, parked] = source.tee();
+          parkedBranches.push(parked);
+          return new Response(body);
+        }
+        admitted++;
+        await handlersReleased;
+        return new Response(null, { status: 204 });
+      },
+      { writeClient: () => 'same-client' },
+    );
+
+    const disconnected = rawClient(port);
+    await disconnected.write(
+      `POST /api/v1/tee HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+    );
+    await pulled;
+    expect(parkedBranches).toHaveLength(1);
+    disconnected.socket.destroy();
+    await disconnected.ended;
+
+    const pending = Array.from({ length: 128 }, () => rawClient(port));
+    try {
+      await Promise.all(
+        pending.map((client) =>
+          client.write(
+            `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+          ),
+        ),
+      );
+      await expect.poll(() => admitted).toBe(128);
+      const overflow = parseResponse(
+        await exchange(
+          port,
+          `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      expect(overflow.status).toBe(503);
+    } finally {
+      releaseHandlers();
+      for (const client of pending) client.socket.destroy();
+      await Promise.all(pending.map((client) => client.ended));
+    }
+  });
+
+  it('answers a streamed tooLarge response while retaining its write slot until the handler settles', async () => {
+    let resolveOverflow!: () => void;
+    const overflowSeen = new Promise<void>((resolve) => {
+      resolveOverflow = resolve;
+    });
+    let releaseHandler!: () => void;
+    const handlerReleased = new Promise<void>((resolve) => {
+      releaseHandler = resolve;
+    });
+    let admitted = 0;
+    const { port, authority } = await start(
+      async (request) => {
+        if (new URL(request.url).pathname !== '/api/v1/upload') {
+          admitted++;
+          await handlerReleased;
+          return new Response(null, { status: 204 });
+        }
+        try {
+          const reader = request.body!.getReader();
+          while (!(await reader.read()).done) {
+            // The bridge signals the cap+1 byte as a stream error.
+          }
+        } catch {
+          resolveOverflow();
+          await handlerReleased;
+        }
+        return new Response('late handler answer');
+      },
+      {
+        writeClient: () => 'same-client',
+        caps: (pathname) =>
+          pathname === '/api/v1/upload'
+            ? { limit: 1, precheckDeclared: false, tooLarge: () => new Response('too large', { status: 413 }) }
+            : envelopePolicy(BODY_CAPS.default),
+      },
+    );
+    const upload = rawClient(port);
+    await upload.write(
+      `POST /api/v1/upload HTTP/1.1\r\nHost: ${authority}\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nxy\r\n`,
+    );
+    const pending = Array.from({ length: 127 }, () => rawClient(port));
+    try {
+      await overflowSeen;
+      const tooLarge = parseResponse(await upload.ended);
+      expect(tooLarge).toMatchObject({ status: 413, body: 'too large' });
+      await Promise.all(
+        pending.map((client) =>
+          client.write(
+            `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+          ),
+        ),
+      );
+      await expect.poll(() => admitted).toBe(127);
+      const held = parseResponse(
+        await exchange(
+          port,
+          `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      expect(held.status).toBe(503);
+    } finally {
+      releaseHandler();
+      for (const client of pending) client.socket.destroy();
+      await Promise.all(pending.map((client) => client.ended));
+    }
+    const released = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(released.status).toBe(204);
+  });
+
+  it('releases a write whose response body fails and destroys the socket', async () => {
+    let handled = 0;
+    let admitted = 0;
+    let releaseHandlers!: () => void;
+    const handlersReleased = new Promise<void>((resolve) => {
+      releaseHandlers = resolve;
+    });
+    const { port, authority } = await start(
+      async () => {
+        handled++;
+        if (handled === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.error(new Error('response stream failed'));
+              },
+            }),
+          );
+        }
+        admitted++;
+        await handlersReleased;
+        return new Response(null, { status: 204 });
+      },
+      { writeClient: () => 'same-client' },
+    );
+    const failed = rawClient(port);
+    await failed.write(
+      `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+    );
+    await failed.ended;
+
+    const pending = Array.from({ length: 128 }, () => rawClient(port));
+    try {
+      await Promise.all(
+        pending.map((client) =>
+          client.write(
+            `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+          ),
+        ),
+      );
+      await expect.poll(() => admitted).toBe(128);
+      const overflow = parseResponse(
+        await exchange(
+          port,
+          `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      expect(overflow.status).toBe(503);
+    } finally {
+      releaseHandlers();
+      for (const client of pending) client.socket.destroy();
+      await Promise.all(pending.map((client) => client.ended));
+    }
+  });
+
+  it('answers writeClient failures with a logged internal error and acquires no slot', async () => {
+    let calls = 0;
+    let active = 0;
+    let releaseHandlers!: () => void;
+    const handlersReleased = new Promise<void>((resolve) => {
+      releaseHandlers = resolve;
+    });
+    const logged: { request: Request; requestId: string; error: unknown }[] = [];
+    const { port, authority } = await start(
+      async () => {
+        active++;
+        await handlersReleased;
+        active--;
+        return Response.json({ accepted: true });
+      },
+      {
+        writeClient: () => {
+          if (calls++ === 0) throw new Error('private admission failure');
+          return 'client-a';
+        },
+        onWriteClientError: (request, requestId, error) => logged.push({ request, requestId, error }),
+      },
+    );
+    const failed = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(failed.status).toBe(500);
+    expect(JSON.parse(failed.body)).toMatchObject({ error: { code: 'internal_error' } });
+    expect(failed.headers['x-request-id']).toBe(JSON.parse(failed.body).error.requestId);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.requestId).toBe(failed.headers['x-request-id']);
+    expect(logged[0]?.error).toBeInstanceOf(Error);
+
+    const held = Array.from({ length: 128 }, () => rawClient(port));
+    await Promise.all(
+      held.map((client) =>
+        client.write(
+          `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      ),
+    );
+    await expect.poll(() => active).toBe(128);
+    const refused = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(refused.status).toBe(503);
+    releaseHandlers();
+    await Promise.all(held.map((client) => client.ended));
+    expect(active).toBe(0);
+  });
+
+  it('writeClient failures use each protocol’s controlled 500 format and normal CORS', async () => {
+    const logged: { request: Request; requestId: string; error: unknown }[] = [];
+    const { port, authority } = await start(
+      () => {
+        throw new Error('the handler must not run');
+      },
+      {
+        writeClient: () => {
+          throw new Error('private admission failure');
+        },
+        onWriteClientError: (request, requestId, error) => logged.push({ request, requestId, error }),
+      },
+    );
+    const request = async (target: string) =>
+      parseResponse(
+        await exchange(
+          port,
+          `POST ${target} HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+
+    const lastfmXml = await request('/2.0/?method=track.scrobble');
+    expect(lastfmXml.status).toBe(500);
+    expect(lastfmXml.body).toContain('<error code="8">Operation failed</error>');
+    expect(lastfmXml.headers['access-control-allow-origin']).toBe('*');
+    expect(lastfmXml.headers['x-request-id']).toMatch(UUID_PATTERN);
+
+    const lastfmJson = await request('/2.0/?format=json');
+    expect(lastfmJson.status).toBe(500);
+    expect(JSON.parse(lastfmJson.body)).toEqual({ error: 8, message: 'Operation failed' });
+    expect(lastfmJson.headers['access-control-allow-origin']).toBe('*');
+    expect(lastfmJson.headers['x-request-id']).toMatch(UUID_PATTERN);
+
+    const listenbrainz = await request('/1/submit-listens');
+    expect(listenbrainz.status).toBe(500);
+    expect(JSON.parse(listenbrainz.body)).toEqual({ code: 500, error: 'An internal server error occurred.' });
+    expect(listenbrainz.headers['access-control-allow-origin']).toBe('*');
+    expect(listenbrainz.headers['access-control-allow-headers']).toBe('Authorization, Content-Type');
+    expect(listenbrainz.headers['x-request-id']).toMatch(UUID_PATTERN);
+
+    const api = await request('/api/v1/write');
+    expect(api.status).toBe(500);
+    expect(JSON.parse(api.body).error).toMatchObject({ code: 'internal_error' });
+    expect(api.headers['access-control-allow-origin']).toBeUndefined();
+    expect(api.headers['x-request-id']).toBe(JSON.parse(api.body).error.requestId);
+    expect(logged).toHaveLength(4);
+    expect(logged.every((entry) => entry.error instanceof Error)).toBe(true);
+  });
+
   it('HEAD returns headers and no body; the server has keepAliveTimeout 100000 and headersTimeout 60000', async () => {
     const methods: string[] = [];
     const { bridge, port, authority } = await start((request) => {
@@ -500,6 +991,22 @@ describe('HTTP bridge', () => {
     const getResponse = parseResponse(text.slice(second));
     expect(getResponse.body).toBe('hello world');
     expect(methods).toEqual(['HEAD', 'GET']);
+  });
+
+  it('HEAD answers do not wait for the unused branch of a tee body to cancel', async () => {
+    const parkedBranches: ReadableStream<Uint8Array>[] = [];
+    const { port, authority } = await start(() => {
+      const source = new ReadableStream<Uint8Array>({ pull() {} });
+      const [body, parked] = source.tee();
+      parkedBranches.push(parked);
+      return new Response(body, { headers: { 'x-probe': 'head' } });
+    });
+    const head = parseResponse(
+      await exchange(port, `HEAD /api/v1/read HTTP/1.1\r\nHost: ${authority}\r\nConnection: close\r\n\r\n`),
+    );
+    expect(head).toMatchObject({ status: 200, body: '' });
+    expect(head.headers['x-probe']).toBe('head');
+    expect(parkedBranches).toHaveLength(1);
   });
 
   it('ATMUSIC_LISTEN 0.0.0.0:8888 and 192.168.1.2:8888 are startup errors; 127.2.0.1:8888 and [::1]:0 are accepted; LISTEN_FDS=1 with a non-loopback fd is refused', {

@@ -3,9 +3,10 @@
 // Frozen in Wave 0: add a code here (and to DEFAULT_STATUS) rather than
 // inventing one inline.
 //
-// - The eight codes of api/examples/error-*.json are a subset: bad_request,
+// - Error codes used by api/examples/error-*.json include bad_request,
 //   not_found, payload_too_large, validation_failed, rate_limited,
-//   upstream_error, not_ready and queue_full (N1 notify admission).
+//   upstream_error, not_ready, queue_full (N1 notify admission) and
+//   service_busy (Node process-wide write admission).
 //   scripts/validate_contracts.py (error_codes) checks that every example code
 //   is defined here and served with its DEFAULT_STATUS.
 // - invalid_cursor, invalid_json, identity_mismatch, method_not_allowed,
@@ -29,6 +30,7 @@ export const ERROR_CODES = [
   'identity_mismatch', // 422: resolve found a handle whose two directions disagree
   'csrf_failed', // 403: mutation Origin or CSRF validation failed
   'rate_limited', // 429: per-IP or per-DID bucket exhausted; Retry-After is set
+  'service_busy', // 503: process-wide pending write admission is full
   'internal_error', // 500
   'upstream_error', // 502: an identity or PDS request failed for a read that needs it
   'not_ready', // 503: storage not migrated, or schema newer than code
@@ -50,6 +52,7 @@ export const DEFAULT_STATUS: Readonly<Record<ErrorCode, number>> = {
   identity_mismatch: 422,
   csrf_failed: 403,
   rate_limited: 429,
+  service_busy: 503,
   internal_error: 500,
   upstream_error: 502,
   not_ready: 503,

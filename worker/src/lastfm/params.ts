@@ -217,12 +217,20 @@ export async function readLastfmParams(req: Request, maxBytes: number = MAX_BODY
  * otherwise an Accept header containing `application/json` → JSON, otherwise
  * XML. The `callback` parameter plays no part (JSONP is never served).
  */
-export function negotiateFormat(params: LastfmParams, accept: string | null | undefined): LastfmFormat {
+export function negotiateFormat(
+  params: { get(name: string): string | null | undefined },
+  accept: string | null | undefined,
+): LastfmFormat {
   const format = params.get('format')?.trim().toLowerCase();
   if (format === 'json') return 'json';
   if (format === 'xml') return 'xml';
   if (accept?.toLowerCase().includes('application/json')) return 'json';
   return 'xml';
+}
+
+/** The format of an answer that is sent before, or without, parsing the body. */
+export function formatWithoutBody(url: URL, headers: Headers): LastfmFormat {
+  return negotiateFormat(url.searchParams, headers.get('accept'));
 }
 
 /** `raw=true` drops the `<lfm>` wrapper in XML (ADR §7.1). */

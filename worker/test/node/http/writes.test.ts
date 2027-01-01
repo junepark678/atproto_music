@@ -225,11 +225,161 @@ function linkLastfm(db: Db, did: string): void {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/v1/scrobbles', () => {
+  it('charges mutation limits only after the real session and CSRF guard passes', async () => {
+    const w = await world();
+    const alice = w.signIn(ALICE, 'alice.test');
+    const first = await w.send('POST', '/api/v1/scrobbles', { as: alice, key: 'guard-first', body: LISTEN });
+    expect(first.status).toBe(202);
+
+    for (let i = 0; i < 59; i++) {
+      const refused = await w.send('POST', '/api/v1/scrobbles', {
+        as: alice,
+        csrf: false,
+        key: `guard-no-csrf-${i}`,
+        raw: '{',
+      });
+      expect([refused.status, errorCode(refused)], `CSRF refusal ${i}`).toEqual([403, 'csrf_failed']);
+    }
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(1);
+    const next = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'guard-after-refusals',
+      body: { ...LISTEN, track: 'After refused requests' },
+    });
+    expect(next.status).toBe(202);
+
+    for (let i = 0; i < 58; i++) {
+      const accepted = await w.send('POST', '/api/v1/scrobbles', {
+        as: alice,
+        key: `guard-valid-${i}`,
+        body: { ...LISTEN, track: `Valid ${i}` },
+      });
+      expect(accepted.status, `valid mutation ${i}`).toBe(202);
+    }
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
+    const oldLastSeen = T0 - 25 * 60 * 60_000;
+    const oldExpiresAt = T0 + 10 * 24 * 60 * 60_000;
+    w.app.db.run(
+      'UPDATE web_sessions SET last_seen_ms = ?, expires_at_ms = ? WHERE did = ?',
+      oldLastSeen,
+      oldExpiresAt,
+      ALICE,
+    );
+
+    const csrfRefused = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      csrf: false,
+      key: 'guard-still-checks-csrf',
+      raw: '{',
+    });
+    expect([csrfRefused.status, errorCode(csrfRefused)]).toEqual([403, 'csrf_failed']);
+    const limited = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'guard-limited-before-body',
+      raw: '{',
+    });
+    expect([limited.status, errorCode(limited)]).toEqual([429, 'rate_limited']);
+    expect(limited.headers.get('retry-after')).toBe('60');
+    expect(limited.headers.get('set-cookie')).toBeNull();
+    expect(
+      w.app.db.one<{ last_seen_ms: number; expires_at_ms: number }>(
+        'SELECT last_seen_ms, expires_at_ms FROM web_sessions WHERE did = ?',
+        ALICE,
+      ),
+    ).toEqual({ last_seen_ms: oldLastSeen, expires_at_ms: oldExpiresAt });
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
+
+    w.kit.clock.advance(60_000);
+    const renewed = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'guard-renews-after-limit-window',
+      body: { ...LISTEN, track: 'Renewed after limit window' },
+    });
+    expect(renewed.status).toBe(202);
+    expect(renewed.headers.get('set-cookie')).not.toBeNull();
+    const renewedSession = w.app.db.one<{ last_seen_ms: number; expires_at_ms: number }>(
+      'SELECT last_seen_ms, expires_at_ms FROM web_sessions WHERE did = ?',
+      ALICE,
+    );
+    expect(renewedSession?.last_seen_ms).toBe(w.kit.clock.nowMs());
+    expect(renewedSession?.expires_at_ms).toBeGreaterThan(oldExpiresAt);
+  });
+
+  it('M6.2.1/rate_boundary: composed sessions share mutation budgets and signed reads bypass anonymous IP limits', async () => {
+    const w = await world();
+    const alice = w.signIn(ALICE, 'alice.test');
+    const aliceAgain = w.signIn(ALICE, 'alice.test');
+    const bob = w.signIn(BOB, 'bob.test');
+    const successes = await Promise.all(
+      Array.from({ length: 60 }, (_, i) =>
+        w.send('POST', '/api/v1/scrobbles', {
+          as: i % 2 === 0 ? alice : aliceAgain,
+          key: `rate-${i}`,
+          body: { ...LISTEN, track: `Budget ${i}`, listenedAt: new Date(T0 - i * 1000).toISOString() },
+        }),
+      ),
+    );
+    expect(successes.map((answer) => answer.status)).toEqual(Array(60).fill(202));
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
+    const refused = await w.send('POST', '/api/v1/scrobbles', {
+      as: aliceAgain,
+      key: 'rate-refused',
+      body: { ...LISTEN, track: 'Refused', listenedAt: new Date(T0 - 61_000).toISOString() },
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('retry-after')).toBe('60');
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
+    expect((await w.send('POST', '/api/v1/scrobbles', { as: bob, key: 'bob-budget', body: LISTEN })).status).toBe(202);
+
+    for (let i = 0; i < 120; i++) expect((await w.send('GET', '/api/v1/meta')).status).toBe(200);
+    expect((await w.send('GET', '/api/v1/meta', { as: alice })).status).toBe(200);
+    const anonymous = await w.send('GET', '/api/v1/meta');
+    expect(anonymous.status).toBe(429);
+    expect(anonymous.headers.get('retry-after')).toBe('60');
+    const fake = await w.send('GET', '/api/v1/meta', { headers: { cookie: '__Host-atmusic_session=made-up' } });
+    expect(fake.status).toBe(429);
+    const expired = w.signIn(CAROL, 'carol.test');
+    w.app.db.run('UPDATE web_sessions SET expires_at_ms = ? WHERE did = ?', T0, CAROL);
+    expect((await w.send('GET', '/api/v1/meta', { headers: { cookie: expired.cookie } })).status).toBe(429);
+
+    w.kit.clock.advance(60_000);
+    const nextWindow = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'rate-next-window',
+      body: { ...LISTEN, track: 'Next window', listenedAt: new Date(T0 + 60_000).toISOString() },
+    });
+    expect(nextWindow.status).toBe(202);
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(61);
+  });
+
+  it('a pending write counts against the signed-in account on /api/v1/ only; protocol routes and invalid cookies count against the client IP', async () => {
+    const w = await world();
+    const alice = w.signIn(ALICE, 'alice.test');
+    const clientOf = (path: string, cookie?: string) =>
+      w.app.composed.writeClient(
+        new Request(`https://music.example.test${path}`, {
+          method: 'POST',
+          ...(cookie ? { headers: { cookie } } : {}),
+        }),
+        '192.0.2.7',
+      );
+    expect(clientOf('/api/v1/scrobbles', alice.cookie)).toBe(ALICE);
+    expect(clientOf('/api/v1/scrobbles', w.signIn(ALICE, 'alice.test').cookie)).toBe(ALICE);
+    expect(clientOf('/api/v1/notify')).toBe('192.0.2.7');
+    expect(clientOf('/api/v1/scrobbles', '__Host-atmusic_session=made-up')).toBe('192.0.2.7');
+    for (const path of ['/2.0', '/2.0/', '/1/submit-listens']) {
+      expect(clientOf(path, alice.cookie), path).toBe('192.0.2.7');
+    }
+  });
+
   it('100 concurrent writes from 10 sessions yield one durable operation and idempotency key per response', async () => {
     const w = await world();
-    const clients = Array.from({ length: 10 }, () => w.signIn(ALICE, 'alice.test'));
+    const clients = Array.from({ length: 10 }, (_, i) =>
+      w.signIn(i < 5 ? ALICE : BOB, i < 5 ? 'alice.test' : 'bob.test'),
+    );
     const batch = Array.from({ length: 100 }, (_, i) => ({
       key: `concurrent-${i}`,
+      did: i % 2 === 0 ? ALICE : BOB,
       body: {
         ...LISTEN,
         track: `Concurrent track ${i}`,
@@ -242,7 +392,11 @@ describe('POST /api/v1/scrobbles', () => {
     // This is not a socket-level process or bounded-queue test.
     const answers = await Promise.all(
       batch.map(({ key, body }, i) =>
-        w.send('POST', '/api/v1/scrobbles', { as: clients[i % clients.length]!, key, body }),
+        w.send('POST', '/api/v1/scrobbles', {
+          as: clients[(i % 2 === 0 ? 0 : 5) + (Math.floor(i / 2) % 5)]!,
+          key,
+          body,
+        }),
       ),
     );
 
@@ -275,9 +429,9 @@ describe('POST /api/v1/scrobbles', () => {
         .sort((a, b) => a.idempotencyKey!.localeCompare(b.idempotencyKey!)),
     ).toEqual(
       batch
-        .map(({ key, body }) => ({
+        .map(({ key, body, did }) => ({
           id: responseByKey.get(key),
-          did: ALICE,
+          did,
           kind: 'scrobble.create',
           origin: 'web',
           priority: 0,
@@ -290,7 +444,8 @@ describe('POST /api/v1/scrobbles', () => {
         .sort((a, b) => a.idempotencyKey.localeCompare(b.idempotencyKey)),
     );
     expect(new Set(rows.map((row) => row.idempotency_key)).size).toBe(batch.length);
-    expect(w.count('listen_keys', 'did = ?', ALICE)).toBe(batch.length);
+    expect(w.count('listen_keys', 'did = ?', ALICE)).toBe(50);
+    expect(w.count('listen_keys', 'did = ?', BOB)).toBe(50);
     expect(w.kit.pds.Alice.count()).toBe(0);
   });
 
