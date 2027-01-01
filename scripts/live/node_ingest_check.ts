@@ -3,6 +3,7 @@
 // driver because the Node OAuth exchange is server-side.
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { canonicalDigest } from '@atmusic/core/canonical';
 import { cryptoRandom, systemClock } from '@atmusic/core/deps';
 import { collectionsFor } from '@atmusic/core/namespace';
@@ -10,6 +11,7 @@ import { newTid } from '@atmusic/core/record-key';
 import { buildScrobbleRecord, validateScrobbleRecord } from '@atmusic/core/scrobble';
 import { parseRecordUri } from '@atmusic/core/syntax';
 import type { Browser, Page } from '@playwright/test';
+import Ajv2020 from 'ajv/dist/2020.js';
 import {
   checkIdentityPds,
   ENV,
@@ -476,45 +478,37 @@ async function recordStatus(page: Page, uri: string, timeoutMs = 30_000): Promis
   return (response.json ?? {}) as Record<string, unknown>;
 }
 
+const openapi = JSON.parse(readFileSync(new URL('../../api/openapi.yaml', import.meta.url), 'utf8')) as {
+  components: object;
+};
+const isRecordStatus = new Ajv2020({ strict: false, validateFormats: false })
+  .addSchema({ $id: 'openapi', components: openapi.components })
+  .compile<Record<string, unknown>>({ $ref: 'openapi#/components/schemas/RecordStatus' });
+
+/**
+ * Waits until the app says `uri` is indexed. Only valid answers that arrive
+ * before the deadline count as "not indexed"; anything else is its own failure.
+ */
 export async function pollRecordIndex(
   uri: string,
   timeoutMs: number,
-  getStatus: (timeoutMs: number) => Promise<Record<string, unknown>>,
+  getStatus: (timeoutMs: number) => Promise<unknown>,
   monotonicNow: () => number,
   sleep: (ms: number) => Promise<void>,
 ): Promise<Record<string, unknown>> {
   const deadline = monotonicNow() + timeoutMs;
-  let receivedNotIndexed = false;
+  let notIndexed = false;
   while (monotonicNow() < deadline) {
+    const status = await getStatus(Math.min(30_000, Math.ceil(deadline - monotonicNow())));
+    if (!isRecordStatus(status) || status.uri !== uri) throw new Error(`${uri}: malformed record status response`);
+    if (status.state === 'indexed') return status;
+    if (status.state === 'excluded') throw new Error(`${uri}: app excluded the record`);
     const remaining = deadline - monotonicNow();
-    const status = await getStatus(Math.min(30_000, Math.max(1, Math.ceil(remaining))));
-    const state = field<unknown>(status, 'state');
-    const indexing = field<Record<string, unknown>>(status, 'indexing');
-    const validIndexing =
-      indexing !== undefined &&
-      indexing !== null &&
-      ['current', 'recovering', 'stale', 'suppressed'].includes(String(indexing.state)) &&
-      typeof indexing.caughtUp === 'boolean' &&
-      (indexing.lastIndexedAt === null || typeof indexing.lastIndexedAt === 'string') &&
-      (indexing.lagSeconds === null || typeof indexing.lagSeconds === 'number');
-    const validStateFields =
-      (state !== 'indexed' || (typeof status.cid === 'string' && typeof status.revision === 'string')) &&
-      (state !== 'excluded' || typeof status.reason === 'string');
-    if (
-      field<unknown>(status, 'uri') !== uri ||
-      !['indexed', 'pending', 'absent', 'excluded', 'unknown'].includes(String(state)) ||
-      !validIndexing ||
-      !validStateFields
-    )
-      throw new Error(`${uri}: malformed record status response`);
-    if (state === 'indexed') return status;
-    if (state === 'excluded') throw new Error(`${uri}: app excluded the record`);
-    receivedNotIndexed = true;
-    const remainingAfterStatus = deadline - monotonicNow();
-    if (remainingAfterStatus <= 0) break;
-    await sleep(Math.min(1_000, Math.max(1, Math.ceil(remainingAfterStatus))));
+    if (remaining <= 0) break;
+    notIndexed = true;
+    await sleep(Math.min(1_000, Math.ceil(remaining)));
   }
-  if (!receivedNotIndexed) throw new Error(`${uri}: no valid record status received before the deadline`);
+  if (!notIndexed) throw new Error(`${uri}: no valid record status received before the deadline`);
   throw new NotIndexedError(`${uri} was not indexed within ${timeoutMs / 1000} s`);
 }
 

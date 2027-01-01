@@ -80,55 +80,47 @@ function controlledClock(start = 0) {
   return { now: () => now, advance: (ms: number) => (now += ms) };
 }
 
+const INDEXING = { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null };
+const PENDING = { uri: STATUS_URI, state: 'pending', indexing: INDEXING };
+
 test('index polling reports missing coverage when a valid pending answer leaves 0.5 ms', async () => {
   const clock = controlledClock(0.5);
-  const getStatus = vi.fn(async () => {
-    return {
-      uri: STATUS_URI,
-      state: 'pending',
-      indexing: { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null },
-    };
-  });
+  const getStatus = vi.fn(async () => PENDING);
   await expect(
     pollRecordIndex(STATUS_URI, 0.5, getStatus, clock.now, async () => void clock.advance(0.5)),
   ).rejects.toThrow('was not indexed within 0.0005 s');
   expect(getStatus).toHaveBeenCalledTimes(1);
 });
 
-test('index polling propagates a 500 response arriving after its deadline', async () => {
-  const clock = controlledClock();
-  const error = new Error('GET /api/v1/records/status returned 500');
-  await expect(
-    pollRecordIndex(
-      STATUS_URI,
-      1,
-      async () => {
-        clock.advance(1.5);
-        throw error;
-      },
-      clock.now,
-      async () => undefined,
-    ),
-  ).rejects.toBe(error);
-});
+test.each([
+  ['a 500', () => Promise.reject(new Error('GET /api/v1/records/status returned 500')), 'returned 500'],
+  ['a pending answer', async () => PENDING, 'no valid record status received before the deadline'],
+])(
+  'index polling does not report missing coverage when %s is the first answer and arrives late',
+  async (_label, answer, message) => {
+    const clock = controlledClock();
+    const getStatus = async () => {
+      clock.advance(1.5);
+      return answer();
+    };
+    await expect(pollRecordIndex(STATUS_URI, 1, getStatus, clock.now, async () => undefined)).rejects.toThrow(message);
+  },
+);
 
 test.each([
-  ['malformed status JSON', { uri: STATUS_URI }],
-  [
-    'excluded status',
-    {
-      uri: STATUS_URI,
-      state: 'excluded',
-      reason: 'invalid_record',
-      indexing: { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null },
-    },
-  ],
-] as const)('index polling fails immediately for %s', async (_label, answer) => {
+  ['missing state', { uri: STATUS_URI }, 'malformed record status'],
+  ['another record', { ...PENDING, uri: URI_A }, 'malformed record status'],
+  ['non-string state', { ...PENDING, state: ['excluded'] }, 'malformed record status'],
+  ['unknown with a revision', { ...PENDING, state: 'unknown', revision: REV_PRESENT }, 'malformed record status'],
+  ['negative lag', { ...PENDING, indexing: { ...INDEXING, lagSeconds: -1 } }, 'malformed record status'],
+  ['indexed without a revision', { ...PENDING, state: 'indexed', cid: CID_B, revision: '' }, 'malformed record status'],
+  ['excluded', { ...PENDING, state: 'excluded', reason: 'invalid_record' }, 'app excluded the record'],
+])('index polling fails immediately for a status answer with %s', async (_label, answer, message) => {
   const clock = controlledClock();
   const getStatus = vi.fn(async () => answer);
   await expect(
     pollRecordIndex(STATUS_URI, 100, getStatus, clock.now, async (ms) => void clock.advance(ms)),
-  ).rejects.toThrow(_label === 'malformed status JSON' ? 'malformed record status' : 'app excluded the record');
+  ).rejects.toThrow(message);
   expect(getStatus).toHaveBeenCalledTimes(1);
 });
 
@@ -418,6 +410,7 @@ function mockDependencies(
     browserCloseMode?: 'reject' | 'hang';
   } = {},
 ) {
+  const clock = controlledClock();
   const recordStates = new Map<string, string>();
   let externalUri = URI_B;
   let operationPolls = 0;
@@ -624,8 +617,8 @@ function mockDependencies(
       };
     }),
     now: () => new Date('2026-11-03T00:00:02.000Z'),
-    monotonicNow: () => performance.now(),
-    sleep: async () => undefined,
+    monotonicNow: clock.now,
+    sleep: async (ms) => void clock.advance(ms),
     checkIdentityPds: async (did) => {
       if (options.mismatchIdentity && did === DID_B) throw new Error('identity PDS mismatch');
     },
