@@ -15,27 +15,43 @@ import {
 import { formatLocalDate } from '../components/format';
 import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
 export default function SettingsCredentials() {
   const session = useAppState().session.value;
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
-  const [credentials, setCredentials] = useState<Credentials | null>(null);
+  const activeSession = useRef(session);
+  activeSession.current = session;
+  const readGeneration = useRef(0);
+  // Each result keeps the session it was requested for and shows only in that session.
+  const [loaded, setLoaded] = useState<{ session: Session; credentials: Credentials } | null>(null);
+  const [failure, setFailure] = useState<{ session: Session; error: unknown } | null>(null);
+  /** The session whose latest read has finished; null while a read is pending. */
+  const [settledSession, setSettledSession] = useState<Session | null>(null);
   const [secret, setSecret] = useState<CreatedSecret | CreatedLastfmApp | null>(null);
   const [secretDid, setSecretDid] = useState<string | null>(null);
   const [label, setLabel] = useState('');
   const [tokenLabel, setTokenLabel] = useState('');
   const [appName, setAppName] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
   const refresh = async () => {
+    const requestSession = activeSession.current;
+    if (requestSession === null) return;
+    const generation = ++readGeneration.current;
+    const isCurrent = () => activeSession.current === requestSession && generation === readGeneration.current;
+    setSettledSession(null);
     try {
-      setCredentials(await listCredentials());
-      setError(null);
-    } catch (e) {
-      setError(e);
+      const credentials = await listCredentials();
+      if (!isCurrent()) return;
+      setLoaded({ session: requestSession, credentials });
+      setFailure(null);
+    } catch (error) {
+      if (!isCurrent()) return;
+      setFailure({ session: requestSession, error });
     }
+    setSettledSession(requestSession);
   };
   useEffect(() => {
     if (session) void refresh();
@@ -55,16 +71,18 @@ export default function SettingsCredentials() {
     );
   const expectedDid = ownerDid.current ?? session.did;
   const canManage = session.status === 'active' && session.did === expectedDid;
+  const credentials = loaded?.session === session ? loaded.credentials : null;
+  const error = failure?.session === session ? failure.error : null;
   const visibleSecret = secretDid === expectedDid && session.did === expectedDid ? secret : null;
   const run = async (fn: () => Promise<unknown>) => {
     if (!canManage) return;
     setBusy(true);
-    setError(null);
+    setFailure(null);
     try {
       await fn();
       await refresh();
-    } catch (e) {
-      setError(e);
+    } catch (error) {
+      if (activeSession.current === session) setFailure({ session, error });
     } finally {
       setBusy(false);
     }
@@ -139,7 +157,9 @@ export default function SettingsCredentials() {
           </form>
         ) : null}
         {credentials === null ? (
-          <LoadingState label="Loading credentials…" />
+          settledSession === session ? null : (
+            <LoadingState label="Loading credentials…" />
+          )
         ) : credentials.appPasswords.length === 0 ? (
           <EmptyState>No app passwords.</EmptyState>
         ) : (
