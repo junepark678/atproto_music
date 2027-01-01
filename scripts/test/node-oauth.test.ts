@@ -135,6 +135,8 @@ test('the real OAuth gate with an empty environment opens no socket, resolver or
     vi.spyOn(tls, 'connect').mockImplementation(unexpected),
     vi.spyOn(childProcess, 'spawn').mockImplementation(unexpected),
     vi.spyOn(chromium, 'launch').mockImplementation(unexpected),
+    // `launchBrowser` imports Playwright lazily, so a stray call could launch after the spies are restored.
+    vi.spyOn(oauthBrowser, 'launchBrowser').mockImplementation(unexpected),
   ];
   const { io, output } = capture();
   try {
