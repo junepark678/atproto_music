@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/app';
+import { toLocalInput } from '../../src/components/format';
 import { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import type { OutboxOperation } from '../../src/outbox/overlay';
@@ -34,9 +35,20 @@ afterEach(() => {
 });
 describe('web/test/routes/scrobble.test.tsx', () => {
   it('invalid input shows field errors and does not create a scrobble operation', async () => {
+    const submissions: unknown[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const path = new URL(String(input), 'https://music.test').pathname;
+      if (path === '/api/v1/auth/session') return Response.json(session);
+      if (path === '/api/v1/scrobbles' && init.method === 'POST') {
+        submissions.push(JSON.parse(String(init.body)));
+        const id = `op-${submissions.length}`;
+        return Response.json({ operation: { ...operation, id, state: 'queued' } }, { status: 202 });
+      }
+      if (path.startsWith('/api/v1/operations/'))
+        return Response.json({ ...operation, id: path.split('/').at(-1), state: 'queued' });
+      throw new Error(`unexpected request ${path}`);
+    });
     const outbox = new OutboxService(session, 'com.example.atmusic');
-    const scrobble = vi.fn();
-    outbox.scrobble = scrobble;
     const services: ScreenServices = {
       clock: { nowMs: () => Date.parse('2026-01-15T12:00:00Z') },
       random: { bytes: (n) => new Uint8Array(n), float: () => 0 },
@@ -60,11 +72,49 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       </AppStateContext.Provider>,
       root,
     );
-    root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const submit = () =>
+      root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const fill = (fields: Record<string, string>) => {
+      for (const [name, value] of Object.entries(fields)) {
+        const input = root.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    };
+    const fieldErrors = () =>
+      [...root.querySelectorAll<HTMLElement>('[data-field-error]')].map((e) => [e.dataset.fieldError, e.textContent]);
+    submit();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-field-error]').length).toBeGreaterThan(0));
     expect(root.querySelector('[data-field-error="artist"]')?.textContent).toContain('Enter the artist');
     expect(root.querySelector('[data-field-error="track"]')?.textContent).toContain('Enter the track');
-    expect(scrobble).not.toHaveBeenCalled();
+
+    const fields = {
+      artist: 'Björk',
+      track: 'Jóga',
+      album: 'Homogenic',
+      listenedAt: toLocalInput(Date.parse('2026-01-15T11:00:00Z')),
+      recordingMbid: '13f12616-51d7-4023-a70b-a288ced4693a',
+    };
+    for (const durationSeconds of ['0', '86401']) {
+      fill({ ...fields, durationSeconds });
+      submit();
+      await vi.waitFor(() =>
+        expect(fieldErrors()).toEqual([['durationSeconds', 'expected an integer between 1 and 86400']]),
+      );
+      fill({ durationSeconds: '' });
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    expect(submissions).toEqual([]);
+
+    for (const [index, durationSeconds] of [1, 86_400].entries()) {
+      fill({ ...fields, durationSeconds: String(durationSeconds) });
+      submit();
+      await vi.waitFor(() => expect(submissions).toHaveLength(index + 1));
+      expect(submissions[index]).toEqual({ ...fields, listenedAt: '2026-01-15T11:00:00Z', durationSeconds });
+      // The form empties once the write is accepted.
+      await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[name="artist"]')?.value).toBe(''));
+      expect(fieldErrors()).toEqual([]);
+    }
     render(null, root);
     await outbox.stop();
   });
