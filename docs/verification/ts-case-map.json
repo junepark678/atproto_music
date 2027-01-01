@@ -352,7 +352,10 @@
     },
     {
       "case": "M2.2.2/par_pkce",
-      "target": "worker/test/node/bff/oauth-client.test.ts › authorize sends PAR with an S256 code_challenge and a private_key_jwt assertion; the verifier and DPoP key exist only sealed in oauth_states"
+      "target": "worker/test/node/bff/oauth-client.test.ts › authorize sends PAR with an S256 code_challenge and a private_key_jwt assertion; the verifier and DPoP key exist only sealed in oauth_states",
+      "also": [
+        "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start {handle} returns an authorizeUrl at the fake AS; a malformed handle is 422 fields.handle; the 11th request in a minute from one IP is 429"
+      ]
     },
     {
       "case": "M2.2.2/wrong_origin",
@@ -360,7 +363,10 @@
     },
     {
       "case": "M2.2.2/par_failure",
-      "target": "worker/test/node/bff/oauth-client.test.ts › PAR HTTP failures and a stalled request surface oauth_upstream and leave no oauth_states row or late PAR"
+      "target": "worker/test/node/bff/oauth-client.test.ts › PAR HTTP failures and a stalled request surface oauth_upstream and leave no oauth_states row or late PAR",
+      "also": [
+        "worker/test/node/http/auth.test.ts › par_failure: a refused or stalled PAR answers 502 with no authorizeUrl, redirect, cookie or stored state"
+      ]
     },
     {
       "case": "M2.2.3/expired_and_replay",
@@ -376,7 +382,12 @@
     },
     {
       "case": "M2.3.1/encrypted_persistence",
-      "target": "worker/test/node/bff/oauth-stores.test.ts › the raw database file contains no access token, refresh token or DPoP private key bytes after a sign-in"
+      "target": "worker/test/node/bff/oauth-stores.test.ts › the raw database file contains no access token, refresh token or DPoP private key bytes after a sign-in",
+      "also": [
+        "worker/test/node/crypto.test.ts › open(seal(x, aad)) returns x; a flipped bit in nonce, ciphertext, tag or AAD throws BoxError",
+        "worker/test/node/crypto.test.ts › a value sealed with AAD linked/did:a/lastfm fails to open with AAD linked/did:b/lastfm or lastfm-app/K/did:a",
+        "worker/test/node/journey/secret-logs.test.ts › no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run"
+      ]
     },
     {
       "case": "M2.3.1/refresh_race",
@@ -409,7 +420,10 @@
     },
     {
       "case": "M2.3.3/logout_local",
-      "target": "worker/test/node/bff/sessions.test.ts › logout and logout-all append one revocation journal entry per deleted session before the rows are gone"
+      "target": "worker/test/node/bff/sessions.test.ts › logout and logout-all append one revocation journal entry per deleted session before the rows are gone",
+      "also": [
+        "worker/test/node/http/auth.test.ts › POST /api/v1/auth/logout requires CSRF, clears the cookie, deletes the session and revokes upstream when no protocol credential remains"
+      ]
     },
     {
       "case": "M2.3.3/revocation_outage",
@@ -421,7 +435,10 @@
     },
     {
       "case": "M2.3.3/unsupported_revocation",
-      "target": "worker/test/node/bff/oauth-client.test.ts › revoke against an AS without a revocation_endpoint deletes the local session and sends no request"
+      "target": "worker/test/node/bff/oauth-client.test.ts › revoke against an AS without a revocation_endpoint deletes the local session and sends no request",
+      "also": [
+        "worker/test/node/http/auth.test.ts › unsupported_revocation: signing out where the server has no revocation endpoint answers 204, clears the cookie and sends no revoke"
+      ]
     },
     {
       "case": "M2.4.1/fixture_isolation",
