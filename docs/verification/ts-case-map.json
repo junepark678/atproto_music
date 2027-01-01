@@ -637,7 +637,7 @@
       "also": [
         "packages/core/test/record-key.test.ts › TIDs are monotonic and valid for fixed clock and seeded random"
       ],
-      "note": "Distinct AT URIs at the same timestamp remain distinct indexed listens. Write ingress separately deduplicates an identical listen key without a second operation (ADR 0005 §7.7)."
+      "note": "Distinct AT URIs at the same timestamp remain distinct indexed listens. On the write path an identical listen creates no second operation (ADR 0005 §7.7)."
     },
     {
       "case": "M3.4.2/kill_after_create",
@@ -1245,7 +1245,7 @@
     {
       "case": "M6.3.2/export_owner",
       "target": "worker/test/read/export.test.ts › export contains only indexed public records, attachment header, 404 for inactive",
-      "note": "Covers the public snapshot payload/data-selection portion under A9 only; this unauthenticated request does not satisfy the published owner-auth requirement (see export_auth)."
+      "note": "Under A9 the export is public for each DID, so the case checks the payload and its selection; there is no owner check (see export_auth)."
     },
     {
       "case": "M6.3.2/export_auth",

@@ -203,7 +203,7 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 **ADR 0005 §5.5:** “TTL is **600 s**, and the state is single-use: `get` deletes it.”
 
-**Evidence that closes the case:** `worker/test/node/bff/oauth-client.test.ts` proves replay refusal and expiry at 600,000 ms; add an assertion that a callback at 599,999 ms completes once and stores one session.
+**Evidence that closes the case:** `worker/test/node/bff/oauth-client.test.ts` proves that a callback at 599,999 ms completes once and stores one session, that a replay is refused, and that the state has expired at 600,000 ms.
 
 ### Issue #60 `security_matrix`
 
@@ -211,7 +211,7 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 **ADR 0005 §§5.1, 5.7:** “The browser no longer talks to PDSs at all” and `/oauth/callback` “completes the code exchange”. The contract reports upstream authorization failures as 502 `oauth_upstream`.
 
-**Evidence that closes the case:** `worker/test/node/http/auth.test.ts › stale state, AS denial, wrong issuer and wrong subject fail at the callback boundary without adding sessions or writes` checks the browser-attributable failures and the bad-proof callback's 502 with no new session, account, accepted PDS write, or uncleared binding cookie. Add an assertion that the fake authorization server returns 4xx for the corrupted proof.
+**Evidence that closes the case:** `worker/test/node/http/auth.test.ts › stale state, AS denial, wrong issuer and wrong subject fail at the callback boundary without adding sessions or writes` checks the browser-attributable failures and the bad-proof callback's 502 with no new session, account, accepted PDS write, or uncleared binding cookie. The fake authorization server itself answers 4xx for the corrupted proof.
 
 ### Issue #68 `wrong_owner`
 
@@ -239,11 +239,11 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 ### Issue #106 `disconnect_effect`
 
-**Decision:** Disconnect has two owner actions. Stopping indexing writes the signed settings record; removing server access uses `DELETE /api/v1/account/connection`. The steps are not atomic. Full disconnect runs them in that order and reports which step ran.
+**Decision:** Disconnect has two owner actions. Stopping indexing writes the signed settings record; removing server access uses `DELETE /api/v1/account/connection`. The two are separate and not atomic: each one reports its own result.
 
 **ADR 0005 §5.7:** “`DELETE /api/v1/account/connection` → 204” and “Records already on the PDS and the public index are not touched.”
 
-**Evidence that closes the case:** `worker/test/node/http/auth.test.ts` verifies the DELETE route removes the local sessions and credentials, journals revocations, cancels unsent operations, clears the cookie, and leaves PDS records untouched. The settings-operation test verifies the separate indexing action. The web journey must verify full disconnect waits for settings success before calling DELETE.
+**Evidence that closes the case:** `worker/test/node/http/auth.test.ts` verifies the DELETE route removes the local sessions and credentials, journals revocations, cancels unsent operations, clears the cookie, and leaves PDS records untouched. The settings-operation test verifies the separate indexing action. The settings page offers both actions and explains each one.
 
 ### Issue #107 `tag_version`
 
@@ -251,15 +251,15 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 **ADR 0005 §16, B11:** “A release is the git sha plus the SHA-256 of `worker/dist/node/main.mjs`.”
 
-**Evidence that closes the case:** `scripts/test/build-server.test.ts` verifies the built bundle hash and version SHA; the release workflow contains no Rust artifact build or publication.
+**Evidence that closes the case:** `scripts/test/build-server.test.ts` verifies the built bundle hash and version SHA; the Rust release workflow is deleted.
 
 ### Issue #71 `same_time_distinct`
 
-**Decision:** Equal-timestamp records under different repository keys remain two listens in the index. On the write path, an identical listen key is accepted again without creating another operation.
+**Decision:** Equal-timestamp records under different repository keys remain two listens in the index. On the write path, an identical listen never creates a second operation: the scrobbler endpoints accept it again, and the web form answers 422 "This listen is already recorded." unless the request repeats the same idempotency key.
 
 **ADR 0005 §7.7:** “If `listen_keys` already has it, the entry is accepted again with no new operation.”
 
-**Evidence that closes the case:** `worker/test/write/apply-record.test.ts › two records with identical track and listenedAt under different rkeys are two rows and two listens` proves the index result. Add or cite write-path evidence for an identical resubmission producing no second operation.
+**Evidence that closes the case:** `worker/test/write/apply-record.test.ts › two records with identical track and listenedAt under different rkeys are two rows and two listens` proves the index result. The write-path tests check that an identical resubmission creates no second operation on either kind of route.
 
 ### Issue #78 `backfill_limits`
 
