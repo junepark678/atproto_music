@@ -596,6 +596,34 @@ describe('web/test/session/client.test.ts', () => {
     await expect(answer).resolves.toMatchObject({ status: 200 });
   });
 
+  it('getSession gives the answer of an open check before the published session, and a sign-out obeys it', async () => {
+    const h = await heldServer();
+    await expect(h.client.getSession()).resolves.toEqual(dto);
+    expect(h.checks).toHaveLength(1);
+
+    h.client.refresh().catch(() => undefined);
+    const asked = h.client.getSession();
+    const signOut = h.client.logout();
+    signOut.catch(() => undefined);
+    expect(h.client.current()).toEqual(dto);
+    expect(h.checks).toHaveLength(2);
+    h.checks[1]!.resolve(Response.json(bob));
+    await expect(asked).resolves.toEqual(bob);
+    await expect(signOut).rejects.toThrow('The signed-in account changed');
+    expect(h.reads).toHaveLength(0);
+    expect(h.client.current()).toEqual(bob);
+
+    const failing = h.client.refresh();
+    const asker = h.client.getSession();
+    const refused = h.client.logout();
+    for (const waiter of [failing, asker, refused]) waiter.catch(() => undefined);
+    h.checks[2]!.resolve(new Response(null, { status: 503 }));
+    for (const waiter of [failing, asker]) await expect(waiter).rejects.toThrow('503');
+    await expect(refused).rejects.toThrow('nothing was sent');
+    expect(h.reads).toHaveLength(0);
+    await expect(h.client.getSession()).resolves.toEqual(bob);
+  });
+
   it('keeps waiting when another tab’s sign-out overtakes the check, and takes the answer of a new one', async () => {
     const h = await heldServer();
     const check = h.client.refresh();

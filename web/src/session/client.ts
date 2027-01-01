@@ -54,8 +54,9 @@ export class SessionClient {
     return () => this.#listeners.delete(listener);
   }
 
+  /** The answer of the open check if there is one, then the published session, then a new read. */
   async getSession(): Promise<Session | null> {
-    return this.#current ?? this.#check?.promise ?? this.refresh();
+    return this.#check?.promise ?? this.#current ?? this.refresh();
   }
 
   /**
@@ -168,7 +169,7 @@ export class SessionClient {
     // A failure that never reached the session check, such as a 502, names nobody and holds no account data.
     if (owner === null && (did === undefined || !response.ok)) return response;
     // A public read may start before the first session read has settled.
-    if (owner !== null && owner === (sender ?? (await this.getSession()))?.did) return response;
+    if (owner !== null && owner === (sender ?? this.#current ?? (await this.getSession()))?.did) return response;
     await this.#reconcile(sender, readsBefore).catch(() => undefined);
     throw new SessionIdentityChangedError();
   }
