@@ -407,7 +407,12 @@ describe('web/test/session/client.test.ts', () => {
     ],
     ['drops a write when the check finds another account', () => Response.json(bob), 'account changed', []],
     ['drops a write when the session has ended', () => new Response(null, { status: 401 }), 'Sign in to continue', []],
-    ['drops a write when the check fails', () => new Response(null, { status: 503 }), 'Session request failed', []],
+    [
+      'drops a write when the check fails',
+      () => new Response(null, { status: 503 }),
+      'so nothing was sent. Try again.',
+      [],
+    ],
   ])('%s', async (_name, found, refusal, sent) => {
     const check = Promise.withResolvers<Response>();
     const tokens: (string | null)[] = [];
@@ -447,7 +452,7 @@ describe('web/test/session/client.test.ts', () => {
     await client.getSession();
     await expect(client.returned({ hide: false })).rejects.toThrow('503');
     expect(client.lock.value).toBe('failed');
-    await expect(client.mutate('/api/v1/write', { method: 'POST' }, dto.did)).rejects.toThrow('503');
+    await expect(client.mutate('/api/v1/write', { method: 'POST' }, dto.did)).rejects.toThrow('nothing was sent');
     expect(sent).not.toContain('/api/v1/write');
     await client.returned({ hide: true });
     expect(client.lock.value).toBe('open');
@@ -509,6 +514,99 @@ describe('web/test/session/client.test.ts', () => {
     await later;
   });
 
+  it('a write, a read and both refreshes follow the newest check, whatever a superseded one answers', async () => {
+    for (const outcome of ['confirmed', 'failed', 'replaced'] as const) {
+      const h = await heldServer();
+      const settled: string[] = [];
+      const follow = (name: string, wait: Promise<unknown>) =>
+        wait.then(
+          () => settled.push(`${name} released`),
+          (error: Error) => settled.push(`${name}: ${error.message}`),
+        );
+      follow('first', h.client.refresh());
+      follow('write', h.client.mutate('/api/v1/write', { method: 'POST' }, dto.did));
+      follow('second', h.client.refresh());
+      // Whether the superseded request fails, succeeds or never answers does not matter.
+      if (outcome === 'confirmed') h.checks[1]!.resolve(new Response(null, { status: 503 }));
+      else if (outcome === 'failed') h.checks[1]!.resolve(Response.json(dto));
+      await h.settle();
+      expect(settled, outcome).toEqual([]);
+      expect(h.reads, outcome).toHaveLength(0);
+      h.checks[2]!.resolve(
+        outcome === 'failed' ? new Response(null, { status: 503 }) : Response.json(outcome === 'replaced' ? bob : dto),
+      );
+      await h.settle();
+      expect(h.reads, outcome).toHaveLength(outcome === 'confirmed' ? 1 : 0);
+      h.reads[0]?.resolve(named(dto, new Response(null, { status: 204 })));
+      await h.settle();
+      expect(settled.sort(), outcome).toEqual(
+        outcome === 'failed'
+          ? [
+              'first: Session request failed (503)',
+              'second: Session request failed (503)',
+              'write: Your sign-in could not be checked, so nothing was sent. Try again.',
+            ]
+          : [
+              'first released',
+              'second released',
+              outcome === 'confirmed'
+                ? 'write released'
+                : 'write: The signed-in account changed. Reload before continuing.',
+            ],
+      );
+    }
+  });
+
+  it('never releases a write later through a request that a failed check and its retry have overtaken', async () => {
+    const h = await heldServer();
+    h.client.refresh().catch(() => undefined);
+    const write = h.client.mutate('/api/v1/write', { method: 'POST' }, dto.did);
+    write.catch(() => undefined);
+    const newer = h.client.refresh();
+    h.checks[2]!.resolve(new Response(null, { status: 503 }));
+    await expect(newer).rejects.toThrow('503');
+    await expect(write).rejects.toThrow('nothing was sent');
+    const retry = h.client.returned({ hide: true });
+    h.checks[3]!.resolve(Response.json(dto));
+    await retry;
+    h.checks[1]!.resolve(Response.json(dto));
+    await h.settle();
+    expect(h.reads).toHaveLength(0);
+    expect(h.client.lock.value).toBe('open');
+  });
+
+  it('a first read, and a public answer that waits for it, follow the newest check too', async () => {
+    const checks: PromiseWithResolvers<Response>[] = [];
+    const client = new SessionClient({
+      fetch: async (path) => {
+        if (path !== '/api/v1/auth/session') return named(bob, Response.json({}));
+        checks.push(Promise.withResolvers<Response>());
+        return checks.at(-1)!.promise;
+      },
+    });
+    const first = client.getSession();
+    const answer = client.request('/api/v1/users/x/now-playing');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    client.refresh().catch(() => undefined);
+    checks[0]!.resolve(Response.json(dto));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(client.current()).toBeNull();
+    checks[1]!.resolve(Response.json(bob));
+    await expect(first).resolves.toEqual(bob);
+    await expect(answer).resolves.toMatchObject({ status: 200 });
+  });
+
+  it('keeps waiting when another tab’s sign-out overtakes the check, and takes the answer of a new one', async () => {
+    const h = await heldServer();
+    const check = h.client.refresh();
+    h.client.signedOutElsewhere(dto.csrfToken);
+    h.checks[1]!.resolve(Response.json(dto));
+    await h.settle();
+    expect(h.client.current()).toBeNull();
+    h.checks[2]!.resolve(Response.json(bob));
+    await expect(check).resolves.toEqual(bob);
+  });
+
   it('lets a newer announcement overtake the read an answer for another account started', async () => {
     const h = await heldServer();
     const poll = h.poll();
@@ -527,8 +625,8 @@ describe('web/test/session/client.test.ts', () => {
 
   it('checks once per return, and never joins a check from before the user left', async () => {
     const h = await heldServer();
-    const returned = vi.fn();
-    h.client.onReturn(returned);
+    const before = h.client.epoch.value;
+    const returns = () => h.client.epoch.value - before;
     const stop = listenForSessionReady(h.client);
     const answer = async (session: Session) => {
       h.checks.at(-1)!.resolve(Response.json(session));
@@ -539,7 +637,7 @@ describe('web/test/session/client.test.ts', () => {
     expect(h.checks).toHaveLength(2);
     expect(h.client.lock.value).toBe('checking');
     await answer(dto);
-    expect(returned).toHaveBeenCalledTimes(1);
+    expect(returns()).toBe(1);
 
     window.dispatchEvent(new Event('blur'));
     window.dispatchEvent(new Event('focus'));
@@ -550,10 +648,11 @@ describe('web/test/session/client.test.ts', () => {
     expect(h.checks).toHaveLength(4);
     h.checks[2]!.resolve(Response.json(dto));
     await h.settle();
-    expect(returned).toHaveBeenCalledTimes(1);
+    expect(returns()).toBe(1);
     await answer(bob);
     expect(h.client.current()).toEqual(bob);
-    expect(returned).toHaveBeenCalledTimes(1);
+    // Whatever the check found: a screen that is still there has to catch up.
+    expect(returns()).toBe(2);
 
     document.dispatchEvent(new Event('visibilitychange'));
     window.dispatchEvent(new Event('blur'));

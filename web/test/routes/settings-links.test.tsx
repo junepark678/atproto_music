@@ -288,11 +288,12 @@ it('does not let failed PATCH recovery restore an error after a newer successful
   toggle();
   await vi.waitFor(() => expect(pendingPatches).toHaveLength(2));
   pendingPatches[1]!(Response.json(link({ forwardScrobbles: true })));
-  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
-  pendingLists[2]!(Response.json({ items: [link()] }));
   await vi.waitFor(() => expect(root.querySelector('[role="alert"]')).toBeNull());
-  pendingLists[1]!(Response.json({ items: [link()] }));
-  await Promise.resolve();
+  pendingLists[1]!(Response.json({ items: [link({ remoteUser: 'before the newer PATCH' })] }));
+  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
+  expect(root.textContent).not.toContain('before the newer PATCH');
+  pendingLists[2]!(Response.json({ items: [link()] }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
   expect(root.querySelector('[role="alert"]')).toBeNull();
   expect(root.textContent).toContain('sync settings updated.');
   unmount();
@@ -546,11 +547,13 @@ it('ignores a poll that began before a successful settings mutation', async () =
   input.dispatchEvent(new Event('change', { bubbles: true }));
   await vi.waitFor(() => expect(finishPatch).toBeTypeOf('function'));
   finishPatch(Response.json({ ...old, forwardScrobbles: false }));
-  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
-  pendingLists[2]!(Response.json({ items: [{ ...old, forwardScrobbles: false }] }));
-  await vi.waitFor(() => expect(input.checked).toBe(false));
+  await vi.waitFor(() => expect(root.textContent).toContain('sync settings updated.'));
   pendingLists[1]!(Response.json({ items: [old] }));
-  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false));
+  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
+  expect(root.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+  pendingLists[2]!(Response.json({ items: [{ ...old, forwardScrobbles: false }] }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(root.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
   unmount();
 });
 
@@ -627,7 +630,7 @@ it('does not let an earlier poll restore a link after unlink', async () => {
   unmount();
 });
 
-it('does not let an older list error replace a newer successful refresh', async () => {
+it('drops a list error once the read that follows it succeeds', async () => {
   const pending: Array<{ resolve: (value: Response) => void; reject: (error: Error) => void }> = [];
   stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
@@ -639,11 +642,14 @@ it('does not let an older list error replace a newer successful refresh', async 
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   await vi.waitFor(() => expect(pending).toHaveLength(1));
   document.dispatchEvent(new Event('visibilitychange'));
-  await vi.waitFor(() => expect(pending.length).toBeGreaterThan(1));
-  pending[pending.length - 1]!.resolve(Response.json({ items: [link()] }));
-  await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(1));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(pending).toHaveLength(1);
   pending[0]!.reject(new Error('old list failed'));
-  await vi.waitFor(() => expect(root.querySelector('[role="alert"]')).toBeNull());
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  await vi.waitFor(() => expect(root.querySelector('[role="alert"]')).not.toBeNull());
+  pending[1]!.resolve(Response.json({ items: [link()] }));
+  await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(1));
+  expect(root.querySelector('[role="alert"]')).toBeNull();
   expect(root.textContent).toContain('ListenBrainz');
   unmount();
 });
@@ -727,7 +733,7 @@ it('still connects and disconnects ListenBrainz links', async () => {
 });
 
 it.each(['success', 'failure'])(
-  'announces a PATCH error when its recovery %s is superseded by a poll',
+  'keeps a PATCH error through its recovery’s %s and every later poll',
   async (outcome) => {
     vi.useFakeTimers();
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
@@ -756,6 +762,12 @@ it.each(['success', 'failure'])(
       });
       await flush();
       expect(reads).toHaveLength(2);
+      const actionError = () => view.root.querySelector('[role=alert]')?.textContent;
+      if (outcome === 'success') reads[1]!.resolve(Response.json({ items: [link()] }));
+      else reads[1]!.reject(new Error('failed recovery'));
+      await flush();
+      expect(actionError()).toContain('Connected services could not be updated.');
+      expect(view.root.querySelectorAll('[role=alert]')).toHaveLength(outcome === 'success' ? 1 : 2);
       await act(async () => {
         await vi.advanceTimersByTimeAsync(30_000);
       });
@@ -763,11 +775,8 @@ it.each(['success', 'failure'])(
       reads[2]!.resolve(Response.json({ items: [link({ remoteUser: 'latest-poll' })] }));
       await flush();
       expect(view.root.textContent).toContain('latest-poll');
-      if (outcome === 'success') reads[1]!.resolve(Response.json({ items: [link()] }));
-      else reads[1]!.reject(new Error('discarded recovery'));
-      await flush();
-      expect(view.root.querySelector('[role=alert]')).not.toBeNull();
-      expect(view.root.textContent).toContain('latest-poll');
+      expect(actionError()).toContain('Connected services could not be updated.');
+      expect(view.root.querySelectorAll('[role=alert]')).toHaveLength(1);
     } finally {
       await act(() => view.unmount());
       vi.clearAllTimers();
@@ -776,7 +785,7 @@ it.each(['success', 'failure'])(
   },
 );
 
-it('retires a dismissed PATCH error fence after a successful retry', async () => {
+it('drops a dismissed PATCH error for good, and still shows a later list error', async () => {
   vi.useFakeTimers();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   const reads: Array<{ resolve: (value: Response) => void; reject: (error: Error) => void }> = [];
@@ -808,20 +817,19 @@ it('retires a dismissed PATCH error fence after a successful retry', async () =>
     await flush();
     expect(view.root.querySelector('[role=alert]')).not.toBeNull();
 
-    await act(() => view.root.querySelector<HTMLButtonElement>('button')!.click());
-    await flush();
-    expect(reads).toHaveLength(3);
-    reads[2]!.resolve(Response.json({ items: [link()] }));
+    const dismiss = view.root.querySelector<HTMLButtonElement>('[role=alert] button')!;
+    expect(dismiss.textContent).toBe('Dismiss');
+    await act(() => dismiss.click());
     await flush();
     expect(view.root.querySelector('[role=alert]')).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(reads).toHaveLength(4);
-    reads[3]!.reject(new Error('poll failed after retry'));
+    expect(reads).toHaveLength(3);
+    reads[2]!.reject(new Error('poll failed after the dismissal'));
     await flush();
-    expect(view.root.querySelector('[role=alert]')).not.toBeNull();
+    expect(view.root.querySelector('[role=alert]')?.textContent).toContain('could not be loaded');
   } finally {
     await act(() => view.unmount());
     vi.clearAllTimers();

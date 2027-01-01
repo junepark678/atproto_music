@@ -4,6 +4,7 @@ import type { ApiClient } from '../api/client';
 import { formatLocalClock } from './format';
 import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
 import { PrivatePart } from './session-gate';
+import { usePolledRead } from './use-refresh';
 
 type Snapshot = {
   api: ApiClient;
@@ -59,16 +60,33 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
     );
   }, [api, did, owner]);
   useEffect(() => {
-    let active = true;
-    let requestSequence = 0;
     let ticker: number | undefined;
     setSnapshot(null);
     setError(false);
-    const refresh = async () => {
-      const sequence = ++requestSequence;
+    const syncTicker = () => {
+      if (!document.hidden) {
+        if (ticker === undefined) ticker = window.setInterval(reevaluate, 15_000);
+      } else if (ticker !== undefined) {
+        clearInterval(ticker);
+        ticker = undefined;
+      }
+    };
+    syncTicker();
+    const onVisibility = () => {
+      if (!document.hidden) reevaluate();
+      syncTicker();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (ticker !== undefined) clearInterval(ticker);
+    };
+  }, [reevaluate]);
+  usePolledRead(
+    async (isLive) => {
       try {
         const response = await api.nowPlaying(did);
-        if (!active || sequence !== requestSequence) return;
+        if (!isLive()) return;
         const clientNow = Date.now();
         const skew = Date.parse(response.serverTime) - clientNow;
         setNow(clientNow);
@@ -82,43 +100,14 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
         });
         setError(false);
       } catch {
-        if (active && sequence === requestSequence) {
-          reevaluate();
-          setError(true);
-        }
-      }
-    };
-    const syncTicker = () => {
-      if (document.visibilityState === 'visible') {
-        if (ticker === undefined) ticker = window.setInterval(reevaluate, 15_000);
-      } else if (ticker !== undefined) {
-        clearInterval(ticker);
-        ticker = undefined;
-      }
-    };
-    if (document.visibilityState === 'visible') void refresh();
-    syncTicker();
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
+        if (!isLive()) return;
         reevaluate();
-        void refresh();
+        setError(true);
       }
-      syncTicker();
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        reevaluate();
-        void refresh();
-      }
-    }, 30_000);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
-      clearInterval(interval);
-      if (ticker !== undefined) clearInterval(ticker);
-      active = false;
-    };
-  }, [api, did, owner, reevaluate]);
+    },
+    30_000,
+    [api, did, owner],
+  );
   const currentSnapshot = snapshot?.api === api && snapshot.did === did && snapshot.owner === owner ? snapshot : null;
   const item = currentSnapshot?.nowPlaying;
   const expired = !isUnexpired(item, now, currentSnapshot?.skew ?? Number.NaN);
@@ -267,50 +256,36 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
     );
   }, [api, viewer]);
   useEffect(() => {
-    let active = true;
-    let requestSequence = 0;
-    const refresh = () => {
-      if (document.visibilityState !== 'visible') return;
-      const sequence = ++requestSequence;
-      void api.nowPlayingFeed(viewer).then(
-        (result) => {
-          if (active && sequence === requestSequence) {
-            const clientNow = Date.now();
-            setFeed(
-              discardExpiredEntries(
-                { api, viewer, items: result.items, skew: Date.parse(result.serverTime) - clientNow },
-                clientNow,
-              ),
-            );
-            setNow(clientNow);
-            setPollVersion((version) => version + 1);
-          }
-        },
-        () => {
-          if (active && sequence === requestSequence) {
-            reevaluate();
-            setPollVersion((version) => version + 1);
-          }
-        },
-      );
-    };
-    refresh();
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        reevaluate();
-        setPollVersion((version) => version + 1);
-        refresh();
-      }
+      if (document.hidden) return;
+      reevaluate();
+      setPollVersion((version) => version + 1);
     };
     document.addEventListener('visibilitychange', onVisibility);
-    const timer = window.setInterval(refresh, 30_000);
-    return () => {
-      active = false;
-      requestSequence += 1;
-      document.removeEventListener('visibilitychange', onVisibility);
-      clearInterval(timer);
-    };
-  }, [api, viewer, reevaluate]);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [reevaluate]);
+  usePolledRead(
+    async (isLive) => {
+      try {
+        const result = await api.nowPlayingFeed(viewer);
+        if (!isLive()) return;
+        const clientNow = Date.now();
+        setFeed(
+          discardExpiredEntries(
+            { api, viewer, items: result.items, skew: Date.parse(result.serverTime) - clientNow },
+            clientNow,
+          ),
+        );
+        setNow(clientNow);
+      } catch {
+        if (!isLive()) return;
+        reevaluate();
+      }
+      setPollVersion((version) => version + 1);
+    },
+    30_000,
+    [api, viewer],
+  );
   const items =
     feed?.api === api && feed.viewer === viewer
       ? feed.items.filter(({ nowPlaying }) => isUnexpired(nowPlaying, now, feed.skew))

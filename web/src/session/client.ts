@@ -1,5 +1,6 @@
 import { type Did, type Handle, SESSION_DID_HEADER } from '@atmusic/core/api-types';
-import { type ReadonlySignal, signal } from '@preact/signals';
+import { computed, type ReadonlySignal, signal } from '@preact/signals';
+import { type Deferred, deferred } from '../deferred';
 
 export interface Session {
   did: Did;
@@ -21,11 +22,18 @@ export class SessionClient {
   #onChange: SessionChangeListener;
   #listeners = new Set<SessionChangeListener>();
   #fetch: typeof fetch;
-  #lock = signal<SessionLock>('open');
-  #returnListeners = new Set<() => void>();
-  /** The user came back, and the check that confirms the session for them has not succeeded yet. */
+  /** 'asked': the published session is being checked, with its content in sight. */
+  #trust = signal<SessionLock | 'asked'>('open');
+  readonly lock = computed<SessionLock>(() => (this.#trust.value === 'asked' ? 'open' : this.#trust.value));
+  /** False from the start of a check of the published session until one succeeds. */
+  readonly confirmed = computed(() => this.#trust.value === 'open');
+  #epoch = signal(0);
+  /** Moves when what a screen has read may be out of date: after a return to the tab, and when a check replaced a session. */
+  readonly epoch: ReadonlySignal<number> = this.#epoch;
+  /** The user came back, so the next check that succeeds moves the epoch. */
   #returning = false;
-  #generation = 0;
+  /** The open check. Reads that overtake one another share it, and only the newest settles it. */
+  #check: Deferred<Session | null> | null = null;
   #reads = 0;
   #changes = 0;
   /** The last session published, kept after it ended. */
@@ -34,9 +42,6 @@ export class SessionClient {
   #doubted: Session | null = null;
   /** Set by a sign-out until the next read settles: finding no session then is no expiry. */
   #signingOut = false;
-  /** The latest read or the change that overtook it. Superseded reads settle with it, failure included. */
-  #latest: Promise<Session | null> = Promise.resolve(null);
-  #reading = false;
 
   constructor(options: { fetch?: typeof fetch; onChange?: SessionChangeListener } = {}) {
     this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -46,21 +51,13 @@ export class SessionClient {
   current(): Session | null {
     return this.#current;
   }
-  get lock(): ReadonlySignal<SessionLock> {
-    return this.#lock;
-  }
   subscribe(listener: SessionChangeListener): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
-  /** Calls `listener` once per return to the tab, after the same session has been confirmed. */
-  onReturn(listener: () => void): () => void {
-    this.#returnListeners.add(listener);
-    return () => this.#returnListeners.delete(listener);
-  }
 
   async getSession(): Promise<Session | null> {
-    return this.#current ?? (this.#reading ? this.#latest : this.refresh());
+    return this.#current ?? this.#check?.promise ?? this.refresh();
   }
 
   /**
@@ -71,53 +68,55 @@ export class SessionClient {
    */
   refresh(options: { hide?: boolean } = {}): Promise<Session | null> {
     if (options.hide) this.#hide();
-    this.#reading = true;
-    this.#reads++;
+    else if (this.#current !== null && this.#trust.value === 'open') this.#trust.value = 'asked';
+    this.#check ??= deferred();
     this.#doubted = null;
-    this.#latest = this.#read(++this.#generation);
-    return this.#latest;
+    void this.#read(++this.#reads);
+    return this.#check.promise;
   }
 
-  /** The user is back: check the session, then let `onReturn` listeners catch up. */
+  /** The user is back: check the session, then let the screens catch up. Without one there is nothing to wait for. */
   returned(options: { hide: boolean }): Promise<Session | null> {
-    this.#returning = true;
+    if (this.#current === null) this.#epoch.value++;
+    else this.#returning = true;
     return this.refresh(options);
   }
 
   #hide(): void {
-    if (this.#current !== null) this.#lock.value = 'checking';
+    if (this.#current !== null) this.#trust.value = 'checking';
   }
 
-  async #read(generation: number): Promise<Session | null> {
+  async #read(read: number): Promise<void> {
     let value: Session | null = null;
+    let failure: { error: unknown } | null = null;
     try {
       value = await this.#fetchSession();
     } catch (error) {
-      if (generation === this.#generation) {
-        this.#reading = false;
-        if (this.#current !== null) this.#lock.value = 'failed';
-        throw error;
-      }
+      failure = { error };
     }
-    if (generation !== this.#generation) return this.#latest;
-    if (value !== null && sameSession(this.#current, value)) {
-      this.#reading = false;
+    const check = this.#check;
+    if (check === null || read !== this.#reads) return;
+    this.#check = null;
+    if (failure !== null) {
+      if (this.#current !== null) this.#trust.value = 'failed';
+      check.reject(failure.error);
+      return;
+    }
+    check.resolve(value);
+    const before = this.#current;
+    if (value !== null && sameSession(before, value)) {
       this.#signingOut = false;
       this.#current = value;
-      this.#lock.value = 'open';
-      if (this.#returning) {
-        this.#returning = false;
-        for (const listener of this.#returnListeners) listener();
-      }
+      this.#trust.value = 'open';
     } else {
       // A session that was published until now has ended.
       const reauth =
-        value === null
-          ? !this.#signingOut && (this.#reauthRequired || this.#current !== null)
-          : value.status !== 'active';
-      this.#set(value, reauth, reauth ? 'reauth_required' : value === null ? 'anonymous' : 'authenticated');
+        value === null ? !this.#signingOut && (this.#reauthRequired || before !== null) : value.status !== 'active';
+      this.#publish(value, reauth, reauth ? 'reauth_required' : value === null ? 'anonymous' : 'authenticated');
+      if (before !== null) this.#returning = true;
     }
-    return value;
+    if (this.#returning) this.#epoch.value++;
+    this.#returning = false;
   }
 
   async #fetchSession(): Promise<Session | null> {
@@ -141,15 +140,18 @@ export class SessionClient {
   /** The session that sent a refused request has ended. One that replaced it since is left alone. */
   unauthorized(sender: Session | null = this.#current): void {
     if (sender?.csrfToken !== this.#current?.csrfToken) return;
-    const reading = this.#reading;
-    this.#set(null, true, 'reauth_required');
-    // The overtaken read may have been about to find a replacement.
-    if (reading) this.refresh().catch(() => undefined);
+    this.#end(true, 'reauth_required');
   }
 
   /** Another tab signed out of the session with this token, which may have looked like an expiry here. */
   signedOutElsewhere(csrfToken: string): void {
-    if (this.#known?.csrfToken === csrfToken) this.#set(null, false, 'signed_out');
+    if (this.#known?.csrfToken === csrfToken) this.#end(false, 'signed_out');
+  }
+
+  /** A read that is out may still name the ended session, so whoever waits for it gets the answer of a new one. */
+  #end(reauth: boolean, kind: SessionChangeKind): void {
+    this.#publish(null, reauth, kind);
+    if (this.#check !== null) this.refresh().catch(() => undefined);
   }
 
   /**
@@ -177,19 +179,24 @@ export class SessionClient {
   }
 
   /** One read answers every refused answer to requests sent before it, or by the session it was started for. */
-  #reconcile(sender: Session | null, readsBefore: number): Promise<Session | null> {
-    const asked = this.#reads > readsBefore || (this.#reading && this.#doubted === sender);
+  async #reconcile(sender: Session | null, readsBefore: number): Promise<void> {
+    const asked = this.#reads > readsBefore || (this.#check !== null && this.#doubted === sender);
     if (!asked) {
-      this.refresh({ hide: true });
+      void this.refresh({ hide: true });
       this.#doubted = sender;
-    } else if (this.#reading) this.#hide();
-    return this.#latest;
+    } else if (this.#check !== null) this.#hide();
+    await this.#check?.promise;
   }
 
-  /** Waits for the session check in flight, and sends nothing if it fails or finds another session. */
+  /** Waits for the newest session check, and sends nothing if it fails or finds another session. */
   async mutate(path: string, init: RequestInit = {}, expectedDid: Did): Promise<Response> {
     const changes = this.#changes;
-    while (this.#reading || this.#lock.value === 'failed') await this.#latest;
+    try {
+      while (this.#check !== null) await this.#check.promise;
+    } catch {
+      throw new SessionCheckFailedError();
+    }
+    if (this.#trust.value === 'failed') throw new SessionCheckFailedError();
     const session = this.#current;
     if (session === null) throw new Error('Sign in to continue');
     if (session.did === expectedDid && session.status !== 'active' && path !== '/api/v1/auth/logout')
@@ -201,12 +208,13 @@ export class SessionClient {
     return this.request(path, { ...init, headers }, expectedDid);
   }
 
-  async start(handle: string): Promise<string> {
+  async start(handle: string, signal?: AbortSignal): Promise<string> {
     const response = await this.#fetch('/api/v1/auth/start', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ handle }),
+      signal,
     });
     if (!response.ok) {
       const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null;
@@ -215,6 +223,7 @@ export class SessionClient {
     }
     const result = (await response.json()) as { authorizeUrl: string };
     if (typeof result.authorizeUrl !== 'string') throw new Error('Invalid sign-in response');
+    signal?.throwIfAborted();
     return result.authorizeUrl;
   }
 
@@ -233,26 +242,24 @@ export class SessionClient {
     );
     if (!response.ok && response.status !== 401) throw new Error(`Sign out failed (${response.status})`);
     // A replacement session keeps its own state until the read below settles.
-    if (this.#current === null || this.#current.csrfToken === ending.csrfToken) this.#set(null, false, 'signed_out');
+    if (this.#current === null || this.#current.csrfToken === ending.csrfToken)
+      this.#publish(null, false, 'signed_out');
     onEnded(ending);
     // The answer may have removed the replacement's cookie too.
     this.#signingOut = true;
     await this.refresh({ hide: true }).catch(() => undefined);
   }
 
-  #set(session: Session | null, reauth: boolean, kind: SessionChangeKind): void {
-    this.#generation++;
+  /** Leaves an open check to its newest read. */
+  #publish(session: Session | null, reauth: boolean, kind: SessionChangeKind): void {
     this.#changes++;
-    this.#reading = false;
-    this.#returning = false;
     this.#signingOut = false;
-    this.#latest = Promise.resolve(session);
     this.#current = session;
     this.#known = session ?? this.#known;
     this.#reauthRequired = reauth;
     this.#onChange(session, reauth, kind);
     for (const listener of this.#listeners) listener(session, reauth, kind);
-    this.#lock.value = 'open';
+    this.#trust.value = 'open';
   }
 }
 
@@ -277,6 +284,14 @@ export class SessionIdentityChangedError extends Error {
   constructor() {
     super('The signed-in account changed. Reload before continuing.');
     this.name = 'SessionIdentityChangedError';
+  }
+}
+
+/** A write that waited for a session check, which failed. */
+export class SessionCheckFailedError extends Error {
+  constructor() {
+    super('Your sign-in could not be checked, so nothing was sent. Try again.');
+    this.name = 'SessionCheckFailedError';
   }
 }
 

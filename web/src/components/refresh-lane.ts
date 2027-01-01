@@ -1,29 +1,21 @@
-interface Waiting {
-  promise: Promise<void>;
-  resolve: () => void;
-  reject: (reason: unknown) => void;
-}
+import { type Deferred, deferred } from '../deferred';
+import { sessionClient } from '../session/client';
 
-// Promise.withResolvers() is newer than the browsers the bundle targets.
-function waiting(): Waiting {
-  let resolve!: () => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<void>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+/** Whether a read may start: the tab is in sight, and no check of its session is out or has failed. */
+export const mayRead = () => !document.hidden && sessionClient().confirmed.peek();
 
 /**
  * One lifecycle for a polled read: at most one read in flight, at most one
- * waiting behind it, and none started while the tab is hidden. The owner calls
- * `next()` when the user returns, which also settles whatever waited.
+ * waiting behind it, and none started while `mayRead()` says no. The screen
+ * calls `catchUp()` when that may have changed, which also settles whatever
+ * waited (see useCatchUp).
  */
 export class RefreshLane {
   #read: () => Promise<void>;
   #running: Promise<void> | null = null;
-  #waiting: Waiting | null = null;
+  #waiting: Deferred<void> | null = null;
+  /** The session client's epoch when the latest read started. */
+  #epoch: number | null = null;
 
   constructor(read: () => Promise<void>) {
     this.#read = read;
@@ -36,9 +28,17 @@ export class RefreshLane {
 
   /** Settles with the first read that starts after this call. */
   next(): Promise<void> {
-    if (this.#running === null && !document.hidden) return this.#start();
-    this.#waiting ??= waiting();
-    return this.#waiting.promise;
+    this.#waiting ??= deferred();
+    const { promise } = this.#waiting;
+    this.#advance();
+    return promise;
+  }
+
+  /** Starts the waiting read, and asks for one if none has started since the user came back. */
+  catchUp(): Promise<void> {
+    if (this.#epoch !== sessionClient().epoch.peek()) return this.next();
+    this.#advance();
+    return this.#running ?? Promise.resolve();
   }
 
   /** Forgets the waiting read, so none starts after its owner has gone. */
@@ -47,16 +47,16 @@ export class RefreshLane {
     this.#waiting = null;
   }
 
-  #start(): Promise<void> {
-    const queued = this.#waiting;
+  #advance(): void {
+    const asked = this.#waiting;
+    if (asked === null || this.#running !== null || !mayRead()) return;
     this.#waiting = null;
+    this.#epoch = sessionClient().epoch.peek();
     const run = this.#read().finally(() => {
       this.#running = null;
-      if (this.#waiting !== null && !document.hidden) void this.#start();
+      this.#advance();
     });
     this.#running = run;
-    if (queued === null) return run;
-    run.then(queued.resolve, queued.reject);
-    return queued.promise;
+    run.then(asked.resolve, asked.reject);
   }
 }

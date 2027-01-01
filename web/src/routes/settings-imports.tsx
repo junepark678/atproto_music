@@ -2,11 +2,11 @@ import type { Did } from '@atmusic/core/api-types';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
 import { scrubDids } from '../components/format';
-import { RefreshLane } from '../components/refresh-lane';
 import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
-import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
-import { type Session, sessionClient } from '../session/client';
+import { ActionError, EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import { usePolledRead } from '../components/use-refresh';
+import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
 const active = (job: ImportJob) => ['waiting_index', 'fetching', 'writing', 'paused'].includes(job.state);
@@ -33,58 +33,48 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
   const state = useAppState();
   const [isCurrent] = useState(() => sessionGuard(state));
   const mounted = useRef(true);
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
   const [jobs, setJobs] = useState<ImportJob[] | null>(null);
   const [source, setSource] = useState<'lastfm' | 'listenbrainz'>('lastfm');
   const [username, setUsername] = useState('');
   const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
+  const [listError, setListError] = useState<unknown>(null);
+  const [actionError, setActionError] = useState<unknown>(null);
   const canManage = session.status === 'active' && session.did === expectedDid;
-  const [lane] = useState(
-    () =>
-      new RefreshLane(async () => {
-        try {
-          setJobs((await listImports(session.did)).items);
-          setError(null);
-        } catch (e) {
-          setError(e);
-        }
-      }),
-  );
-  useEffect(() => {
-    const stopListening = sessionClient().onReturn(() => void lane.next());
-    void lane.next();
-    return () => {
-      stopListening();
-      mounted.current = false;
-      lane.cancel();
-    };
-  }, [lane]);
   const polling = jobs?.some((job) => active(job) && job.state !== 'paused');
-  useEffect(() => {
-    if (!polling) return;
-    let timer: number | undefined;
-    const sync = () => {
-      window.clearInterval(timer);
-      timer = document.hidden ? undefined : window.setInterval(() => void lane.poll(), 2500);
-    };
-    sync();
-    document.addEventListener('visibilitychange', sync);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', sync);
-    };
-  }, [polling, lane]);
-  /** An action's outcome counts only on the page and in the session that started it. */
-  const run = async (fn: () => Promise<unknown>) => {
-    if (!canManage) return;
+  const lane = usePolledRead(
+    async () => {
+      try {
+        setJobs((await listImports(session.did)).items);
+        setListError(null);
+      } catch (e) {
+        setListError(e);
+      }
+    },
+    polling ? 2500 : null,
+    [],
+  );
+  /**
+   * An action's outcome counts only on the page and in the session that
+   * started it. Says whether the action succeeded.
+   */
+  const run = async (fn: () => Promise<unknown>): Promise<boolean> => {
+    if (!canManage) return false;
     setBusy(true);
-    setError(null);
+    setActionError(null);
     try {
       await fn();
       if (mounted.current && isCurrent()) await lane.next();
+      return true;
     } catch (e) {
-      setError(e);
+      setActionError(e);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -95,15 +85,19 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
     const input = form.elements.namedItem('import-file') as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    await run(() => uploadImport(fileSource, file, expectedDid));
-    form.reset();
+    if (await run(() => uploadImport(fileSource, file, expectedDid))) form.reset();
   };
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Import listening history</h1>
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing imports.</p>}
-      {error && <ErrorState title="Imports could not be updated." error={error} onRetry={() => void lane.next()} />}
+      {actionError && (
+        <ActionError title="Imports could not be updated." error={actionError} onDismiss={() => setActionError(null)} />
+      )}
+      {listError && (
+        <ErrorState title="Imports could not be loaded." error={listError} onRetry={() => void lane.next()} />
+      )}
       <section aria-labelledby="account-import-title">
         <h2 id="account-import-title">Import from an account</h2>
         {canManage ? (
@@ -159,7 +153,7 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
       <section aria-labelledby="import-jobs-title">
         <h2 id="import-jobs-title">Import activity</h2>
         {jobs === null ? (
-          error ? null : (
+          listError ? null : (
             <LoadingState label="Loading imports…" />
           )
         ) : jobs.length === 0 ? (

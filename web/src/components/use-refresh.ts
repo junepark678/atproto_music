@@ -1,0 +1,64 @@
+// Hooks that keep what a screen has read up to date: while the tab is in
+// sight, and once more when the user returns to it.
+
+import { useEffect, useMemo, useRef } from 'preact/hooks';
+import { sessionClient } from '../session/client';
+import { RefreshLane } from './refresh-lane';
+
+/**
+ * Calls `catchUp` when reads may start again after a session check, and when
+ * the client's epoch moved. It runs after the render that drops what belonged
+ * to a replaced session, so only a screen that is still there hears of it.
+ */
+export function useCatchUp(catchUp: () => void): void {
+  const client = sessionClient();
+  const confirmed = client.confirmed.value;
+  const epoch = client.epoch.value;
+  const latest = useRef(catchUp);
+  latest.current = catchUp;
+  const mounted = useRef(false);
+  useEffect(() => {
+    if (mounted.current && confirmed) latest.current();
+    mounted.current = true;
+  }, [confirmed, epoch]);
+}
+
+/**
+ * Reads at once, on every return, and every `ms` while the tab is in sight
+ * (never when null). Other `inputs` start over. `isLive` tells the read
+ * whether its answer still has a place.
+ */
+export function usePolledRead(
+  read: (isLive: () => boolean) => Promise<void>,
+  ms: number | null,
+  inputs: readonly unknown[],
+): RefreshLane {
+  const polled = useMemo(() => {
+    const live = { value: true };
+    return { live, lane: new RefreshLane(() => read(() => live.value)) };
+  }, inputs);
+  const { lane } = polled;
+  useEffect(() => {
+    void lane.next();
+    return () => {
+      polled.live.value = false;
+      lane.cancel();
+    };
+  }, [polled]);
+  useCatchUp(() => void lane.catchUp());
+  useEffect(() => {
+    if (ms === null) return;
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearInterval(timer);
+      timer = document.hidden ? undefined : window.setInterval(() => void lane.poll(), ms);
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [lane, ms]);
+  return lane;
+}

@@ -4,7 +4,7 @@ import { createWriteIntent, getOperation, type ServerOperation, type WriteIntent
 import type { OutboxOperation } from '../outbox/overlay';
 import type { Session } from '../session/client';
 import { sessionClient, sessionFetch } from '../session/client';
-import { RefreshLane } from './refresh-lane';
+import { mayRead, RefreshLane } from './refresh-lane';
 
 type Listener = () => void;
 function localKind(kind: ServerOperation['kind']): OutboxOperation['kind'] {
@@ -117,13 +117,13 @@ export class OutboxService {
     );
   }
 
-  /** Joins the refresh in flight; `fresh` waits for one that starts after this call. */
-  refresh(fresh = false): Promise<void> {
-    return fresh ? this.#refreshes.next() : this.#refreshes.poll();
+  /** Joins the refresh in flight; `returned` asks for one that started since the user came back. */
+  refresh(returned = false): Promise<void> {
+    return returned ? this.#refreshes.catchUp() : this.#refreshes.poll();
   }
 
   async #readOperations(): Promise<void> {
-    if (this.#stopped) return;
+    if (this.#stopped || !this.#isCurrent()) return;
     const before = new Map(this.#rows.map((row) => [row.id, this.#refreshKey(row)]));
     const pending = this.#rows.filter(
       (row) => row.state === 'queued' || row.state === 'running' || row.state === 'published',
@@ -151,7 +151,7 @@ export class OutboxService {
               // the completion signal for these settings writes.
               row.state = 'indexed';
               row.dueAt = null;
-            } else if (row.uri && !document.hidden) {
+            } else if (row.uri && mayRead()) {
               try {
                 const status = await sessionFetch(`/api/v1/records/status?uri=${encodeURIComponent(row.uri)}`, {
                   credentials: 'same-origin',
