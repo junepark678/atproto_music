@@ -15,7 +15,7 @@ import {
 import { formatLocalDate } from '../components/format';
 import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
-import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import { ActionError, EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
@@ -42,7 +42,8 @@ function SessionCredentials({ session, expectedDid }: { session: Session; expect
   const readGeneration = useRef(0);
   const acting = useRef(false);
   const [credentials, setCredentials] = useState<Credentials | null>(null);
-  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
+  const [listError, setListError] = useState<unknown>(null);
+  const [actionError, setActionError] = useState<unknown>(null);
   /** Whether the latest read has finished. */
   const [settled, setSettled] = useState(false);
   const [secret, setSecret] = useState<CreatedSecret | CreatedLastfmApp | null>(null);
@@ -59,11 +60,10 @@ function SessionCredentials({ session, expectedDid }: { session: Session; expect
       const value = await listCredentials(session.did);
       if (!isLatest()) return;
       setCredentials(value);
-      // An action that failed while this read was pending keeps its error.
-      setFailure((current) => (current === failure ? null : current));
+      setListError(null);
     } catch (error) {
       if (!isLatest()) return;
-      setFailure({ error });
+      setListError(error);
     }
     setSettled(true);
   };
@@ -80,14 +80,14 @@ function SessionCredentials({ session, expectedDid }: { session: Session; expect
     if (!canManage || acting.current) return;
     acting.current = true;
     setBusy(true);
-    setFailure(null);
+    setActionError(null);
     try {
       const result = await request();
       if (!isCurrent()) return;
       accept?.(result);
       await refresh();
     } catch (error) {
-      if (isCurrent()) setFailure({ error });
+      if (isCurrent()) setActionError(error);
     } finally {
       acting.current = false;
       setBusy(false);
@@ -116,8 +116,15 @@ function SessionCredentials({ session, expectedDid }: { session: Session; expect
       <SettingsNav />
       <p>New secrets are shown once. Copy and save them before leaving this page.</p>
       {!canManage && <p role="status">Sign in again before changing credentials.</p>}
-      {failure && (
-        <ErrorState title="Credentials could not be updated." error={failure.error} onRetry={() => void refresh()} />
+      {actionError && (
+        <ActionError
+          title="Credentials could not be updated."
+          error={actionError}
+          onDismiss={() => setActionError(null)}
+        />
+      )}
+      {listError && (
+        <ErrorState title="Credentials could not be loaded." error={listError} onRetry={() => void refresh()} />
       )}
       {secret && (
         <section aria-labelledby="secret-title">

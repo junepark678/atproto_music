@@ -119,8 +119,8 @@ function AccountSection({ did, onSignedOut }: { did: Did; onSignedOut(): void })
     try {
       const result = await setShareNowPlaying(enabled, did);
       setShareNowPlayingState(result.shareNowPlaying);
-    } catch {
-      setShareError('Your sharing setting could not be saved.');
+    } catch (error) {
+      setShareError(`Your sharing setting could not be saved. ${describeFailure(error)}`);
     } finally {
       setSavingShare(false);
     }

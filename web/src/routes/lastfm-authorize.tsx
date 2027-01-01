@@ -46,7 +46,8 @@ function SessionAuthorization({ session, expectedDid }: { session: Session; expe
       (value) => setClientName(value.lastfmApps.find((app) => app.apiKey === apiKey)?.name ?? null),
       (e) => {
         setClientName(null);
-        setError(e);
+        // An approval may have failed first, and its error says more.
+        setError((current: unknown) => current ?? e);
       },
     );
   }, [apiKey]);
