@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createWriteIntent, writes } from '../../src/api/writes';
+import { createWriteIntent, forgetWriteIntents, writes } from '../../src/api/writes';
 import type { Session } from '../../src/session/client';
 import { signIn, stubServer } from '../cookie-session';
 
@@ -52,5 +52,21 @@ describe('server writes', () => {
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBeTruthy();
     expect(keys[1]).toBe(keys[0]);
+  });
+
+  it('forgets the keys of one account, and the ones stored before keys named an account', () => {
+    sessionStorage.clear();
+    const other = `${session.did.slice(0, -1)}b` as const;
+    createWriteIntent(session.did, 'follow:somebody');
+    createWriteIntent(other, 'follow:somebody');
+    sessionStorage.setItem('atmusic:write-intent:follow:did:plc:somebody', 'old');
+    sessionStorage.setItem('atmusic:write-intent:delete:at%3A%2F%2Frecord', 'old');
+    sessionStorage.setItem('atmusic:another-key', 'kept');
+    forgetWriteIntents(session.did);
+    expect(Object.keys(sessionStorage).sort()).toEqual([
+      'atmusic:another-key',
+      `atmusic:write-intent:${other}/follow:somebody`,
+    ]);
+    sessionStorage.clear();
   });
 });

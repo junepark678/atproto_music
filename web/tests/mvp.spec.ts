@@ -503,6 +503,11 @@ test('browser_journey: sign-in through the fake AS, scrobble, feeds, profile and
     );
     expect(suppressed.body.indexing.state).toBe('suppressed');
     expect((await api(request, `/api/v1/users/${enc(alice.did)}/profile`, 'Profile')).status).toBe(404);
+    // What the confirmation for removing access tells people to wait for.
+    const profile = await page.context().newPage();
+    await profile.goto(`/u/${enc(alice.did)}`);
+    await expect(heading(profile)).toHaveText('Profile not found');
+    await profile.close();
     // Only the suppression marker is kept: no history, no export, no feed items.
     const hidden = await api<Paged<Scrobble>>(request, `/api/v1/users/${enc(alice.did)}/scrobbles`, 'ScrobblePage');
     expect([hidden.status, hidden.body.items]).toEqual([200, []]);

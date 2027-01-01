@@ -115,11 +115,16 @@ function removeIntent(intent: WriteIntent): void {
   }
 }
 
-/** A key that outlived its action would repeat the answer that action got. */
+/**
+ * A key that outlived its action would repeat the answer that action got. Keys
+ * from before they named an account go with any account: nothing reads them.
+ */
 export function forgetWriteIntents(did: Did): void {
   const prefix = accountKey(did);
+  const unnamed = (slot: string) => slot.startsWith(storageKey) && !slot.startsWith(`${storageKey}did:`);
   try {
-    for (const slot of Object.keys(sessionStorage)) if (slot.startsWith(prefix)) sessionStorage.removeItem(slot);
+    for (const slot of Object.keys(sessionStorage))
+      if (slot.startsWith(prefix) || unnamed(slot)) sessionStorage.removeItem(slot);
   } catch {
     /* sessionStorage may be unavailable */
   }

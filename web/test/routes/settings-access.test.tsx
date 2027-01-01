@@ -152,11 +152,12 @@ it('removes access once however often it is confirmed, drops what the tab kept f
   expect(copy).toContain('app passwords');
   expect(copy).toContain('scrobblers that use them stop working');
   expect(copy).toContain('this server’s connections to Last.fm and ListenBrainz, but not your accounts there');
-  expect(copy).toContain('import stays stored here and continues if you sign in again');
-  expect(copy).toContain('not sent to your repository yet');
+  expect(copy).toContain('not started to send to your repository, such as a queued scrobble, are dropped');
+  expect(copy).toContain('One that it has started can still finish if you sign in again');
+  expect(copy).toContain('unfinished import stays stored here and can also continue then');
   expect(copy).toContain('remain in your repository as public records, and this site keeps showing them');
   expect(copy).toContain('provider may still list this app');
-  expect(copy).toContain('cancel and stop indexing first, then check that your public profile no longer shows them');
+  expect(copy).toContain('wait until your public profile says “Profile not found”. An empty profile is not enough');
   expect(copy).toContain('download it first. This only works while indexing is on');
   expect(copy).not.toContain('did:');
   expect(h.confirmation()!.querySelector('a.export-link')?.getAttribute('href')).toContain(`/users/${DID}/export`);
@@ -395,6 +396,24 @@ it('drops the stored draft of the account, and no other, in a tab that has known
   announceAccessRemoved(SESSION);
   await vi.waitFor(() => expect(sessionStorage.getItem(INTENT)).toBeNull());
   expect(sessionStorage.getItem(DRAFT)).not.toBeNull();
+});
+
+it('never shows the account in a hidden tab whose first session read was out when another tab removed access', async () => {
+  const answers: ((response: Response) => void)[] = [];
+  const client = new SessionClient({ fetch: () => new Promise((resolve) => answers.push(resolve)) });
+  onTestFinished(listenForSessionReady(client));
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  onTestFinished(() => void delete (document as { hidden?: boolean }).hidden);
+  const published: (Session | null)[] = [];
+  client.subscribe((session) => published.push(session));
+  const first = client.getSession();
+  announceAccessRemoved(SESSION);
+  await vi.waitFor(() => expect(answers).toHaveLength(2));
+  answers[0]!(Response.json(SESSION));
+  await settle();
+  answers[1]!(new Response(null, { status: 401 }));
+  expect(await first).toBeNull();
+  expect(published).toEqual([null]);
 });
 
 it('stores no change that the server accepted just before access was removed', async () => {

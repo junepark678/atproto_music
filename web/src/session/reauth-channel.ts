@@ -82,8 +82,8 @@ export function listenForSessionReady(client: SessionClient): () => void {
     } else if (typeof ended === 'string') {
       if (client.signedOutElsewhere(ended)) return;
     } else if (data !== MESSAGE) return;
-    // A hidden tab checks when it is shown.
-    if (!document.hidden) client.refresh({ hide: true }).catch(() => undefined);
+    // A hidden tab checks when it is shown, unless it would publish an older answer before that.
+    if (!document.hidden || client.reading) client.refresh({ hide: true }).catch(() => undefined);
   };
   const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL_NAME);
   channel?.addEventListener('message', onMessage);

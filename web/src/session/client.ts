@@ -60,6 +60,11 @@ export class SessionClient {
     return () => this.#listeners.delete(listener);
   }
 
+  /** A read of the cookie session is out, whose answer may be from before the latest change. */
+  get reading(): boolean {
+    return this.#check !== null;
+  }
+
   /** The answer of the open check if there is one, then the published session, then a new read. */
   async getSession(): Promise<Session | null> {
     return this.#check?.promise ?? this.#current ?? this.refresh();

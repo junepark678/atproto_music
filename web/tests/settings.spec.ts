@@ -193,7 +193,9 @@ test.describe('the owner’s controls (#115)', () => {
     await expect(question).toContainText(
       'remain in your repository as public records, and this site keeps showing them',
     );
-    await expect(question).toContainText('not sent to your repository yet, such as a queued scrobble, are dropped');
+    await expect(question).toContainText(
+      'not started to send to your repository, such as a queued scrobble, are dropped',
+    );
     await expect(question.getByRole('link', { name: /^Download your data/ })).toBeVisible();
     await expect(page.getByRole('main')).not.toContainText('did:');
     expect(await stored(page)).not.toEqual([]);

@@ -10,7 +10,7 @@
 //   offers the export first and says plainly that the PDS records and the
 //   opt-out record stay public. Nothing here claims an erasure.
 // - Remove this server's access (#106): once confirmed, the server deletes the
-//   account's sessions, credentials and links, and cancels what it never sent.
+//   account's sessions, credentials and links, and cancels what it never began to send.
 //   Import jobs stay. It hides nothing and touches no record. The page is left
 //   for the feed, which says so once.
 
@@ -435,13 +435,15 @@ function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void
             this server’s connections to Last.fm and ListenBrainz, but not your accounts there.
           </p>
           <p>
-            Changes not sent to your repository yet, such as a queued scrobble, are dropped. The rest of an unfinished
-            import stays stored here and continues if you sign in again.
+            Changes that this server has not started to send to your repository, such as a queued scrobble, are dropped.
+            One that it has started can still finish if you sign in again. What is left of an unfinished import stays
+            stored here and can also continue then.
           </p>
           <p>
             Your scrobbles, follows and loves remain in your repository as public records, and this site keeps showing
-            them unless you have stopped indexing. To hide them here as well, cancel and stop indexing first, then check
-            that <a href={`/u/${did}`}>your public profile</a> no longer shows them: removing access signs you out.
+            them unless you have stopped indexing. To hide them here as well, cancel, stop indexing and wait until{' '}
+            <a href={`/u/${did}`}>your public profile</a> says “Profile not found”. An empty profile is not enough. Do
+            that first, because removing access signs you out.
           </p>
           <p>Your account provider may still list this app afterwards; you can remove it there.</p>
           {failure !== null ? (
