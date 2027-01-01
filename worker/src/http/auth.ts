@@ -503,7 +503,13 @@ export async function postAuthLogout(req: Request, ctx: RequestCtx): Promise<Res
   const outcome = await auth.oauth.revoke(session.did, {
     unless: () => oauthSessionStillNeeded(db, session.did, clock.nowMs()),
   });
-  log.log('info', 'signed_out', { requestId: ctx.requestId, did: session.did, sessions: deleted, oauth: outcome });
+  log.log('info', 'signed_out', {
+    requestId: ctx.requestId,
+    did: session.did,
+    sessions: deleted,
+    localOutcome: 'signed_out',
+    upstreamOutcome: outcome === 'skipped' ? 'not_attempted' : 'unconfirmed',
+  });
   return noContent([clearSessionCookie()]);
 }
 

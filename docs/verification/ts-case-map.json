@@ -266,7 +266,12 @@
     },
     {
       "case": "M2.1.1/spoofed_handle",
-      "target": "packages/atproto/test/identity.test.ts › handle verified only when TXT/well-known and alsoKnownAs agree; mismatch yields null"
+      "target": "worker/test/node/bff/oauth-client.test.ts › refuses a handle the fresh DID document does not claim before storing state or sending PAR; an unreachable DID document is an upstream error",
+      "also": [
+        "worker/test/node/http/auth.test.ts › auth/start refuses a handle the DID document does not claim with 422 before PAR, and answers 502 when the DID document is unreachable",
+        "packages/atproto/test/identity.test.ts › handle verified only when TXT/well-known and alsoKnownAs agree; mismatch yields null"
+      ],
+      "note": "Sign-in with a handle checks it in both directions before creating state or sending PAR. A mismatch is 422 validation_failed; an unreachable DID document is 502 oauth_upstream."
     },
     {
       "case": "M2.1.1/cache_expiry",
@@ -349,7 +354,7 @@
     },
     {
       "case": "M2.2.3/expired_and_replay",
-      "target": "worker/test/node/bff/oauth-client.test.ts › a replay is refused, state remains valid for denial handling at 599999 ms and expires at 600000 ms"
+      "target": "worker/test/node/bff/oauth-client.test.ts › a callback at 599999 ms succeeds once, replay is refused, and state expires at 600000 ms"
     },
     {
       "case": "M2.2.3/issuer_subject",
@@ -382,8 +387,11 @@
     },
     {
       "case": "M2.3.2/session_expiry",
-      "target": "worker/test/node/bff/oauth-client.test.ts › invalid_grant on refresh deletes the session and marks the account reauth_required; a TransportError keeps the session",
-      "note": "A3: sessions follow library and spec limits (at most 14 days for public clients) instead of the 7-day app cookie."
+      "target": "worker/test/node/http/auth.test.ts › GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry",
+      "also": [
+        "worker/test/node/bff/sessions.test.ts › unknown, expired and logged-out tokens resolve to no session; a session older than 24 h is renewed with the same token"
+      ],
+      "note": "HTTP evidence checks renewal after 24 hours, validity at the final millisecond, and 401 at the resulting exact expiry using a separate cookie."
     },
     {
       "case": "M2.3.2/csrf_matrix",
@@ -399,7 +407,7 @@
       "also": [
         "worker/test/node/bff/sessions.test.ts › logout and logout-all append one revocation journal entry per deleted session before the rows are gone"
       ],
-      "note": "Node BFF evidence shows local session invalidation and journaled revocation despite upstream failure; remote token invalidation during an outage is not established."
+      "note": "Logout logs localOutcome=signed_out and upstreamOutcome=unconfirmed separately; the provider returned 500, local sessions and the sealed grant were deleted, and no token appears in logs. One attempt is made with no retry; remote invalidation during an outage is not established."
     },
     {
       "case": "M2.3.3/unsupported_revocation",
@@ -415,8 +423,17 @@
     },
     {
       "case": "M2.4.1/fault_controls",
-      "target": "packages/atproto/test/fixture-kit.test.ts › fake PDS createRecord with existing rkey returns RecordAlreadyExists; deleteRecord with stale swap returns InvalidSwap",
-      "note": "Nonce, wrong-issuer and refresh-rotation modes belong to the browser OAuth library (A3)."
+      "target": "packages/atproto/test/fake-upstreams.test.ts › fake OAuth fault controls have deterministic HTTP wire outcomes for nonce, timeout and issuer",
+      "also": [
+        "worker/test/node/bff/oauth-client.test.ts › DPoP nonce retries use a new nonce and jti, and endless token challenges terminate safely",
+        "worker/test/node/bff/oauth-client.test.ts › authorization start rejects AS metadata whose issuer differs from the advertised issuer before state or PAR",
+        "worker/test/node/bff/oauth-client.test.ts › a token response whose iss differs from the authorize issuer or whose sub differs from the handle-resolved DID stores no session",
+        "worker/test/node/bff/oauth-client.test.ts › PAR HTTP failures and a stalled request surface oauth_upstream and leave no oauth_states row or late PAR",
+        "worker/test/node/bff/oauth-client.test.ts › a k1-bound session keeps refreshing after k2 is prepended and becomes reauth_required when k1 is removed",
+        "packages/atproto/test/fake-upstreams.test.ts › fake AS rotates DPoP nonces, refreshes, answers invalid_grant for a revoked refresh token and records revocations",
+        "worker/test/node/bff/oauth-stores.test.ts › a rotated refresh token is persisted sealed before use, and after close and reopen the next refresh sends the rotated token"
+      ],
+      "note": "Current Node OAuth fixture coverage asserts nonce challenge statuses and bodies, regenerated DPoP nonce/jti, issuer rejection and timeout mapping. Rotated-token usability and replay refusal are covered by the listed fake-AS test; persistence and reuse after close/reopen are covered by the listed store test."
     },
     {
       "case": "M2.4.1/no_prod_bypass",
@@ -432,7 +449,7 @@
       "also": [
         "worker/test/node/http/auth.test.ts › a callback URL replayed from another cookie jar, or sent without __Host-atmusic_oauth, is 403 oauth_binding_mismatch, stores no session and sets no session cookie"
       ],
-      "note": "Current Node HTTP route evidence covers stale/replayed/unknown state, issuer mismatch, wrong subject with revocation, and a corrupted token-endpoint DPoP proof. The documented API maps the upstream proof rejection to 502 oauth_upstream, which differs from GitHub #60's blanket expected-4xx wording; keep that contract reconciliation open. All cases assert no additional local session and no accepted PDS write."
+      "note": "The fake authorization server itself records a 4xx for the corrupted outbound DPoP proof; the callback returns 502 oauth_upstream. Every matrix case leaves sessions, accounts and accepted operations unchanged, clears the binding cookie and performs no accepted PDS write."
     },
     {
       "case": "M2.4.2/refresh_persistence",
@@ -458,7 +475,7 @@
     },
     {
       "case": "M2.4.3/live_credentials_missing",
-      "target": "npx tsx scripts/live/pds_compat_check.ts (no env) › exits nonzero with blocked and lists missing names"
+      "target": "scripts/test/node-oauth.test.ts › with every ATMUSIC_LIVE_* unset it exits 2 with a blocked document naming the missing variables and makes no network request"
     },
     {
       "case": "M3.1.1/key_validation",
@@ -651,7 +668,7 @@
     },
     {
       "case": "M3.4.2/cursor_faults",
-      "target": "worker/test/read/cursor-http.test.ts › arrival above anchor absent until fresh traversal; deleted unreturned record disappears"
+      "target": "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database"
     },
     {
       "case": "M3.4.3/live_create_read",
@@ -1151,13 +1168,12 @@
     },
     {
       "case": "M6.2.1/body_boundary",
-      "target": "worker/test/ingest/notify.test.ts › 2,048-byte body reaches the parser and 2,049-byte body → 413 with no DB change",
+      "target": "worker/test/node/http/body-boundary.test.ts › accepts exactly 65536 bytes through the JSON parser and rejects 65537 before any mutation, with Content-Length and chunked framing",
       "also": [
-        "worker/test/http/params.test.ts › body over cap → 413; malformed JSON → 400",
-        "worker/test/ingest/notify.test.ts › foreign collection or bad URI → 422; oversize → 413; unknown field → 422",
-        "worker/test/node/http-bridge.test.ts › a body over the route cap gets 413 after at most cap+1 bytes read; a client abort fires the handler AbortSignal"
+        "worker/test/node/http-bridge.test.ts › a body over the route cap gets 413 after at most cap+1 bytes read; a client abort fires the handler AbortSignal",
+        "worker/test/ingest/notify.test.ts › 2,048-byte body reaches the parser and 2,049-byte body → 413 with no DB change"
       ],
-      "note": "Historical Workers N1 target: notify is capped at 2 KiB. The current Node bridge declares a 64 KiB /api/v1/notify cap and enforces route caps, which does not reconcile the published boundary."
+      "note": "The production Node bridge applies its 65,536-byte default cap to POST /api/v1/scrobbles; the test exercises the real listener and verifies the rejected request leaves both scrobble and operation rows unchanged."
     },
     {
       "case": "M6.2.1/rate_boundary",
@@ -1194,12 +1210,13 @@
     },
     {
       "case": "M6.2.2/log_redaction",
-      "target": "worker/test/composition/logging.test.ts › captured logs and error bodies contain no CURSOR_KEY or bearer marker and logs contain no track-title marker",
+      "target": "worker/test/node/journey/secret-logs.test.ts › keeps marked OAuth codes and tokens, session cookies, Last.fm keys and track names out of captured process logs",
       "also": [
+        "worker/test/composition/logging.test.ts › captured logs and error bodies contain no CURSOR_KEY or bearer marker and logs contain no track-title marker",
         "worker/test/node/journey/secret-logs.test.ts › no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run",
         "worker/test/node/journey/secret-logs.test.ts › with sessions, sk values, app passwords, ListenBrainz tokens and linked credentials seeded, no public /api/v1, /2.0 or /1 response body in the journeys contains any of those values"
       ],
-      "note": "The primary target is the historical Workers-era required wave amendment (not current Node secret evidence). The confidential Node BFF holds OAuth/session and protocol credentials; the two additional fixture journeys seed these values and check logs, errors and public responses for leaks. Deterministic evidence only, not deployed secret-management acceptance."
+      "note": "The primary Node journey performs a real sign-in, authenticates with its session cookie and CSRF token, then refreshes the stored OAuth session through the fake AS; it checks the sign-in code/state/binding, session credentials, OAuth tokens and DPoP key against every captured log line. The additional journeys check logs, errors and public responses for leaked credentials. Deterministic evidence only, not deployed secret-management acceptance."
     },
     {
       "case": "M6.2.3/benchmark_dataset",
