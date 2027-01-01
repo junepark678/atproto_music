@@ -458,7 +458,7 @@
     },
     {
       "case": "M2.4.3/live_credentials_missing",
-      "target": "npx tsx scripts/live/pds_compat_check.ts (no env) › exits nonzero with blocked and lists missing names"
+      "target": "scripts/test/node-oauth.test.ts › with every ATMUSIC_LIVE_* unset it exits 2 with a blocked document naming the missing variables and makes no network request"
     },
     {
       "case": "M3.1.1/key_validation",
