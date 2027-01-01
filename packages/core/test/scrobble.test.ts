@@ -235,6 +235,12 @@ it('buildScrobbleRecord rejects unknown input fields', () => {
     ok: false,
     reason: { field, code: 'invalid_field', message: MSG_UNKNOWN_FIELD },
   });
+  const invalidTrack = {
+    ok: false,
+    reason: { field: 'track', code: 'invalid_field', message: MSG_DISPLAY },
+  };
+  expect(buildScrobbleRecord({ ...base, track: '' }, P, clock)).toEqual(invalidTrack);
+  expect(buildScrobbleRecord({ ...base, track: ' \t\u3000 ' }, P, clock)).toEqual(invalidTrack);
   expect(buildScrobbleRecord({ ...base, mood: 'happy' }, P, clock)).toEqual(unknown('mood'));
   expect(buildScrobbleRecord({ ...base, createdAt: '2026-01-15T11:00:00Z' }, P, clock)).toEqual(unknown('createdAt'));
   expect(buildScrobbleRecord({ ...base, $type: `${P}.scrobble` }, P, clock)).toEqual(unknown('$type'));
