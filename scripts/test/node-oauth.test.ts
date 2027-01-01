@@ -1,8 +1,12 @@
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import dns from 'node:dns';
 import { createRequire } from 'node:module';
+import net from 'node:net';
 import { resolve } from 'node:path';
+import tls from 'node:tls';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { OAUTH_LIVE_BUDGETS, withBoundedRecovery } from '@atmusic/core/oauth-live-budget';
+import { chromium } from '@playwright/test';
 import { expect, test, vi } from 'vitest';
 import * as admin from '../admin/atmusic-admin.ts';
 import * as liveGate from '../live/live-gate.ts';
@@ -78,6 +82,7 @@ test('with every ATMUSIC_LIVE_* unset it exits 2 with a blocked document naming 
     runtime: string;
     gate: string;
     result: string;
+    results: unknown;
     missing: string[];
   };
   expect(evidence).toMatchObject({
@@ -87,8 +92,8 @@ test('with every ATMUSIC_LIVE_* unset it exits 2 with a blocked document naming 
     gate: 'oauth',
     result: 'blocked',
   });
-  expect(result.stdout).not.toContain('"result":"passed"');
-  expect(result.stderr).toContain('no live request was made');
+  expect(evidence.results).toEqual({});
+  expect(result.stderr).not.toContain('PASS:');
   for (const name of [
     NODE_ENV.commit,
     NODE_ENV.bundleSha256,
@@ -112,6 +117,34 @@ test('with every ATMUSIC_LIVE_* unset it exits 2 with a blocked document naming 
   expect(evidence.missing.some((entry) => entry.includes(NODE_OAUTH_ENV.passwordA))).toBe(true);
   expect(evidence.missing.some((entry) => entry.includes(NODE_OAUTH_ENV.passwordB))).toBe(true);
   expect(evidence.missing.some((entry) => entry.includes(NODE_OAUTH_ENV.interactive))).toBe(true);
+});
+
+test('the real OAuth gate with an empty environment opens no socket, resolver or browser', async () => {
+  const unexpected = () => {
+    throw new Error('blocked OAuth gate attempted external work');
+  };
+  const tripwires = [
+    vi.spyOn(globalThis, 'fetch').mockImplementation(unexpected),
+    vi.spyOn(dns, 'lookup').mockImplementation(unexpected),
+    vi.spyOn(dns.promises, 'lookup').mockImplementation(unexpected),
+    vi.spyOn(dns, 'resolveTxt').mockImplementation(unexpected),
+    vi.spyOn(dns.promises, 'resolve').mockImplementation(unexpected),
+    vi.spyOn(dns.promises, 'resolveTxt').mockImplementation(unexpected),
+    vi.spyOn(net, 'connect').mockImplementation(unexpected),
+    vi.spyOn(net, 'createConnection').mockImplementation(unexpected),
+    vi.spyOn(tls, 'connect').mockImplementation(unexpected),
+    vi.spyOn(childProcess, 'spawn').mockImplementation(unexpected),
+    vi.spyOn(chromium, 'launch').mockImplementation(unexpected),
+  ];
+  const { io, output } = capture();
+  try {
+    expect(await runNodeGate(spec, {}, io)).toBe(2);
+    expect(JSON.parse(output().stdout)).toMatchObject({ gate: 'oauth', result: 'blocked', results: {} });
+    expect(output().stderr).not.toContain('PASS:');
+    for (const tripwire of tripwires) expect(tripwire).not.toHaveBeenCalled();
+  } finally {
+    for (const tripwire of tripwires) tripwire.mockRestore();
+  }
 });
 
 test('the complete synthetic environment reaches only the injected runner and never initiates networking itself', async () => {

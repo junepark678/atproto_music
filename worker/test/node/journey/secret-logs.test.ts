@@ -22,6 +22,7 @@
 // body (test 1), and in every public /api/v1, /2.0 and /1 read (test 2).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkResponse } from '../../acceptance/support/openapi';
 import { testSecretsDocument } from '../support/app';
 import { md5Hex } from '../support/fake-lastfm';
 import {
@@ -381,9 +382,12 @@ describe('secrets in logs and bodies', () => {
     expect(
       w.count('operations', "did = ? AND state = 'queued' AND idempotency_key = ?", alice.did, 'PENDING-KEY-MARKER'),
     ).toBe(1);
-    const profile = await w.send('GET', `/api/v1/users/${alice.did}/profile`);
+    const profilePath = `/api/v1/users/${alice.did}/profile`;
+    const profile = await w.send('GET', profilePath);
     expect(profile.status).toBe(200);
     expect(Object.keys(profile.body as Record<string, unknown>)).toEqual(PUBLIC_PROFILE_FIELDS);
+    // The schema closes `indexing` too: no extra nested field, and no outbox state such as `queued`.
+    expect(checkResponse('GET', profilePath, profile)).toBe('valid');
     const privateColumns = ['operations', 'web_sessions', 'oauth_sessions']
       .flatMap((table) => Object.keys(w.db.one<Record<string, unknown>>(`SELECT * FROM ${table} LIMIT 1`) ?? {}))
       // The profile documents `did` and `indexing.state`; no other stored column name is public.
