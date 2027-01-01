@@ -67,6 +67,7 @@ const DIGEST_RECORDS: Readonly<Record<string, 'manifest' | 'labelled' | 'node-ba
   'docs/adr/0002-oauth.md': 'labelled',
   'docs/benchmarks/read_models.json': 'labelled',
   'docs/benchmarks/read_models.md': 'labelled',
+  'docs/benchmarks/receipts/m6-103-read-models-constrained.json': 'labelled',
   'docs/benchmarks/receipts/n5-02-read-models-post-index.json': 'labelled',
   'docs/verification/backend-candidate.json': 'labelled',
   'docs/verification/backend-production-inputs.json': 'manifest',

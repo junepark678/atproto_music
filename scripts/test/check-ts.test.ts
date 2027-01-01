@@ -6,8 +6,9 @@
 //
 // Gate duration (ADR 0005 §15.1): every control that runs the nested gate
 // limits its vitest step with `--projects <the project it exercises>` and has a
-// 180 s timeout (GATE_TIMEOUT) for each nested gate run it makes, instead of
-// running a second full gate. Each run must also finish inside 180 s on its own.
+// 180 s timeout (GATE_TIMEOUT) for each nested gate run it makes. The
+// worker-node controls keep a named test subset because the outer gate runs the
+// full project; each nested run must also finish inside 180 s on its own.
 //
 // Every test copies the repository (tracked plus untracked, non-ignored files,
 // as `git ls-files` lists them) into a fresh temporary directory, breaks the
@@ -56,6 +57,12 @@ const TIMEOUT = 15 * 60_000;
 const GATE_TIMEOUT = 180_000;
 /** The bundle-guard control runs the nested gate twice: a failing guard, then build-server.ts alone. */
 const BUNDLE_GUARD_GATE_RUNS = 2;
+const NESTED_WORKER_NODE_TESTS = [
+  'worker/test/node/scaffold.test.ts',
+  'worker/test/node/client-ip.test.ts',
+  'worker/test/node/config.test.ts',
+  'worker/test/node/compose.test.ts',
+].sort();
 const WORKSPACES: Record<string, string> = {
   core: 'packages/core',
   atproto: 'packages/atproto',
@@ -261,6 +268,23 @@ interface JsonReport {
 
 function readReport(path: string): JsonReport {
   return JSON.parse(readFileSync(path, 'utf8')) as JsonReport;
+}
+
+/** Keep nested controls quick; the outer gate runs the complete worker-node suite. */
+function limitWorkerNodeTests(copy: DisposableCopy): void {
+  function prune(directory: string): void {
+    for (const entry of readdirSync(copy.path(directory), { withFileTypes: true })) {
+      const file = join(directory, entry.name);
+      if (entry.isDirectory()) prune(file);
+      else if (file.endsWith('.test.ts') && !NESTED_WORKER_NODE_TESTS.includes(file)) rmSync(copy.path(file));
+    }
+  }
+  prune('worker/test/node');
+}
+
+function expectWorkerNodeTestFiles(copy: DisposableCopy, report: JsonReport): void {
+  const files = report.testResults.map((f) => relative(realpathSync(copy.dir), realpathSync(f.name))).sort();
+  expect(files).toEqual(NESTED_WORKER_NODE_TESTS);
 }
 
 const failedTitles = (report: JsonReport) =>
@@ -605,6 +629,7 @@ describe('scripts/check-ts.sh', () => {
         'expect(installed.version).not.toBe(process.versions.undici);',
       );
 
+      limitWorkerNodeTests(copy);
       const gate = runGate(copy, 'worker-node failure', '--projects', 'worker-node');
       // check-ts.sh exits with vitest's own status (1 for failed tests), not just "nonzero".
       expect(gate.status, gate.output).toBe(1);
@@ -618,10 +643,10 @@ describe('scripts/check-ts.sh', () => {
       expect(gate.output).toMatch(/FAIL report-tests: 1 test\(s\) failed/);
       expect(gate.output).not.toContain('PASS check-ts');
 
-      // The nested run executed the worker-node project only: every result is a
-      // test/node file, with exactly the inverted test failing.
+      // The nested run executed exactly the retained worker-node test files.
       const report = readReport(copy.path('work/ts-test-report.json'));
       expect(report.success).toBe(false);
+      expectWorkerNodeTestFiles(copy, report);
       expect(failedTitles(report)).toEqual([title]);
       const files = report.testResults.map((f) => relative(realpathSync(copy.dir), realpathSync(f.name)));
       expect(files).toContain(file);
@@ -747,6 +772,7 @@ describe('scripts/check-ts.sh', () => {
         GUARD,
         "console.error('check-node-bundle stub: unpinned fetch path in main.mjs');\nprocess.exitCode = 3;\n",
       );
+      limitWorkerNodeTests(copy);
       const failing = runGate(copy, 'failing guard', '--projects', 'worker-node');
       expect(failing.status, failing.output).toBe(3);
       const failingSteps = stepHeadings(failing.output);
@@ -761,6 +787,7 @@ describe('scripts/check-ts.sh', () => {
       expect(failed.exitCode).toBe(3);
       expect(failed.steps.at(-1)).toMatchObject({ name: guardHeading, status: 'failed' });
       expect(failed.steps.slice(0, -1).every((s) => s.status === 'passed')).toBe(true);
+      expectWorkerNodeTestFiles(copy, readReport(copy.path('work/ts-test-report.json')));
 
       // 2. Only build-server.ts: it runs with --check, the guard step is skipped.
       rmSync(copy.path(GUARD));
@@ -768,6 +795,7 @@ describe('scripts/check-ts.sh', () => {
         BUILD,
         "import { mkdirSync, writeFileSync } from 'node:fs';\n\nmkdirSync('work', { recursive: true });\nwriteFileSync('work/build-server-argv.json', JSON.stringify(process.argv.slice(2)));\nconsole.log('build-server stub: built');\n",
       );
+      limitWorkerNodeTests(copy);
       const building = runGate(copy, 'build-server only', '--projects', 'worker-node');
       expect(building.status, building.output).toBe(0);
       const buildingSteps = stepHeadings(building.output);
@@ -776,6 +804,7 @@ describe('scripts/check-ts.sh', () => {
       expect(building.output).toContain('build-server stub: built');
       expect(JSON.parse(copy.read('work/build-server-argv.json'))).toEqual(['--check']);
       expect(building.output).toContain('PASS check-ts (vitest projects: worker-node)');
+      expectWorkerNodeTestFiles(copy, readReport(copy.path('work/ts-test-report.json')));
 
       expect(fingerprint()).toBe(before);
     },
@@ -797,9 +826,11 @@ describe('scripts/check-ts.sh', () => {
       expect(stepHeadings(bad.output)).toEqual([]);
       expect(existsSync(copy.path('work/gate-durations.json'))).toBe(false);
 
+      limitWorkerNodeTests(copy);
       const gate = runGate(copy, 'durations', '--projects', 'worker-node');
       expect(gate.status, gate.output).toBe(0);
       expect(gate.output).toContain('PASS check-ts (vitest projects: worker-node)');
+      expectWorkerNodeTestFiles(copy, readReport(copy.path('work/ts-test-report.json')));
       const headings = stepHeadings(gate.output);
       expect(headings.slice(0, 4)).toEqual([
         'typecheck (tsc -b)',

@@ -260,8 +260,15 @@ export interface MstEntry {
   cid: string;
 }
 
+/** Stores copies: an encoded block is a small view that keeps its encoder's whole 64 KB buffer alive. */
+class CopyingBlockStore extends MemoryBlockStore {
+  override put(cid: string, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
+    return super.put(cid, new Uint8Array(bytes));
+  }
+}
+
 export class SignedRepo {
-  readonly store = new MemoryBlockStore();
+  readonly store: MemoryBlockStore = new CopyingBlockStore();
   private readonly wrangler = new NodeWrangler(new NodeStore(this.store));
   private readonly commits: CommitInfo[] = [];
   private readonly clock: Clock;
