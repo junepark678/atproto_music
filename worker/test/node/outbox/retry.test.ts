@@ -68,10 +68,6 @@ it('retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After
       // The tenth delay would be capped at 300 s; there is no eleventh attempt to wait for.
       expect(nextDelayMs(MAX_ATTEMPTS, zeroJitter())).toBe(300_000);
       expect(nextDelayMs(20, zeroJitter())).toBe(300_000);
-      const jitter = { ...zeroJitter(), float: () => 0.5 };
-      expect(nextDelayMs(1, jitter)).toBe(1_125);
-      expect(nextDelayMs(2, jitter, 20_000)).toBe(20_000);
-      expect(nextDelayMs(2, jitter, 600_000)).toBe(300_000);
       expect(h.op(op.id)).toMatchObject({ state: 'failed', last_error: 'upstream_unavailable', attempts: 10 });
       h.kit.clock.advance(3_600_000);
       expect(await h.run()).toMatchObject({ attempted: 0, nextDueMs: null });
@@ -106,6 +102,40 @@ it('retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After
       expect(h.op(op.id)).toMatchObject({ state: 'succeeded', attempts: 2 });
     },
     { random: zeroJitter() },
+  );
+});
+
+it('jitter lengthens the stored retry delay; Retry-After beyond 300 s raises it to the cap, and the send still waits out the whole time without using an attempt', async () => {
+  await withHarness(
+    async (h) => {
+      h.kit.pds.Alice.serverError(CREATE, 503, 1);
+      h.kit.pds.Alice.rateLimit(CREATE, 600, 1);
+      const op = await enqueueOne(h);
+      await h.run();
+      // 1 s plus half of its 250 ms of jitter.
+      expect(h.op(op.id)).toMatchObject({ state: 'queued', attempts: 1, due_at: T0 + 1_125 });
+      h.kit.clock.advance(1_124);
+      expect((await h.run()).attempted).toBe(0);
+      h.kit.clock.advance(1);
+      await h.run();
+      const limitedAt = h.kit.clock.nowMs();
+      expect(h.op(op.id)).toMatchObject({ state: 'queued', attempts: 2, due_at: limitedAt + 300_000 });
+      const statuses = () => h.kit.pds.Alice.calls.filter({ nsid: CREATE }).map((c) => c.status);
+      expect(statuses()).toEqual([503, 429]);
+
+      // Due again after 300 s, but the PDS asked for 600 s: the account's budget holds the send back.
+      for (const wait of [300_000, 299_999]) {
+        h.kit.clock.advance(wait);
+        expect(await h.run()).toMatchObject({ nextDueMs: limitedAt + 600_000 });
+        expect(statuses()).toEqual([503, 429]);
+        expect(h.op(op.id)).toMatchObject({ state: 'queued', attempts: 2 });
+      }
+      h.kit.clock.advance(1);
+      await h.run();
+      expect(statuses()).toEqual([503, 429, 200]);
+      expect(h.op(op.id)).toMatchObject({ state: 'succeeded', attempts: 3, last_error: null });
+    },
+    { random: { ...zeroJitter(), float: () => 0.5 } },
   );
 });
 

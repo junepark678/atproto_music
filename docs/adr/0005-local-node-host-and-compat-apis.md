@@ -523,7 +523,7 @@ This is a port of `web/src/outbox/*`, which in turn ported the Rust `crates/serv
   - When a PDS sends `RateLimit-Limit`, `-Remaining`, `-Reset` and `-Policy`, those headers win over the ledger.
   - Live writes may use up to 90% of the limit.
   - Imports may use `importSharePercent` (default 50%) and pause when `RateLimit-Remaining < (1 − share) × limit`.
-  - A 429 honours `Retry-After` or `RateLimit-Reset`.
+  - A 429 honours `Retry-After` or `RateLimit-Reset`. The 300 s cap above bounds the operation's own retry delay only: when the PDS asks for longer, this ledger sends nothing until then, and the wait uses no attempt.
   - The budget is shared with the user's own Bluesky activity, which is why imports default to half.
 - **Cancellation:** an operation that has not been sent can become `cancelled` (used by `library.removeScrobble`, §7.5; import cancel only stops new operations, §11.4). A cancelled create writes nothing and its listen key is deleted, so a deliberate re-scrobble is accepted again.
 - **Re-authentication:** a DID in `reauth_required` or `signed_out` has its operations set to `blocked`. They are not failed and attempts do not count. They resume after sign-in (`onSessionUpdated`, §5.2).
