@@ -223,11 +223,11 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 ### Issue #83 `coverage_failure`
 
-**Decision:** Missing or unevidenced live Jetstream coverage blocks the harness before writes. Hourly signed snapshots cover active signed-in accounts; silent omissions for other indexed accounts are not detected periodically.
+**Decision:** The live harness carries this requirement. Missing coverage evidence blocks the run before any write. If coverage is asserted but the independent write is never indexed, the gate fails with `indexing_unavailable`, never passes, and deletes the records it made. The app itself cannot see a silent omission: hourly signed snapshots repair active signed-in accounts, and other indexed accounts have no periodic check.
 
 **ADR 0005 §3.3:** “The core `owner-resnapshot` timer runs hourly” and “reuses the existing complete signed snapshot walk.”
 
-**Evidence that closes the case:** the no-environment live preflight reports `blocked` before network activity when coverage evidence is missing. `worker/test/node/ingest/owner-resnapshot.test.ts` verifies the hourly owner receipt, bounded retries, and snapshot scheduling. The live two-identity coverage evidence remains a separate requirement.
+**Evidence that closes the case:** two tests in `scripts/test/node-ingest.test.ts` drive the real gate: `missing Jetstream coverage reference blocks before any write or browser launch` and `coverage claim with an unindexed independent write fails with named evidence and cleans up PDS B`. `worker/test/node/ingest/owner-resnapshot.test.ts` covers the hourly snapshots. Live evidence from two identities remains a separate requirement.
 
 ### Issue #105 `export`
 
@@ -255,7 +255,7 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 ### Issue #71 `same_time_distinct`
 
-**Decision:** Equal-timestamp records under different repository keys remain two listens in the index. On the write path, an identical listen never creates a second operation: the scrobbler endpoints accept it again, and the web form answers 422 "This listen is already recorded." unless the request repeats the same idempotency key.
+**Decision:** Equal-timestamp records under different repository keys remain two listens in the index. On the write path, an identical listen creates no second operation while the first one is queued, running or done: the scrobbler endpoints accept it again, and the web form answers 422 "This listen is already recorded." unless the request repeats the same idempotency key. Cancelling a create that was never sent, or removing a listen from an import batch, releases it, so it can be submitted again.
 
 **ADR 0005 §7.7:** “If `listen_keys` already has it, the entry is accepted again with no new operation.”
 

@@ -45,7 +45,7 @@ Events to watch: `run.config_error` (exit 78), `run.database_locked` (exit 75), 
 
 ## Sign-out and disconnect
 
-Disconnect always deletes the local OAuth grant, including the refresh token and DPoP key. Ordinary sign-out can keep the grant while active protocol credentials still need it. When either action attempts upstream revocation, it makes one attempt bounded by the 10-second outbound deadline and does not retry. A 204 confirms the local action; it does not prove that the authorization server revoked the grant. If remote revocation matters, the user should remove the authorization at the provider.
+Disconnect always deletes the local OAuth grant, including the refresh token and DPoP key. Ordinary sign-out can keep the grant while active protocol credentials still need it. When either action attempts upstream revocation, it tries once and does not try again after an outage; each HTTP request in that attempt has a 10-second deadline. A 204 confirms the local action; it does not prove that the authorization server revoked the grant. If remote revocation matters, the user should remove the authorization at the provider.
 
 ## MusicBrainz metadata sync (draft B23)
 
