@@ -127,9 +127,50 @@ describe('the confidential OAuth client', () => {
     });
   });
 
-  it('a replay is refused, state remains valid for denial handling at 599999 ms and expires at 600000 ms', async () => {
+  it('refuses a handle the fresh DID document does not claim before storing state or sending PAR; an unreachable DID document is an upstream error', async () => {
     await withMigratedDb(async (db) => {
       const { w, alice } = await world(db);
+      const bob = await w.addUser('bob');
+      const svc = w.service();
+      const binding = () => ({ bindingHash: w.binding().hash });
+
+      w.plc.setHandle(alice.did, bob.handle);
+      const mismatch = await flowError(svc.authorize(alice.handle, binding()));
+      expect(mismatch.code).toBe('handle_unresolved');
+      expect(w.stateRows()).toBe(0);
+      expect(w.as.count('/oauth/par')).toBe(0);
+      expect(w.sessionRows()).toEqual([]);
+      expect(w.db.all('SELECT did FROM accounts')).toEqual([]);
+
+      w.plc.setHandle(alice.did, null);
+      const absent = await flowError(svc.authorize(alice.handle, binding()));
+      expect(absent.code).toBe('handle_unresolved');
+      expect(w.stateRows()).toBe(0);
+      expect(w.as.count('/oauth/par')).toBe(0);
+      expect(w.sessionRows()).toEqual([]);
+      expect(w.db.all('SELECT did FROM accounts')).toEqual([]);
+
+      w.plc.setHandle(alice.did, alice.handle);
+      w.identityIntercept = (req) =>
+        new URL(req.url).hostname === 'plc.directory' ? Promise.resolve(new Response('down', { status: 503 })) : null;
+      const transient = await flowError(svc.authorize(alice.handle, binding()));
+      expect(transient.code).toBe('oauth_upstream');
+      expect(w.stateRows()).toBe(0);
+      expect(w.as.count('/oauth/par')).toBe(0);
+      expect(w.sessionRows()).toEqual([]);
+      expect(w.db.all('SELECT did FROM accounts')).toEqual([]);
+
+      w.identityIntercept = null;
+      const verified = await svc.authorize(alice.handle, binding());
+      expect(verified.did).toBe(alice.did);
+      expect(w.stateRows()).toBe(1);
+      expect(w.as.calls.entries.filter((c) => c.path === '/oauth/par' && c.status === 201)).toHaveLength(1);
+    });
+  });
+
+  it('a callback at 599999 ms succeeds once, replay is refused, and state expires at 600000 ms', async () => {
+    await withMigratedDb(async (db) => {
+      const { w, alice } = await world(db, { authorizationCodeTtlMs: 600_000 });
       const bob = await w.addUser('bob');
       const carol = await w.addUser('carol');
       const svc = w.service();
@@ -139,35 +180,40 @@ describe('the confidential OAuth client', () => {
       const started = await svc.authorize(alice.handle, { bindingHash: b.hash });
       const params = await w.browse(started.url);
       await svc.callback(params, { bindingHash: b.hash });
-      const tokenCalls = w.as.count('/oauth/token');
+      const tokenSuccesses = () =>
+        w.as.calls.entries.filter((c) => c.path === '/oauth/token' && c.status === 200).length;
+      const tokenRequests = () => w.as.calls.entries.filter((c) => c.path === '/oauth/token').length;
+      const redeemed = tokenSuccesses();
+      const requestsBeforeReplay = tokenRequests();
       const rows = w.sessionRows();
       const replay = await flowError(svc.callback(params, { bindingHash: b.hash }));
       // The v1.2 contract: a replayed state is 403 oauth_binding_mismatch (the finer reason is for logs).
       expect(replay.code).toBe('oauth_binding_mismatch');
       expect(replay.status).toBe(403);
       expect(replay.reason).toBe('state_unknown');
-      expect(w.as.count('/oauth/token')).toBe(tokenCalls);
+      expect(tokenRequests()).toBe(requestsBeforeReplay);
       expect(w.sessionRows()).toEqual(rows);
 
-      // Under the accepted Node 600 s policy, 1 ms before expiry the callback consumes a valid state.
-      // Use an explicit denial to avoid the fake AS's shorter authorization-code lifetime obscuring state TTL.
+      // A valid callback 1 ms before the state expiry redeems its code exactly once.
       const b2 = w.binding();
       const almost = await svc.authorize(bob.handle, { bindingHash: b2.hash });
       const almostParams = await w.browse(almost.url);
       w.advance(599_999);
-      almostParams.set('error', 'access_denied');
-      const nearExpiry = await flowError(svc.callback(almostParams, { bindingHash: b2.hash }));
-      expect(nearExpiry.code).toBe('oauth_denied');
-      expect(nearExpiry.reason).not.toBe('state_expired');
+      const nearExpiry = await svc.callback(almostParams, { bindingHash: b2.hash });
+      expect(nearExpiry.did).toBe(bob.did);
       expect(w.stateRows()).toBe(0);
-      expect(w.as.count('/oauth/token')).toBe(tokenCalls);
-      expect(w.sessionRows().map((r) => r.did)).toEqual([alice.did]);
+      expect(tokenSuccesses()).toBe(redeemed + 1);
+      const requestsBeforeLateReplay = tokenRequests();
+      const lateReplay = await flowError(svc.callback(almostParams, { bindingHash: b2.hash }));
+      expect(lateReplay.code).toBe('oauth_binding_mismatch');
+      expect(tokenRequests()).toBe(requestsBeforeLateReplay);
+      expect(w.sessionRows().map((r) => r.did)).toEqual([alice.did, bob.did]);
 
       // Exactly 600 s old is expired and deleted; nothing reaches the token endpoint.
       const b3 = w.binding();
       const exact = await svc.authorize(carol.handle, { bindingHash: b3.hash });
       const exactParams = await w.browse(exact.url);
-      const tokenCallsBeforeExpiry = w.as.count('/oauth/token');
+      const requestsBeforeExpiry = tokenRequests();
       w.advance(600_000);
       const expired = await flowError(svc.callback(exactParams, { bindingHash: b3.hash }));
       expect(expired.code).toBe('oauth_binding_mismatch');
@@ -175,8 +221,8 @@ describe('the confidential OAuth client', () => {
       expect(expired.reason).toBe('state_expired');
       expect(expired.message).toBe('expired state');
       expect(w.stateRows()).toBe(0);
-      expect(w.as.count('/oauth/token')).toBe(tokenCallsBeforeExpiry);
-      expect(w.sessionRows().map((r) => r.did)).toEqual([alice.did]);
+      expect(tokenRequests()).toBe(requestsBeforeExpiry);
+      expect(w.sessionRows().map((r) => r.did)).toEqual([alice.did, bob.did]);
     });
   });
 
