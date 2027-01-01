@@ -440,6 +440,9 @@ describe('the auth routes', () => {
     // The bucket refills: six seconds later one request is admitted again.
     w.advance(6_000);
     expect((await w.start({ handle: alice.handle })).status).toBe(200);
+  });
+
+  it('par_failure: a refused or stalled PAR answers 502 with no authorizeUrl, redirect, cookie or stored state', async () => {
     const refused = await world();
     const refusedAlice = await refused.addUser(ALICE, 'alice');
     refused.as.failOAuth('/oauth/par', 'invalid_request', 'fixture PAR refusal', 400);
@@ -777,6 +780,9 @@ describe('the auth routes', () => {
       expect(secret).toBeTypeOf('string');
       expect(exposed).not.toContain(secret as string);
     }
+  });
+
+  it('unsupported_revocation: signing out where the server has no revocation endpoint answers 204, clears the cookie and sends no revoke', async () => {
     const withoutEndpoint = await world();
     const noEndpointAlice = await withoutEndpoint.addUser(ALICE, 'alice');
     withoutEndpoint.as.setMetadata({ revocation_endpoint: null });

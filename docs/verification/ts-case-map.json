@@ -355,7 +355,7 @@
       "case": "M2.2.2/par_failure",
       "target": "worker/test/node/bff/oauth-client.test.ts › PAR HTTP failures and a stalled request surface oauth_upstream and leave no oauth_states row or late PAR",
       "also": [
-        "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start {handle} returns an authorizeUrl at the fake AS; a malformed handle is 422 fields.handle; the 11th request in a minute from one IP is 429"
+        "worker/test/node/http/auth.test.ts › par_failure: a refused or stalled PAR answers 502 with no authorizeUrl, redirect, cookie or stored state"
       ]
     },
     {
@@ -419,7 +419,7 @@
       "case": "M2.3.3/unsupported_revocation",
       "target": "worker/test/node/bff/oauth-client.test.ts › revoke against an AS without a revocation_endpoint deletes the local session and sends no request",
       "also": [
-        "worker/test/node/http/auth.test.ts › revocation HTTP 500 still invalidates local sessions, clears cookies and logs no upstream secrets"
+        "worker/test/node/http/auth.test.ts › unsupported_revocation: signing out where the server has no revocation endpoint answers 204, clears the cookie and sends no revoke"
       ]
     },
     {
