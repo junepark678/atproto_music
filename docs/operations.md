@@ -57,12 +57,17 @@ The `counters` table (shown by `status`) holds the monotonic operational counts 
 
 | Exit | Meaning | systemd |
 |---|---|---|
-| 0 | stopped by SIGTERM after the drain (≤ 25 s; `TimeoutStopSec=30s`), or `main.mjs --migrate-only` completed (or found no pending migration) | — |
-| 78 | configuration: a missing or invalid variable, a forbidden runtime variable (`NODE_OPTIONS`, a proxy, `SSL_CERT_*`), unreadable secrets, a missing database without `--init`, or a pre-migration backup refused for lack of space (`ATMUSIC_MIN_FREE_BYTES`). The message names the variable. | never restarted (`RestartPreventExitStatus=78 75`) |
-| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses; also applies to `--migrate-only` | never restarted |
-| 1 | anything else, including a failed or incompatible `--migrate-only` migration | `Restart=on-failure`, 2 s growing to 2 min, at most 10 starts in 10 min |
+| 0 | stopped by SIGTERM after the drain (≤ 25 s; `TimeoutStopSec=30s`), or `main.mjs --migrate-only` finished (or found nothing to migrate) | — |
+| 78 | configuration: a missing or invalid variable, a forbidden runtime variable (`NODE_OPTIONS`, a proxy, `SSL_CERT_*`), unreadable secrets, a missing database without `--init`, or a pre-migration backup refused for lack of space (`ATMUSIC_MIN_FREE_BYTES`). The message names the variable. | never restarted (`RestartPreventExitStatus=78`) |
+| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses; `--migrate-only` exits the same way | restarted with the same backoff: a predecessor stuck after a watchdog kill eventually releases the lock |
+| 1 | anything else, including a failed or incompatible migration | `Restart=on-failure`, 2 s growing to 2 min, at most 10 starts in 10 min |
 
-After fixing a 78 or 75: `systemctl --user reset-failed atmusic && systemctl --user start atmusic`.
+After fixing a 78, or when 75 exhausts the start limit: `systemctl --user reset-failed atmusic && systemctl --user start atmusic`. If you enabled `atmusic.socket`, the start limit fails it too, so recover both, socket first:
+
+```sh
+systemctl --user reset-failed atmusic.socket atmusic.service
+systemctl --user start atmusic.socket atmusic.service
+```
 
 ## Secrets
 
@@ -101,7 +106,7 @@ On **compromise**, remove the key at once (steps 5 only): every session bound to
 
 ## Upgrades and rollback
 
-Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. This is a generic local-host runbook, not deployment authorization: the current [M6 deployment safety plan](verification/milestones/m6-deployment-plan.md) is **NO-GO**, and its gates override these steps. A link-switch rollback is only appropriate after the exact prior release identity is retained and independently verified, compatibility with the migrated schema is demonstrated for that release, the operator approves, and restart/health checks are part of the approved procedure. The additive-migration policy alone does not prove compatibility for every prior release. If compatibility or recovery is uncertain, stop; never restore a backup as routine code rollback. Details: [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback).
+The deploy timer installs each passing `master` tip: it builds outside the sandboxed unit (`npm ci --ignore-scripts`), restarts atmusic and checks `/health/ready`. A pending migration runs at startup after a pre-migration backup. [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback) shows how to start an upgrade at once, and [releases.md](releases.md#rollback) has the rollback steps. Never restore a backup to roll back code.
 
 ## Restore is disaster recovery
 
@@ -109,7 +114,7 @@ Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scri
 
 ## Gentoo notes
 
-- Node uses the system SQLite (`dev-db/sqlite` 3.54.x) through `node:sqlite`. After `emerge -u` of `net-libs/nodejs` or `dev-db/sqlite`, restart the service (`systemctl --user restart atmusic`); a running process keeps the old libraries mapped.
+- Node uses the system SQLite (`dev-db/sqlite` 3.55.0) through `node:sqlite`. After `emerge -u` of `net-libs/nodejs` or `dev-db/sqlite`, restart the service (`systemctl --user restart atmusic`); a running process keeps the old libraries mapped.
 - Pin versions with `/etc/portage/package.mask` (for example `>=net-libs/nodejs-27`) until a release is tested against them. The build pins its own toolchain expectations (`.nvmrc`, `engines.node >=26.12.0`).
 - `ExecStart=` uses `/usr/bin/node`; an eselect'ed or slotted Node elsewhere needs a drop-in with its own `ExecStart=`.
 

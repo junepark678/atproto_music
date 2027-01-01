@@ -180,6 +180,8 @@ export interface RunOptions {
   signals?: SignalSource;
   /** Default createServer (node/http-bridge.ts). */
   serverFactory?: (options: BridgeOptions) => BridgeServer;
+  /** Test-only migration seam; production main.ts always uses migrate. */
+  runMigration?: typeof migrate;
   onReady?: (server: RunningServer) => void;
 }
 
@@ -401,7 +403,7 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
             fail(EXIT_FAILURE, 'run.pre_migration_backup_failed', 'the pre-migration backup failed', { error });
         }
       }
-      const result = migrate(openDb);
+      const result = (opts.runMigration ?? migrate)(openDb);
       log.log('info', 'run.migrated', { from, status: result.status, version: result.version });
       if (preMigration !== null) backups.record(preMigration);
       return null;
