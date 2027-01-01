@@ -31,8 +31,10 @@ const operation = {
 const uri = `at://${session.did}/com.example.atmusic.scrobble/r01`;
 
 afterEach(() => {
+  // The session goes first, so that nothing still running sends a request in its name.
+  sessionClient().unauthorized();
   vi.unstubAllGlobals();
-  sessionStorage.removeItem('atmusic:scrobble-draft');
+  sessionStorage.clear();
 });
 describe('web/test/routes/scrobble.test.tsx', () => {
   it('invalid input shows field errors and does not create a scrobble operation', async () => {
@@ -433,8 +435,6 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       app.cleanup();
       await services.closeOutbox();
     }
-    sessionStorage.clear();
-    sessionClient().unauthorized();
   });
 
   it('cancels an in-flight operation poll when the page service stops', async () => {
