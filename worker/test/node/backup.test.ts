@@ -381,6 +381,35 @@ describe('backups', () => {
     );
   });
 
+  it('--migrate-only upgrades an older database after the same pre-migration backup and the same free-space refusal', async () => {
+    const f = runFixture();
+    legacyDatabase(f.dbPath);
+    expect(await startRun(f.env, ['--migrate-only']).result).toBe(0);
+    const copy = join(f.dir, 'state', 'backups', 'atmusic-20260115T1200Z.pre-migration.db');
+    expect(readCopy<{ v: number }>(copy, 'SELECT max(version) AS v FROM schema_migrations')).toEqual([{ v: 1 }]);
+    const live = openSqliteDb(f.dbPath, { busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+    try {
+      expect(readSchemaState(live)).toEqual({ status: 'ready', version: MIGRATIONS.at(-1)?.version });
+      expect(live.all("SELECT value FROM counters WHERE name = 'legacy_marker'")).toEqual([{ value: 41 }]);
+      expect(live.all('SELECT kind, ok, path FROM backup_runs')).toEqual([
+        { kind: 'pre_migration', ok: 1, path: copy },
+      ]);
+    } finally {
+      live.close();
+    }
+
+    const g = runFixture();
+    legacyDatabase(g.dbPath);
+    const low = startRun(g.env, ['--migrate-only'], { statfs: () => ({ bavail: 1n, bsize: 1n }) });
+    expect(await low.result).toBe(78);
+    const untouched = openSqliteDb(g.dbPath, { busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+    try {
+      expect(readSchemaState(untouched)).toEqual({ status: 'pending', version: 1 });
+    } finally {
+      untouched.close();
+    }
+  });
+
   it('a failing startup migration leaves its pre-migration backup readable and the live database present and unchanged', async () => {
     const f = runFixture();
     legacyDatabase(f.dbPath);

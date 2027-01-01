@@ -80,6 +80,49 @@ restore a backup to roll back code.
 
 Old releases can be removed with `git -C <checkout> worktree remove ~/.local/lib/atmusic/releases/<sha>` once you no longer want to roll back to them.
 
+### Migrate without serving
+
+`main.mjs --migrate-only` applies pending migrations and exits without serving.
+An upgrade does not need it, because startup migrates too. Use it to rehearse a
+migration on a copy of the database.
+
+First make a disposable copy of the database and an environment file whose `ATMUSIC_DB` and `ATMUSIC_BACKUP_DIR` point into that rehearsal directory. Use a separate state directory and a copy of the encrypted credential. The command below creates a transient user unit with the service's environment file and credential handling; it must reference only those rehearsal copies:
+
+```sh
+release="$HOME/.local/lib/atmusic/current"
+rehearsal="$HOME/.local/state/atmusic-rehearsal"
+systemd-run --user --wait --collect --unit=atmusic-migrate-rehearsal \
+  --property="WorkingDirectory=$release" \
+  --property='Environment=NODE_ENV=production ATMUSIC_LISTEN=127.2.0.1:8888 ATMUSIC_PUBLIC_ORIGIN=https://music.214510.xyz' \
+  --property="EnvironmentFile=$rehearsal/atmusic.env" \
+  --property='UnsetEnvironment=NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS NODE_USE_ENV_PROXY NODE_PATH HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR' \
+  --property=StateDirectory=atmusic-rehearsal \
+  --property=RuntimeDirectory=atmusic-rehearsal \
+  --property="LoadCredentialEncrypted=secrets:$rehearsal/secrets.cred" \
+  /usr/bin/node "$release/worker/dist/node/main.mjs" --migrate-only
+```
+
+The rehearsal environment file must set both database and backup paths under `$rehearsal`; set any other path-valued `ATMUSIC_*` entries there to rehearsal-owned paths too. Do not use the production `atmusic.env`, `secrets.cred`, database, state directory, or backup directory for this rehearsal. The automatic pre-migration backup uses the configured backup directory and applies the normal backup retention policy.
+
+To migrate the production database offline, disable the deploy timer and hold
+the deployment lock the way the [rollback procedure](../releases.md#rollback)
+does. Then stop both units, so socket activation cannot accept connections:
+
+```sh
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/atmusic"
+systemctl --user stop atmusic.socket atmusic.service
+systemd-run --user --wait --collect --unit=atmusic-migrate-production \
+  --property="WorkingDirectory=$HOME/.local/lib/atmusic/current" \
+  --property='Environment=NODE_ENV=production ATMUSIC_LISTEN=127.2.0.1:8888 ATMUSIC_PUBLIC_ORIGIN=https://music.214510.xyz' \
+  --property="EnvironmentFile=$config_dir/atmusic.env" \
+  --property='UnsetEnvironment=NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS NODE_USE_ENV_PROXY NODE_PATH HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR' \
+  --property=StateDirectory=atmusic --property=RuntimeDirectory=atmusic \
+  --property="LoadCredentialEncrypted=secrets:$config_dir/secrets.cred" \
+  /usr/bin/node "$HOME/.local/lib/atmusic/current/worker/dist/node/main.mjs" --migrate-only
+```
+
+The command validates configuration and secrets, takes the exclusive database lock, makes the normal pre-migration backup when the database has an older schema, applies pending migrations, closes the database and exits. It does not bind either socket, start background work or notify systemd readiness. A missing database is refused; include `--init` only for an intentional first database creation. Exit 0 means migration completed or was already current; 78 means configuration or backup-space refusal, 75 means another process holds the database, and 1 means another database or migration failure. After a successful migration, start the units again and enable the timer.
+
 ## Follow master on an existing production host
 
 Use a dedicated, clean HTTPS checkout so the deployment service can fast-forward its own `master` without touching development worktrees. After a manual first install, run the following on the production host. Clone only if the deployment checkout does not already exist.

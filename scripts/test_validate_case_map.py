@@ -467,6 +467,7 @@ class NodeWavesTests(unittest.TestCase):
         for case, amendment, b_id in [('M2.2.2/par_pkce', 'A3', 'B3'), ('M1.1.4/required_auth', 'D', 'B16')]:
             case_map = copy.deepcopy(base)
             entry = next(e for e in case_map['cases'] if e['case'] == case)
+            entry.pop('also', None)
             entry['target'], entry['reason'] = f'retired:{amendment}', reason
             expected = (f'{case}: retired:{amendment} cites ADR 0004 amendment {amendment}, superseded by {b_id} (ADR 0005 B19); '
                         'map the case to a declared test or retire it under a B amendment that names it')
