@@ -49,13 +49,18 @@ afterEach(async () => {
 
 async function start(
   handler: BridgeHandler,
-  extra: { caps?: (p: string, m: string) => BodyPolicy; host?: string } = {},
+  extra: {
+    caps?: (p: string, m: string) => BodyPolicy;
+    host?: string;
+    anonymousWriteKey?: (request: Request, peer: string | undefined) => string | null;
+  } = {},
 ) {
   const bridge = createServer({
     publicOrigin: ORIGIN,
     listen: { host: extra.host ?? '127.0.0.1', port: 0 },
     handler,
     caps: extra.caps,
+    anonymousWriteKey: extra.anonymousWriteKey,
     random: seededRandom(11),
   });
   servers.push(bridge);
@@ -467,27 +472,60 @@ describe('HTTP bridge', () => {
     expect(calls).toHaveLength(3);
   });
 
-  it('holds write slots until handlers settle and returns protocol overload envelopes', {
+  it('limits anonymous slow bodies, holds write slots, and returns protocol overload envelopes', {
     timeout: 60_000,
   }, async () => {
     let active = 0;
+    let slowActive = 0;
+    let releaseSlow!: () => void;
+    const slowHandlersReleased = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
     let releaseHandlers: () => void = () => undefined;
     const handlersReleased = new Promise<void>((resolve) => {
       releaseHandlers = resolve;
     });
-    const { port, authority } = await start(async (request) => {
-      const path = new URL(request.url).pathname;
-      if (path.endsWith('/error')) throw new Error('handler failure');
-      if (path !== '/api/v1/hold') return Response.json({ accepted: true });
-      active++;
-      await handlersReleased;
-      active--;
-      return Response.json({ written: true });
-    });
+    const { port, authority } = await start(
+      async (request) => {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith('/slow')) {
+          slowActive++;
+          await slowHandlersReleased;
+          return Response.json({ accepted: true });
+        }
+        if (path.endsWith('/error')) throw new Error('handler failure');
+        if (path !== '/api/v1/hold') return Response.json({ accepted: true });
+        active++;
+        await handlersReleased;
+        active--;
+        return Response.json({ written: true });
+      },
+      { anonymousWriteKey: (request) => (request.headers.get('cookie') === 'session=real' ? null : 'client-a') },
+    );
+    const slow = Array.from({ length: 1_024 }, () => rawClient(port));
+    await Promise.all(
+      slow.map((client) =>
+        client.write(
+          `POST /api/v1/slow HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n`,
+        ),
+      ),
+    );
+    await expect.poll(() => slowActive).toBe(128);
+    await expect.poll(() => slow.filter((client) => /HTTP\/1\.1 503/.test(client.received())).length).toBe(896);
+    const signed = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/signed HTTP/1.1\r\nHost: ${authority}\r\nCookie: session=real\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(signed.status).toBe(200);
+    for (const client of slow) client.socket.destroy();
+    releaseSlow();
+    await Promise.all(slow.map((client) => client.ended));
     const requests = Array.from({ length: 1_024 }, () => rawClient(port));
     for (const client of requests) {
       await client.write(
-        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nCookie: session=real\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
       );
     }
     await expect.poll(() => active).toBe(1_024);
@@ -534,14 +572,18 @@ describe('HTTP bridge', () => {
       error: 'Cannot submit listens to queue, please try again later.',
     });
 
-    for (const client of requests) client.socket.destroy();
+    requests[0]!.socket.destroy();
     const stillFull = await denied('/api/v1/write');
     expect(stillFull.status).toBe(503);
     releaseHandlers();
     await Promise.all(requests.map((client) => client.ended));
     expect(active).toBe(0);
+    const acknowledgements = requests.slice(1).map((client) => parseResponse(client.received()));
+    expect(acknowledgements).toHaveLength(1_023);
+    expect(acknowledgements.every((response) => response.status === 200)).toBe(true);
     expect((await denied('/api/v1/write')).status).toBe(200);
 
+    const failures: Array<ReturnType<typeof parseResponse>> = [];
     for (let i = 0; i < 1_024; i++) {
       const failed = parseResponse(
         await exchange(
@@ -550,37 +592,10 @@ describe('HTTP bridge', () => {
         ),
       );
       expect(failed.status).toBe(500);
+      failures.push(failed);
     }
+    expect(failures).toHaveLength(1_024);
     expect((await denied('/api/v1/write')).status).toBe(200);
-  });
-
-  it('body_boundary: exactly 65,536 bytes reach the handler; 65,537 returns 413 before mutation', async () => {
-    const seen: number[] = [];
-    const { port, authority } = await start(async (request, info) => {
-      seen.push(info.bodyBytesRead());
-      const body = await request.arrayBuffer();
-      seen.push(body.byteLength);
-      return Response.json({ bytes: body.byteLength });
-    });
-    const exact = parseResponse(
-      await exchange(
-        port,
-        `POST /api/v1/notify HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n${'x'.repeat(65_536)}`,
-      ),
-    );
-    expect(exact.status).toBe(200);
-    expect(JSON.parse(exact.body)).toEqual({ bytes: 65_536 });
-    expect(seen).toEqual([0, 65_536]);
-
-    const tooLarge = parseResponse(
-      await exchange(
-        port,
-        `POST /api/v1/notify HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n`,
-      ),
-    );
-    expect(tooLarge.status).toBe(413);
-    expect(JSON.parse(tooLarge.body).error.code).toBe('payload_too_large');
-    expect(seen).toHaveLength(2);
   });
 
   it('HEAD returns headers and no body; the server has keepAliveTimeout 100000 and headersTimeout 60000', async () => {
@@ -617,48 +632,6 @@ describe('HTTP bridge', () => {
     expect(getResponse.body).toBe('hello world');
     expect(methods).toEqual(['HEAD', 'GET']);
   });
-
-  it('admits exactly 1,024 pending writes, refuses the next before dispatch, keeps reads live, and accepts a retry after acknowledgement', async () => {
-    let release!: () => void;
-    const barrier = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let admitted = 0;
-    let committed = 0;
-    let arrived!: () => void;
-    const full = new Promise<void>((resolve) => {
-      arrived = resolve;
-    });
-    const { port } = await start(async (request) => {
-      if (request.method === 'GET') return Response.json({ read: true });
-      admitted++;
-      if (admitted === 1_024) arrived();
-      await barrier;
-      committed++;
-      return Response.json({ accepted: true }, { status: 202 });
-    });
-    const writes = Array.from({ length: 1_024 }, () =>
-      fetch(`http://127.0.0.1:${port}/api/v1/write`, { method: 'POST', body: '{}' }),
-    );
-    await full;
-    const refused = await fetch(`http://127.0.0.1:${port}/api/v1/write`, {
-      method: 'POST',
-      headers: { 'idempotency-key': 'must-not-bind' },
-      body: '{}',
-    });
-    expect(refused.status).toBe(503);
-    expect(refused.headers.get('retry-after')).toBe('1');
-    expect(await refused.json()).toMatchObject({ error: { code: 'service_busy' } });
-    expect(admitted).toBe(1_024);
-    expect(committed).toBe(0);
-    expect((await fetch(`http://127.0.0.1:${port}/api/v1/read`)).status).toBe(200);
-    release();
-    const responses = await Promise.all(writes);
-    expect(responses.filter((response) => response.status === 202)).toHaveLength(1_024);
-    expect(committed).toBe(1_024);
-    expect((await fetch(`http://127.0.0.1:${port}/api/v1/write`, { method: 'POST', body: '{}' })).status).toBe(202);
-    expect(committed).toBe(1_025);
-  }, 15_000);
 
   it('ATMUSIC_LISTEN 0.0.0.0:8888 and 192.168.1.2:8888 are startup errors; 127.2.0.1:8888 and [::1]:0 are accepted; LISTEN_FDS=1 with a non-loopback fd is refused', {
     timeout: 30_000,

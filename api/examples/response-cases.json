@@ -292,7 +292,12 @@
     "method": "POST",
     "path": "/api/v1/notify",
     "status": 503,
-    "example": "error-queue-full"
+    "example": "error-queue-full",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy"
+      }
+    ]
   },
   {
     "method": "GET",

@@ -82,6 +82,7 @@ export const DEFAULT_LISTEN = '127.2.0.1:8888';
 /** The first inherited socket of systemd socket activation (sd_listen_fds). */
 export const SD_LISTEN_FDS_START = 3;
 export const MAX_PENDING_WRITES = 1_024;
+export const MAX_PENDING_ANONYMOUS_WRITES_PER_CLIENT = 128;
 
 /** Body caps of ADR 0005 §3.6, in bytes. */
 export const BODY_CAPS = {
@@ -326,6 +327,8 @@ export interface BridgeOptions {
   caps?: (pathname: string, method: string) => BodyPolicy;
   /** Request ids of the bridge's own error answers; cryptoRandom in production. */
   random?: Random;
+  /** Returns a client key for unauthenticated writes, or null for an authenticated write. */
+  anonymousWriteKey?: (request: Request, peer: string | undefined) => string | null;
 }
 
 export interface BridgeServer {
@@ -340,15 +343,24 @@ export interface BridgeServer {
 
 class WriteAdmission {
   #pending = 0;
+  #anonymousByClient = new Map<string, number>();
 
-  acquire(): (() => void) | null {
+  acquire(anonymousClient: string | null): (() => void) | null {
     if (this.#pending >= MAX_PENDING_WRITES) return null;
+    const anonymousPending = anonymousClient === null ? 0 : (this.#anonymousByClient.get(anonymousClient) ?? 0);
+    if (anonymousPending >= MAX_PENDING_ANONYMOUS_WRITES_PER_CLIENT) return null;
     this.#pending++;
+    if (anonymousClient !== null) this.#anonymousByClient.set(anonymousClient, anonymousPending + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.#pending--;
+      if (anonymousClient !== null) {
+        const remaining = (this.#anonymousByClient.get(anonymousClient) ?? 1) - 1;
+        if (remaining === 0) this.#anonymousByClient.delete(anonymousClient);
+        else this.#anonymousByClient.set(anonymousClient, remaining);
+      }
     };
   }
 }
@@ -514,36 +526,28 @@ export function createServer(options: BridgeOptions): BridgeServer {
     }
 
     const headers = inboundHeaders(req);
-    if (isWriteRequest(url.pathname, method)) {
-      const release = admission.acquire();
-      setRelease(release);
-      if (release === null) {
-        await answer(overloadedResponse(url, headers, newRequestId(random)));
-        return;
-      }
-    }
     const policy = caps(url.pathname, method);
-    const cap = policy.limit;
-    const requestUrl = url;
-    const tooLarge = (): Response => policy.tooLarge({ requestId: newRequestId(random), url: requestUrl, headers });
     const declared = req.headers['content-length'];
-    if (policy.precheckDeclared && declared !== undefined && /^[0-9]+$/.test(declared) && Number(declared) > cap) {
-      await answer(tooLarge());
+    if (
+      policy.precheckDeclared &&
+      declared !== undefined &&
+      /^[0-9]+$/.test(declared) &&
+      Number(declared) > policy.limit
+    ) {
+      await answer(policy.tooLarge({ requestId: newRequestId(random), url, headers }));
       return;
     }
-
-    const overflow = () => {
-      if (!controller.signal.aborted) controller.abort(new BodyTooLargeError(`body exceeds ${cap} bytes`));
-      void answer(tooLarge());
-    };
     const hasBody = method !== 'GET' && method !== 'HEAD';
+    const tooLarge = (): Response => policy.tooLarge({ requestId: newRequestId(random), url, headers });
     const init: RequestInit & { duplex?: 'half' } = { method, headers, signal: controller.signal };
     const counter = { bytes: 0 };
     if (hasBody) {
-      init.body = bodyStream(req, cap, counter, overflow);
+      init.body = bodyStream(req, policy.limit, counter, () => {
+        if (!controller.signal.aborted) controller.abort(new BodyTooLargeError(`body exceeds ${policy.limit} bytes`));
+        void answer(tooLarge());
+      });
       init.duplex = 'half';
     }
-
     let request: Request;
     try {
       request = new Request(url.href, init);
@@ -551,7 +555,15 @@ export function createServer(options: BridgeOptions): BridgeServer {
       await answer(bridgeError('bad_request', 400));
       return;
     }
-
+    if (isWriteRequest(url.pathname, method)) {
+      const anonymousClient = options.anonymousWriteKey?.(request, req.socket.remoteAddress) ?? null;
+      const release = admission.acquire(anonymousClient);
+      setRelease(release);
+      if (release === null) {
+        await answer(overloadedResponse(url, headers, newRequestId(random)));
+        return;
+      }
+    }
     let response: Response;
     try {
       response = await options.handler(request, {

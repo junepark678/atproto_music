@@ -76,7 +76,7 @@ import { json } from '../http/json';
 import { createRouteTable, ROUTES, type RouteTable } from '../http/routes';
 import type { AppEnv, RequestCtx, RouteDef } from '../http/types';
 import { type HostTimers, NodeScheduler } from './alarm';
-import { createClientIpPolicy, resolveClientIp, UNKNOWN_PEER } from './client-ip';
+import { createClientIpPolicy, rateKeyOf, resolveClientIp, UNKNOWN_PEER } from './client-ip';
 import type { NodeConfig } from './config';
 import { diskLowProbe } from './disk';
 import { createDispatcher, type DispatchInfo } from './dispatch';
@@ -172,6 +172,8 @@ export interface ReadinessReport {
 export interface ComposedApp {
   /** The bridge handler (node/http-bridge.ts). */
   readonly handler: BridgeHandler;
+  /** Fairness key for unauthenticated bridge writes; authenticated sessions bypass the per-client cap. */
+  readonly anonymousWriteKey: (request: Request, peer: string | undefined) => string | null;
   readonly core: IndexCore;
   readonly app: AppServices;
   readonly routes: RouteTable;
@@ -459,6 +461,11 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
       app,
       peer: info.peer ?? UNKNOWN_PEER,
     });
+    const lookupSession = features.find((feature) => feature.lookupSession)?.lookupSession;
+    const anonymousWriteKey = (request: Request, peer: string | undefined): string | null =>
+      lookupSession?.(request.headers.get('cookie'))
+        ? null
+        : rateKeyOf(resolveClientIp(clientIpPolicy, peer, request.headers));
     const dispatcher = createDispatcher({
       routes,
       assets,
@@ -466,7 +473,7 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
       log,
       random,
       rateNow: () => clock.nowMs(),
-      lookupSession: features.find((feature) => feature.lookupSession)?.lookupSession,
+      lookupSession,
     });
 
     // 5. Start, last: everything that can refuse the composition has run.
@@ -480,6 +487,7 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
 
     return {
       handler: (request, info) => dispatcher(request, info),
+      anonymousWriteKey,
       core: index,
       app,
       routes,

@@ -517,6 +517,7 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
     publicOrigin: config.publicOrigin,
     listen: target,
     handler: composed.handler,
+    anonymousWriteKey: composed.anonymousWriteKey,
     random,
   });
   const tracker = trackRequests(server.server);

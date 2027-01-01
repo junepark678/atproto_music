@@ -239,56 +239,24 @@ export function createDispatcher(options: DispatcherOptions): Dispatcher {
       !['GET', 'HEAD', 'OPTIONS'].includes(method) &&
       path !== '/api/v1/notify' &&
       path !== '/api/v1/auth/start';
-    let ctx: RequestCtx;
-    try {
-      ctx = options.context(handlerRequest, info, requestId);
-    } catch (error) {
-      log.log('error', 'request.failed', {
-        requestId,
-        method,
-        route: match.route.pattern,
-        error: error instanceof Error ? error.name : typeof error,
-      });
-      const response = withRequestId(errorResponse('internal_error', undefined, requestId), requestId);
-      logRequest({
-        requestId,
-        method,
-        route: match.route.pattern,
-        status: response.status,
-        startedMs,
-        lastfmMethod: lastfm,
-      });
-      return head ? withoutBody(response) : response;
-    }
-    const session =
-      isPublicRead || isApplicationMutation
-        ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
-        : null;
-    if ((isPublicRead && session === null) || (isApplicationMutation && session !== null)) {
-      let decision: ReturnType<FixedWindowSet['take']> | undefined;
-      if (isPublicRead && session === null) {
-        decision = publicReadRates.take(rateKeyOf(ctx.clientIp));
-      } else if (session !== null) {
-        decision = mutationRates.take(session.did);
-      }
-      if (decision?.allowed === false) {
-        const response = withRequestId(rateLimitedResponse(requestId, decision.retryAfterSeconds ?? 1), requestId);
-        logRequest({
-          requestId,
-          method,
-          route: match.route.pattern,
-          status: response.status,
-          startedMs,
-          lastfmMethod: lastfm,
-        });
-        return head ? withoutBody(response) : response;
-      }
-    }
     let response: Response;
     try {
-      response = await invokeRoute(match.route, match.params, handlerRequest, ctx, log);
+      const ctx = options.context(handlerRequest, info, requestId);
+      const session =
+        isPublicRead || isApplicationMutation
+          ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
+          : null;
+      const decision =
+        isPublicRead && session === null
+          ? publicReadRates.take(rateKeyOf(ctx.clientIp))
+          : isApplicationMutation && session !== null
+            ? mutationRates.take(session.did)
+            : undefined;
+      response =
+        decision?.allowed === false
+          ? rateLimitedResponse(requestId, decision.retryAfterSeconds ?? 1)
+          : await invokeRoute(match.route, match.params, handlerRequest, ctx, log);
     } catch (error) {
-      // The context builder failed: nothing ran, nothing is revealed.
       log.log('error', 'request.failed', {
         requestId,
         method,
