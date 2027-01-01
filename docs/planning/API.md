@@ -43,7 +43,7 @@ RecordStatus = {uri: ListenUri, state: "indexed"|"pending"|"absent"|"excluded"|"
 
 Lists use default `limit=20`, maximum 100 and `cursor`. Statistics top lists use default `limit=10`, maximum 100, without cursor. `limit=0`, negative, noninteger or above maximum returns 422; do not silently clamp.
 
-No public read answer depends on the session cookie, CSRF token or Origin header. The Node host looks up the session only to choose the rate-limit budget; authorization and resource payloads stay public, and successful public-read payloads remain byte-identical with or without a session cookie. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16).
+No v1.1 public resource payload depends on the session cookie, CSRF token or Origin header. For these routes the Node host looks up the session only to choose the rate-limit budget, and a successful payload is byte-identical with or without a session cookie. A v1.2 route can use an optional session where its row says so: an owner also sees their own private now-playing row. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16).
 
 ## Endpoints and outcomes
 
