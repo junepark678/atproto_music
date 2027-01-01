@@ -17,6 +17,7 @@ import {
 } from '@atmusic/core/spa-routes';
 import { type AnyComponent, Component, type ComponentChildren } from 'preact';
 import { lazy, Route, Router, useLocation } from 'preact-iso';
+import { SessionGate } from './components/session-gate';
 
 // The route table itself lives in @atmusic/core/spa-routes, so the Worker's
 // asset-miss handling (worker/src/router.ts, ADR 0004 §15 Q9) serves
@@ -31,6 +32,17 @@ export {
 type ScreenModule = { default: AnyComponent<Record<string, unknown>> };
 
 const screenLoaders = import.meta.glob<ScreenModule>('./routes/*.tsx');
+
+/** Everything else shows account data, which needs a confirmed session. */
+const PUBLIC_SCREENS: ReadonlySet<RouteModule> = new Set<RouteModule>(['feed', 'profile', 'signin']);
+
+function gated(Screen: AnyComponent<Record<string, unknown>>): AnyComponent<Record<string, unknown>> {
+  return (props) => (
+    <SessionGate>
+      <Screen {...props} />
+    </SessionGate>
+  );
+}
 
 function placeholder(title: string): AnyComponent<Record<string, unknown>> {
   function Placeholder() {
@@ -56,7 +68,7 @@ export function screenFor(entry: RouteEntry): AnyComponent<Record<string, unknow
     screen = load
       ? lazy(() =>
           load().then(
-            (m) => m.default,
+            (m) => (PUBLIC_SCREENS.has(entry.module) ? m.default : gated(m.default)),
             (): AnyComponent<Record<string, unknown>> => ScreenLoadError,
           ),
         )

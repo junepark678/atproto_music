@@ -1,8 +1,11 @@
+import type { Did } from '@atmusic/core/api-types';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { addListenbrainzLink, type Link, listLinks, patchLink, startLastfmLink, unlink } from '../api/account';
 import { formatLocalTime, scrubDids } from '../components/format';
+import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import { type Session, sessionClient } from '../session/client';
 import { useAppState } from '../state/store';
 
 const serviceName = (service: Link['service']) => (service === 'lastfm' ? 'Last.fm' : 'ListenBrainz');
@@ -90,36 +93,46 @@ function errorWords(error: string, service: string, history = false): string {
 
 export default function SettingsLinks() {
   const session = useAppState().session.value;
-  const activeSession = useRef(session);
-  activeSession.current = session;
-  const lifecycleSession = useRef(session);
+  const scope = useSessionScope();
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
+  if (!session || !scope)
+    return (
+      <section aria-labelledby="page-title">
+        <h1 id="page-title">Connected services</h1>
+        <SettingsNav />
+        <SignInPrompt>Sign in to manage connected services.</SignInPrompt>
+      </section>
+    );
+  return <SessionLinks key={scope.id} session={session} expectedDid={ownerDid.current ?? session.did} />;
+}
+
+/** The links, a typed token and pending actions belong to one session and are unmounted with it. */
+function SessionLinks({ session, expectedDid }: { session: Session; expectedDid: Did }) {
+  const state = useAppState();
+  const [isCurrentSession] = useState(() => sessionGuard(state));
   const [links, setLinks] = useState<Link[] | null>(null);
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [message, setMessage] = useState('');
-  const [dataSession, setDataSession] = useState(session);
   const requestGeneration = useRef(0);
   const actionGeneration = useRef(0);
-  const currentActionError = useRef<{ session: typeof session; generation: number; error: unknown } | null>(null);
+  const currentActionError = useRef<{ generation: number; error: unknown } | null>(null);
   const mounted = useRef(true);
   const mutationInFlight = useRef(0);
+  const canManage = session.status === 'active' && session.did === expectedDid;
   const refresh = useCallback(async (preserveError = false) => {
-    const requestSession = activeSession.current;
-    if (!requestSession) return false;
     const generation = ++requestGeneration.current;
     const isCurrent = () =>
       mounted.current &&
-      activeSession.current === requestSession &&
+      isCurrentSession() &&
       mutationInFlight.current === 0 &&
       generation === requestGeneration.current;
     try {
-      const result = await listLinks(requestSession.did);
+      const result = await listLinks(session.did);
       if (!isCurrent()) return false;
       setLinks(result.items);
-      setDataSession(requestSession);
       if (!preserveError) setError(null);
     } catch (e) {
       if (!isCurrent()) return false;
@@ -130,85 +143,33 @@ export default function SettingsLinks() {
   }, []);
 
   useEffect(() => {
-    if (!session) {
-      lifecycleSession.current = null;
-      mutationInFlight.current = 0;
-      actionGeneration.current++;
-      currentActionError.current = null;
-      return;
-    }
-    mounted.current = true;
-    if (lifecycleSession.current !== session) {
-      lifecycleSession.current = session;
-      setLinks(null);
-      setDataSession(session);
-      setError(null);
-      setMessage('');
-      setToken('');
-      setBusy(false);
-      mutationInFlight.current = 0;
-      actionGeneration.current++;
-      currentActionError.current = null;
-    }
     void refresh();
+    const catchUp = async () => {
+      if (!document.hidden && mutationInFlight.current === 0) await refresh(currentActionError.current !== null);
+    };
     let polling = false;
     const poll = async () => {
-      if (!mounted.current || document.visibilityState !== 'visible' || polling || mutationInFlight.current > 0) return;
+      if (polling) return;
       polling = true;
-      const generation = ++requestGeneration.current;
-      const pollSession = session;
-      try {
-        const result = await listLinks(pollSession.did);
-        if (
-          mounted.current &&
-          activeSession.current === pollSession &&
-          mutationInFlight.current === 0 &&
-          generation === requestGeneration.current
-        ) {
-          setLinks(result.items);
-          setDataSession(pollSession);
-          if (currentActionError.current === null) setError(null);
-        }
-      } catch (e) {
-        if (
-          mounted.current &&
-          activeSession.current === pollSession &&
-          mutationInFlight.current === 0 &&
-          generation === requestGeneration.current
-        )
-          if (currentActionError.current === null) setError(e);
-      } finally {
-        polling = false;
-      }
+      await catchUp();
+      polling = false;
     };
     const timer = window.setInterval(() => void poll(), 30_000);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') void poll();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    const stopListening = sessionClient().onReturn(() => void catchUp());
     return () => {
       mounted.current = false;
-      requestGeneration.current++;
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopListening();
     };
-  }, [session, refresh]);
+  }, [refresh]);
 
-  if (!session)
-    return (
-      <section aria-labelledby="page-title">
-        <h1 id="page-title">Connected services</h1>
-        <SettingsNav />
-        <SignInPrompt>Sign in to manage connected services.</SignInPrompt>
-      </section>
-    );
-  const expectedDid = ownerDid.current ?? session.did;
-  const canManage = session.status === 'active' && session.did === expectedDid;
+  /** Whether the action numbered `generation` is still the latest one, on this page and in this session. */
+  const isLatestAction = (generation: number) =>
+    mounted.current && isCurrentSession() && generation === actionGeneration.current;
   async function submit(e: Event) {
     e.preventDefault();
     setBusy(true);
     setError(null);
-    const operationSession = session;
     const generation = ++actionGeneration.current;
     currentActionError.current = null;
     requestGeneration.current++;
@@ -216,49 +177,40 @@ export default function SettingsLinks() {
     let actionError: unknown = null;
     try {
       await addListenbrainzLink(token, expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
+      if (!isLatestAction(generation)) return;
       setToken('');
       setMessage('ListenBrainz connected.');
     } catch (e) {
       actionError = e;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setError(e);
+      if (isLatestAction(generation)) setError(e);
     } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        void refresh(Boolean(actionError));
+      mutationInFlight.current--;
+      if (isLatestAction(generation)) setBusy(false);
+      if (isLatestAction(generation)) void refresh(Boolean(actionError));
     }
   }
   async function lastfm() {
     setBusy(true);
     setError(null);
-    const operationSession = session;
     const generation = ++actionGeneration.current;
     currentActionError.current = null;
     requestGeneration.current++;
     mutationInFlight.current++;
     try {
       const { authorizeUrl } = await startLastfmLink(expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
+      if (!isLatestAction(generation)) return;
       window.location.assign(authorizeUrl);
     } catch (e) {
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setError(e);
+      if (isLatestAction(generation)) setError(e);
     } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
+      mutationInFlight.current--;
+      if (isLatestAction(generation)) setBusy(false);
     }
   }
   async function remove(link: Link) {
     if (!window.confirm(`Disconnect ${serviceName(link.service)} account ${scrubDids(link.remoteUser)}?`)) return;
     setBusy(true);
     setError(null);
-    const operationSession = session;
     const generation = ++actionGeneration.current;
     currentActionError.current = null;
     requestGeneration.current++;
@@ -266,23 +218,18 @@ export default function SettingsLinks() {
     let actionError: unknown = null;
     try {
       await unlink(link.id, expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
+      if (!isLatestAction(generation)) return;
       setMessage(`${serviceName(link.service)} disconnected.`);
     } catch (e) {
       actionError = e;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setError(e);
+      if (isLatestAction(generation)) setError(e);
     } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        void refresh(Boolean(actionError));
+      mutationInFlight.current--;
+      if (isLatestAction(generation)) setBusy(false);
+      if (isLatestAction(generation)) void refresh(Boolean(actionError));
     }
   }
   async function changeSetting(link: Link, patch: Parameters<typeof patchLink>[1]) {
-    const operationSession = session;
     const generation = ++actionGeneration.current;
     currentActionError.current = null;
     requestGeneration.current++;
@@ -307,47 +254,34 @@ export default function SettingsLinks() {
     let actionError: unknown = null;
     try {
       const updated = await patchLink(link.id, patch, expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
+      if (!isLatestAction(generation)) return;
       setLinks((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current);
       setMessage(`${serviceName(link.service)} sync settings updated.`);
     } catch (e) {
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
+      if (!isLatestAction(generation)) return;
       actionError = e;
-      currentActionError.current = { session: operationSession, generation, error: e };
+      currentActionError.current = { generation, error: e };
     } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current) {
+      mutationInFlight.current--;
+      if (isLatestAction(generation)) setBusy(false);
+      if (isLatestAction(generation)) {
         await refresh(Boolean(actionError));
-        if (
-          actionError &&
-          mounted.current &&
-          activeSession.current === operationSession &&
-          generation === actionGeneration.current &&
-          currentActionError.current?.session === operationSession &&
-          currentActionError.current.generation === generation
-        )
+        if (actionError && isLatestAction(generation) && currentActionError.current?.generation === generation)
           setError(actionError);
       }
     }
   }
 
-  const displayLinks = dataSession === session ? links : null;
-  const displayError = dataSession === session ? error : null;
-  const displayMessage = dataSession === session ? message : '';
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Connected services</h1>
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing connected services.</p>}
-      {displayMessage && <p role="status">{displayMessage}</p>}
-      {displayError && (
+      {message && <p role="status">{message}</p>}
+      {error && (
         <ErrorState
           title="Connected services could not be updated."
-          error={displayError}
+          error={error}
           onRetry={() => {
             const actionError = currentActionError.current;
             void refresh().then((succeeded) => {
@@ -357,15 +291,15 @@ export default function SettingsLinks() {
           }}
         />
       )}
-      {displayLinks === null ? (
-        displayError ? null : (
+      {links === null ? (
+        error ? null : (
           <LoadingState label="Loading connected services…" />
         )
-      ) : displayLinks.length === 0 ? (
+      ) : links.length === 0 ? (
         <EmptyState>No music services are connected.</EmptyState>
       ) : (
         <ul class="link-card-list">
-          {displayLinks.map((link) => {
+          {links.map((link) => {
             const name = serviceName(link.service);
             const status = syncStatus(link);
             const syncedAt = lastSynced(link);

@@ -4,7 +4,7 @@ import { useContext } from 'preact/hooks';
 import type { ApiClient } from '../api/client';
 import type { Session } from '../session/client';
 import { sessionClient } from '../session/client';
-import { announceSessionReady, REAUTH_POPUP_MARKER, SIGN_IN_MARKER } from '../session/reauth-channel';
+import { announceSignedOut, REAUTH_POPUP_MARKER, SIGN_IN_MARKER } from '../session/reauth-channel';
 import { OutboxService } from './outbox-service';
 
 export interface SessionPort {
@@ -53,10 +53,7 @@ export function createDefaultServices(): ScreenServices {
         }
         location.assign(authorizeUrl);
       },
-      signOut: async () => {
-        await sessionClient().logout();
-        announceSessionReady();
-      },
+      signOut: () => sessionClient().logout(announceSignedOut),
       expiry: async () => {
         const s = sessionClient().current();
         return s ? { sessionEndsAtMs: Date.parse(s.expiresAt) } : null;

@@ -4,6 +4,7 @@ import { createDefaultServices } from '../../src/components/services';
 import { bootstrapSession } from '../../src/session/bootstrap';
 import { type Session, SessionClient, sessionClient, sessionFetch } from '../../src/session/client';
 import {
+  announceSignedOut,
   announceSignIn,
   finishReauthPopup,
   listenForSessionReady,
@@ -309,7 +310,7 @@ describe('web/test/session/client.test.ts', () => {
       .mockResolvedValueOnce(new Response(null, { status: 401 }));
     const client = new SessionClient({ fetch: fetcher, onChange: changed });
     await client.getSession();
-    await Promise.all([client.refresh(), client.refresh({ join: true })]);
+    await client.refresh();
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(client.current()?.expiresAt).toBe('2026-12-02T00:00:00Z');
     await expect(client.refresh()).rejects.toThrow('offline');
@@ -396,21 +397,224 @@ describe('web/test/session/client.test.ts', () => {
     }
   });
 
-  it('never sends a write under a session that replaced the one it was submitted in', async () => {
-    const reread = Promise.withResolvers<Response>();
-    const fetcher = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json(dto))
-      .mockImplementationOnce(() => reread.promise)
-      .mockResolvedValue(named(dto, new Response(null, { status: 403 })));
-    const client = new SessionClient({ fetch: fetcher });
+  it.each([
+    ['sends a write once the check has confirmed its session', () => Response.json(dto), null, [dto.csrfToken]],
+    [
+      'drops a write when the check finds another session of the account',
+      () => Response.json({ ...dto, csrfToken: 'replacement-csrf' }),
+      'The signed-in account changed',
+      [],
+    ],
+    ['drops a write when the check finds another account', () => Response.json(bob), 'account changed', []],
+    ['drops a write when the session has ended', () => new Response(null, { status: 401 }), 'Sign in to continue', []],
+    ['drops a write when the check fails', () => new Response(null, { status: 503 }), 'Session request failed', []],
+  ])('%s', async (_name, found, refusal, sent) => {
+    const check = Promise.withResolvers<Response>();
+    const tokens: (string | null)[] = [];
+    let first = true;
+    const client = new SessionClient({
+      fetch: async (path, init) => {
+        if (path === '/api/v1/auth/session') {
+          if (!first) return check.promise;
+          first = false;
+          return Response.json(dto);
+        }
+        tokens.push(new Headers(init?.headers).get('X-CSRF-Token'));
+        return named(dto, new Response(null, { status: 204 }));
+      },
+    });
     await client.getSession();
-    const refresh = client.refresh();
+    client.returned({ hide: false }).catch(() => undefined);
     const write = client.mutate('/api/v1/account/app-passwords', { method: 'POST' }, dto.did);
-    reread.resolve(Response.json({ ...dto, csrfToken: 'replacement-csrf' }));
-    await Promise.all([refresh, write]);
-    const writes = fetcher.mock.calls.filter(([path]) => path === '/api/v1/account/app-passwords');
-    expect(writes.map(([, init]) => new Headers(init?.headers).get('X-CSRF-Token'))).toEqual([dto.csrfToken]);
+    write.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(tokens).toEqual([]);
+    check.resolve(found());
+    if (refusal === null) expect((await write).status).toBe(204);
+    else await expect(write).rejects.toThrow(refusal);
+    expect(tokens).toEqual(sent);
+  });
+
+  it('sends no write after a check has failed, until one succeeds', async () => {
+    const answers = [Response.json(dto), new Response(null, { status: 503 }), Response.json(dto)];
+    const sent: string[] = [];
+    const client = new SessionClient({
+      fetch: async (path) => {
+        sent.push(String(path));
+        return path === '/api/v1/auth/session' ? answers.shift()! : named(dto, new Response(null, { status: 204 }));
+      },
+    });
+    await client.getSession();
+    await expect(client.returned({ hide: false })).rejects.toThrow('503');
+    expect(client.lock.value).toBe('failed');
+    await expect(client.mutate('/api/v1/write', { method: 'POST' }, dto.did)).rejects.toThrow('503');
+    expect(sent).not.toContain('/api/v1/write');
+    await client.returned({ hide: true });
+    expect(client.lock.value).toBe('open');
+    await client.mutate('/api/v1/write', { method: 'POST' }, dto.did);
+    expect(sent.at(-1)).toBe('/api/v1/write');
+  });
+
+  /** A client signed in as dto beside a server whose session and import answers are all held. */
+  async function heldServer() {
+    const checks: PromiseWithResolvers<Response>[] = [];
+    const reads: PromiseWithResolvers<Response>[] = [];
+    const client = new SessionClient({
+      fetch: (path) => {
+        const held = Promise.withResolvers<Response>();
+        (path === '/api/v1/auth/session' ? checks : reads).push(held);
+        return held.promise;
+      },
+    });
+    const first = client.getSession();
+    checks[0]!.resolve(Response.json(dto));
+    await first;
+    return {
+      client,
+      checks,
+      reads,
+      poll: () =>
+        client.request('/api/v1/imports', {}, dto.did).then(
+          () => 'accepted',
+          (error: Error) => error.name,
+        ),
+      settle: () => new Promise((resolve) => setTimeout(resolve, 5)),
+    };
+  }
+
+  it('reads the session once for many answers that name another account', async () => {
+    const h = await heldServer();
+    const polls = Array.from({ length: 12 }, h.poll);
+    h.reads[0]!.resolve(named(bob, Response.json({})));
+    await h.settle();
+    expect(h.client.lock.value).toBe('checking');
+    // A poll sent while that read is out is refused for the same reason.
+    polls.push(h.poll());
+    for (const read of h.reads.slice(1, 7).concat(h.reads[12]!)) read.resolve(named(bob, Response.json({})));
+    await h.settle();
+    expect(h.checks).toHaveLength(2);
+    h.checks[1]!.resolve(Response.json(dto));
+    await h.settle();
+    for (const read of h.reads) read.resolve(named(bob, Response.json({})));
+    expect(new Set(await Promise.all(polls))).toEqual(new Set(['SessionIdentityChangedError']));
+    expect(h.checks).toHaveLength(2);
+    expect(h.client.lock.value).toBe('open');
+
+    const later = h.poll();
+    h.reads.at(-1)!.resolve(named(bob, Response.json({})));
+    await h.settle();
+    expect(h.checks).toHaveLength(3);
+    expect(h.client.lock.value).toBe('checking');
+    h.checks[2]!.resolve(Response.json(bob));
+    await later;
+  });
+
+  it('lets a newer announcement overtake the read an answer for another account started', async () => {
+    const h = await heldServer();
+    const poll = h.poll();
+    h.reads[0]!.resolve(named(bob, Response.json({})));
+    await h.settle();
+    const announced = h.client.refresh({ hide: true });
+    expect(h.checks).toHaveLength(3);
+    h.checks[1]!.resolve(Response.json(dto));
+    await h.settle();
+    expect(h.client.lock.value).toBe('checking');
+    h.checks[2]!.resolve(Response.json(bob));
+    await expect(announced).resolves.toEqual(bob);
+    await poll;
+    expect(h.client.lock.value).toBe('open');
+  });
+
+  it('checks once per return, and never joins a check from before the user left', async () => {
+    const h = await heldServer();
+    const returned = vi.fn();
+    h.client.onReturn(returned);
+    const stop = listenForSessionReady(h.client);
+    const answer = async (session: Session) => {
+      h.checks.at(-1)!.resolve(Response.json(session));
+      await h.settle();
+    };
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+    expect(h.checks).toHaveLength(2);
+    expect(h.client.lock.value).toBe('checking');
+    await answer(dto);
+    expect(returned).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+    expect(h.checks).toHaveLength(3);
+    expect(h.client.lock.value).toBe('open');
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+    expect(h.checks).toHaveLength(4);
+    h.checks[2]!.resolve(Response.json(dto));
+    await h.settle();
+    expect(returned).toHaveBeenCalledTimes(1);
+    await answer(bob);
+    expect(h.client.current()).toEqual(bob);
+    expect(returned).toHaveBeenCalledTimes(1);
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+    expect(h.checks).toHaveLength(6);
+    await answer(bob);
+    stop();
+  });
+
+  it('announces a confirmed sign-out before reading the cookie again, and no failed one', async () => {
+    const h = await heldServer();
+    const ended = vi.fn();
+    const refused = h.client.logout(ended);
+    h.reads[0]!.resolve(named(dto, new Response(null, { status: 503 })));
+    await expect(refused).rejects.toThrow('Sign out failed (503)');
+    expect(ended).not.toHaveBeenCalled();
+    expect(h.client.current()).toEqual(dto);
+
+    const signedOut = h.client.logout(ended);
+    h.reads[1]!.resolve(named(dto, new Response(null, { status: 204 })));
+    await h.settle();
+    expect(h.checks).toHaveLength(2);
+    expect(ended).toHaveBeenCalledExactlyOnceWith(dto);
+    h.checks[1]!.resolve(new Response(null, { status: 401 }));
+    await signedOut;
+  });
+
+  it.each([
+    ['a sign-out', false],
+    ['a sign-out whose refused poll looked like an expiry first', true],
+  ])('%s in another tab drops the draft here, even in a hidden tab', async (_name, expiredFirst) => {
+    const state = createAppState();
+    const h = await heldServer();
+    h.client.subscribe((session, reauthRequired, kind) => setSession(state, session, null, { reauthRequired, kind }));
+    setSession(state, dto);
+    setScrobbleDraft(state, {
+      artist: 'Draft Artist',
+      track: 'Draft Track',
+      album: '',
+      listenedAt: '2026-01-15T12:00:00Z',
+      durationSeconds: '',
+      recordingMbid: '',
+    });
+    const stop = listenForSessionReady(h.client);
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    if (expiredFirst) {
+      h.client.unauthorized();
+      expect(state.scrobbleDraft.value).not.toBeNull();
+      expect(state.reauthRequired.value).toBe(true);
+    }
+    announceSignedOut({ ...dto, csrfToken: 'some-older-session' });
+    await h.settle();
+    expect(state.scrobbleDraft.value).not.toBeNull();
+    announceSignedOut(dto);
+    await vi.waitFor(() => expect(state.scrobbleDraft.value).toBeNull());
+    expect(state.session.value).toBeNull();
+    expect(state.reauthRequired.value).toBe(false);
+    expect(sessionStorage.getItem('atmusic:scrobble-draft')).toBeNull();
+    expect(h.checks).toHaveLength(1);
+    delete (document as { hidden?: boolean }).hidden;
+    stop();
   });
 
   it('a sign-out tells the other tabs to read the session again', async () => {

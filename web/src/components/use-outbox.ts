@@ -8,6 +8,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { OutboxOperation } from '../outbox/overlay';
+import { sessionClient } from '../session/client';
 import { useAppState } from '../state/store';
 import type { OutboxService } from './outbox-service';
 import { useServices } from './services';
@@ -99,8 +100,8 @@ export function useOutboxOps(
         .catch(() => undefined);
     const onVisibilityChange = () => {
       if (document.hidden) pause();
-      else refresh(true);
     };
+    const stopListening = sessionClient().onReturn(() => refresh(true));
     const unsubscribe = outbox.subscribe(() => void showLocal().catch(() => undefined));
     document.addEventListener('visibilitychange', onVisibilityChange);
     if (document.hidden) void showLocal().catch(() => undefined);
@@ -108,6 +109,7 @@ export function useOutboxOps(
     return () => {
       active = false;
       unsubscribe();
+      stopListening();
       document.removeEventListener('visibilitychange', onVisibilityChange);
       pause();
     };

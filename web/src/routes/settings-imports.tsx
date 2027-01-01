@@ -6,7 +6,7 @@ import { RefreshLane } from '../components/refresh-lane';
 import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
-import type { Session } from '../session/client';
+import { type Session, sessionClient } from '../session/client';
 import { useAppState } from '../state/store';
 
 const active = (job: ImportJob) => ['waiting_index', 'fetching', 'writing', 'paused'].includes(job.state);
@@ -52,13 +52,10 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
       }),
   );
   useEffect(() => {
-    const onVisibility = () => {
-      if (!document.hidden) void lane.next();
-    };
-    document.addEventListener('visibilitychange', onVisibility);
+    const stopListening = sessionClient().onReturn(() => void lane.next());
     void lane.next();
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      stopListening();
       mounted.current = false;
       lane.cancel();
     };

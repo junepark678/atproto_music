@@ -1,4 +1,4 @@
-import type { SessionClient } from './client';
+import type { Session, SessionClient } from './client';
 
 const CHANNEL_NAME = 'atmusic-session';
 const MESSAGE = 'session-ready';
@@ -45,33 +45,60 @@ export function announceSignIn(
   if (consumeMarker(storage, SIGN_IN_MARKER)) notify();
 }
 
-/** Notify other same-origin tabs that the cookie session may have changed. No session data is sent. */
-export function announceSessionReady(): void {
+function post(message: unknown): void {
   if (typeof BroadcastChannel === 'undefined') return;
   const channel = new BroadcastChannel(CHANNEL_NAME);
-  channel.postMessage(MESSAGE);
+  channel.postMessage(message);
   channel.close();
 }
 
+/** Notify other same-origin tabs that the cookie session may have changed. No session data is sent. */
+export function announceSessionReady(): void {
+  post(MESSAGE);
+}
+
+/** Tell the other tabs which session was signed out of. Its token is worth nothing any more. */
+export function announceSignedOut(ended: Session): void {
+  post({ signedOut: ended.csrfToken });
+}
+
+/** Showing a tab also focuses it; a focus this soon after belongs to the same return. */
+const SAME_RETURN_MS = 1_000;
+
 /** Read the cookie session again whenever another same-origin context may have changed it. */
 export function listenForSessionReady(client: SessionClient): () => void {
-  // A hidden tab checks when it is shown.
-  const check = (join: boolean) => {
-    if (!document.hidden) client.refresh({ join }).catch(() => undefined);
-  };
-  const onMessage = (event: MessageEvent<unknown>) => {
-    if (event.data === MESSAGE) check(false);
+  const onMessage = ({ data }: MessageEvent<unknown>) => {
+    const ended = (data as { signedOut?: unknown } | null)?.signedOut;
+    if (typeof ended === 'string') client.signedOutElsewhere(ended);
+    else if (data !== MESSAGE) return;
+    // A hidden tab checks when it is shown.
+    if (!document.hidden) client.refresh({ hide: true }).catch(() => undefined);
   };
   const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL_NAME);
   channel?.addEventListener('message', onMessage);
-  // Showing a tab also focuses it, so focus joins the read that visibility starts.
-  const onFocus = () => check(true);
-  const onVisibility = () => check(false);
+  let shownAt = Number.NEGATIVE_INFINITY;
+  const onBlur = () => {
+    shownAt = Number.NEGATIVE_INFINITY;
+  };
+  const onVisibility = () => {
+    if (document.hidden) return onBlur();
+    shownAt = performance.now();
+    client.returned({ hide: true }).catch(() => undefined);
+  };
+  const onFocus = () => {
+    if (document.hidden) return;
+    const sameReturn = performance.now() - shownAt < SAME_RETURN_MS;
+    shownAt = Number.NEGATIVE_INFINITY;
+    // The page was in sight all along, and hiding it now would swallow the click that focused it.
+    if (!sameReturn) client.returned({ hide: false }).catch(() => undefined);
+  };
+  window.addEventListener('blur', onBlur);
   window.addEventListener('focus', onFocus);
   document.addEventListener('visibilitychange', onVisibility);
   return () => {
     channel?.removeEventListener('message', onMessage);
     channel?.close();
+    window.removeEventListener('blur', onBlur);
     window.removeEventListener('focus', onFocus);
     document.removeEventListener('visibilitychange', onVisibility);
   };

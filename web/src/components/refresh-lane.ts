@@ -18,7 +18,7 @@ function waiting(): Waiting {
 /**
  * One lifecycle for a polled read: at most one read in flight, at most one
  * waiting behind it, and none started while the tab is hidden. The owner calls
- * `next()` when the tab becomes visible, which also settles whatever waited.
+ * `next()` when the user returns, which also settles whatever waited.
  */
 export class RefreshLane {
   #read: () => Promise<void>;

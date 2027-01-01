@@ -1,6 +1,7 @@
 import { SESSION_DID_HEADER } from '@atmusic/core/api-types';
-import { vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 import { type Session, sessionClient } from '../src/session/client';
+import { listenForSessionReady } from '../src/session/reauth-channel';
 import { type AppState, setSession } from '../src/state/store';
 
 let cookie: Session | null = null;
@@ -22,6 +23,11 @@ export function stubServer(
     const response = await answer(input, init);
     return sender === null ? response : answerFor(sender.did, response);
   });
+}
+
+/** Checks the session when the user returns, as main.tsx has it do, until the test ends. */
+export function watchReturns(): void {
+  onTestFinished(listenForSessionReady(sessionClient()));
 }
 
 /** Gives the stubbed server and the browser `session`, and publishes it to `state`. */

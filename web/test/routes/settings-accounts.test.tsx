@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, expect, it, vi } from 'vitest';
+import { SessionGate } from '../../src/components/session-gate';
 import LastfmAuthorize from '../../src/routes/lastfm-authorize';
 import SettingsCredentials from '../../src/routes/settings-credentials';
 import SettingsImports from '../../src/routes/settings-imports';
@@ -8,7 +9,7 @@ import SettingsLinks from '../../src/routes/settings-links';
 import { type Session, sessionClient } from '../../src/session/client';
 import { listenForSessionReady } from '../../src/session/reauth-channel';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
-import { answerFor, signIn, stubServer } from '../cookie-session';
+import { answerFor, signIn, stubServer, watchReturns } from '../cookie-session';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -25,6 +26,7 @@ async function mount(
 ) {
   const state = createAppState();
   await signIn(currentSession, state);
+  watchReturns();
   const root = document.createElement('div');
   render(
     <AppStateContext.Provider value={state}>
@@ -485,7 +487,9 @@ async function importsWithCookieSession(jobState = 'done') {
   observer.observe(root, { childList: true, subtree: true, characterData: true });
   render(
     <AppStateContext.Provider value={state}>
-      <SettingsImports />
+      <SessionGate>
+        <SettingsImports />
+      </SessionGate>
     </AppStateContext.Provider>,
     root,
   );
@@ -570,6 +574,18 @@ it('never shows another account’s answer to a poll, though no other window ann
   vi.useRealTimers();
 });
 
+it('catches up on focus alone, once the same account is confirmed', async () => {
+  const h = await importsWithCookieSession();
+  const release = h.hold(SESSION_PATH);
+  window.dispatchEvent(new Event('focus'));
+  await settle();
+  expect(h.server.requests).toEqual([SESSION_PATH]);
+  release();
+  await settle();
+  expect(h.server.requests).toEqual([SESSION_PATH, IMPORTS_PATH]);
+  await h.stop();
+});
+
 it('starts no import read while hidden, even when a session check from before is answered then', async () => {
   const h = await importsWithCookieSession();
   const release = h.hold(SESSION_PATH);
@@ -611,12 +627,13 @@ it('keeps the draft and the session object when the same account is still signed
   await h.stop();
 });
 
-it('shows no catch-up data while the signed-in account cannot be confirmed', async () => {
+it('shows no account’s data while the signed-in account cannot be confirmed', async () => {
   const h = await importsWithCookieSession();
   h.server.cookie = 'unavailable';
   document.dispatchEvent(new Event('visibilitychange'));
-  await vi.waitFor(() => expect(h.root.textContent).toContain('Imports could not be updated.'));
-  expect(h.root.textContent).not.toContain('bob-history');
+  await vi.waitFor(() => expect(h.root.textContent).toContain('Your sign-in could not be checked.'));
+  expect(h.root.querySelector('#import-username')!.closest('[inert]')).not.toBeNull();
+  expect(h.server.requests).toEqual([SESSION_PATH]);
   h.server.cookie = bob;
   [...h.root.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Try again')!.click();
   await h.becomesBob();

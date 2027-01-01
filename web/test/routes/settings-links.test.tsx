@@ -6,7 +6,7 @@ import { formatLocalTime } from '../../src/components/format';
 import SettingsLinks from '../../src/routes/settings-links';
 import type { Session } from '../../src/session/client';
 import { AppStateContext, createAppState } from '../../src/state/store';
-import { signIn, stubServer } from '../cookie-session';
+import { signIn, stubServer, watchReturns } from '../cookie-session';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -35,6 +35,7 @@ function link(overrides: Partial<Link> = {}): Link {
 async function mount() {
   const state = createAppState();
   await signIn(session, state);
+  watchReturns();
   const root = document.createElement('div');
   render(
     <AppStateContext.Provider value={state}>

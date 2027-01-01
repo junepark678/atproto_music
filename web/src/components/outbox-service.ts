@@ -3,7 +3,7 @@ import { followRkey } from '@atmusic/core/record-key';
 import { createWriteIntent, getOperation, type ServerOperation, type WriteIntent, writes } from '../api/writes';
 import type { OutboxOperation } from '../outbox/overlay';
 import type { Session } from '../session/client';
-import { sessionFetch } from '../session/client';
+import { sessionClient, sessionFetch } from '../session/client';
 import { RefreshLane } from './refresh-lane';
 
 type Listener = () => void;
@@ -134,6 +134,7 @@ export class OutboxService {
         this.#controllers.add(controller);
         try {
           const server = await getOperation(row.id, this.did, controller.signal);
+          if (!this.#isCurrent()) return;
           if (server.state === 'failed' || server.state === 'blocked' || server.state === 'cancelled') {
             row.state = 'failed';
             row.failureCode = server.error ?? server.state;
@@ -159,6 +160,7 @@ export class OutboxService {
                 });
                 if (status.ok) {
                   const record = (await status.json()) as { state: string; reason?: string };
+                  if (!this.#isCurrent()) return;
                   if (
                     row.kind === 'scrobble_delete' || row.kind === 'follow_delete' || row.kind === 'settings_delete'
                       ? record.state === 'absent'
@@ -191,6 +193,11 @@ export class OutboxService {
       this.#persist();
       this.#notify();
     }
+  }
+
+  /** Whether the session this outbox was opened in is still signed in. */
+  #isCurrent(): boolean {
+    return sessionClient().current()?.csrfToken === this.session.csrfToken;
   }
 
   #refreshKey(row: OutboxOperation): string {

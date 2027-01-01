@@ -5,9 +5,8 @@ import { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import { useOutboxOps } from '../../src/components/use-outbox';
 import type { OutboxOperation } from '../../src/outbox/overlay';
-import { type Session, sessionClient } from '../../src/session/client';
-import { listenForSessionReady } from '../../src/session/reauth-channel';
-import { signIn, stubServer } from '../cookie-session';
+import type { Session } from '../../src/session/client';
+import { signIn, stubServer, watchReturns } from '../cookie-session';
 
 const pending: OutboxOperation = {
   id: 'op-1',
@@ -60,6 +59,7 @@ async function harness() {
     },
   } as unknown as ScreenServices;
   await signIn(session);
+  watchReturns();
   const outbox = new OutboxService(session, 'com.example.atmusic');
   function Probe() {
     const ops = useOutboxOps(outbox);
@@ -108,6 +108,9 @@ afterEach(() => {
 it('keeps hidden local outbox updates local, catches up on visibility, and cleans up', async () => {
   let hidden = true;
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  stubServer(() => new Response(null, { status: 404 }));
+  await signIn(session);
+  watchReturns();
   let notify!: () => void;
   let tick!: () => void;
   const refresh = vi.fn(async () => undefined);
@@ -307,6 +310,65 @@ it('drops a queued refresh with its last subscriber and keeps the read in flight
   await act(() => render(null, third));
 });
 
+const bob: Session = {
+  ...session,
+  did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb',
+  handle: 'bob.test',
+  username: 'bob',
+  csrfToken: 'bob-csrf',
+};
+/** What the tab stores for the row, which a later sign-in to the account would show. */
+const storedState = () =>
+  (JSON.parse(sessionStorage.getItem(`atmusic:server-operations:${session.did}`)!) as OutboxOperation[])[0]?.state;
+
+it.each([
+  ['another account', bob],
+  ['a later session of the same account', { ...session, csrfToken: 'second-session' }],
+  ['a sign-out', null],
+])('ignores an operation answer that arrives after %s', async (_name, next) => {
+  const h = await harness();
+  const root = h.mount();
+  await settle();
+  await signIn(next);
+  h.reads[0]!.answer(h.operation('succeeded'));
+  await settle();
+  expect(h.reads.map((read) => read.path)).toEqual([operationPath]);
+  expect(root.textContent).toBe('queued');
+  expect(storedState()).toBe('queued');
+  await act(() => render(null, root));
+});
+
+it.each([
+  ['another account', bob],
+  ['a later session of the same account', { ...session, csrfToken: 'second-session' }],
+  ['a sign-out', null],
+])('ignores a record-status answer that arrives after %s', async (_name, next) => {
+  const h = await harness();
+  const root = h.mount();
+  await settle();
+  h.reads[0]!.answer(h.operation('succeeded'));
+  await settle();
+  expect(h.reads.map((read) => read.path)).toEqual([operationPath, statusPath]);
+  await signIn(next);
+  h.reads[1]!.answer({ uri, state: 'indexed' });
+  await settle();
+  expect(root.textContent).not.toBe('indexed');
+  expect(storedState()).not.toBe('indexed');
+  await act(() => render(null, root));
+});
+
+it('catches up on focus alone, once the same session is confirmed', async () => {
+  const h = await harness();
+  const root = h.mount();
+  await settle();
+  h.reads[0]!.answer(h.operation('queued'));
+  await settle();
+  window.dispatchEvent(new Event('focus'));
+  await settle();
+  expect(h.reads.map((read) => read.path)).toEqual([operationPath, operationPath]);
+  await act(() => render(null, root));
+});
+
 it.each(['operation', 'record-status'])(
   'starts no %s read while hidden, even when a session check from before is answered then',
   async (kind) => {
@@ -316,7 +378,6 @@ it.each(['operation', 'record-status'])(
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
       String(input) === '/api/v1/auth/session' ? check.promise : serve(input, init),
     );
-    const stopListening = listenForSessionReady(sessionClient());
     const root = h.mount();
     await settle();
     if (kind === 'operation') h.reads[0]!.answer(h.operation('queued'));
@@ -328,7 +389,6 @@ it.each(['operation', 'record-status'])(
     check.resolve(Response.json(session));
     await settle();
     expect(h.reads.filter((read) => read.hidden)).toEqual([]);
-    stopListening();
     await act(() => render(null, root));
   },
 );
