@@ -1170,7 +1170,17 @@ describe('the auth routes', () => {
     });
     if (!queued.ok) throw new Error('enqueue failed');
     const operation = queued.operations[0]!;
-    const recordsBefore = w.pds.count('com.atproto.repo.createRecord', ALICE);
+    // A record that is already on the PDS, and the head of the repository that holds it.
+    await alice.repo.put(SCROBBLE, '3kdisconnect0001', {
+      $type: SCROBBLE,
+      artist: 'A',
+      track: 'Published',
+      listenedAt: '2026-01-15T10:00:00Z',
+      createdAt: '2026-01-15T10:00:00Z',
+    });
+    const repository = async () => ({ head: alice.repo.head?.cid, records: await alice.repo.list(SCROBBLE) });
+    const before = await repository();
+    expect(before.records).toHaveLength(1);
     let markReached!: () => void;
     const reached = new Promise<void>((resolve) => (markReached = resolve));
     let release!: () => void;
@@ -1189,7 +1199,7 @@ describe('the auth routes', () => {
       w.count('oauth_sessions', 'did = ?', ALICE) === 0 &&
       w.count('web_sessions', 'did = ?', ALICE) === 0 &&
       w.db.one<{ state: string }>('SELECT state FROM operations WHERE id = ?', operation.id)?.state === 'cancelled';
-    const pdsUntouched = w.pds.count('com.atproto.repo.createRecord', ALICE) === recordsBefore;
+    const whileRevoking = await repository();
     await expect(writer.fetchHandler('/x')).rejects.toThrow('sign-in required');
     expect(guardedWrites).toBe(0);
     const replacement = await w.signIn(alice);
@@ -1198,7 +1208,7 @@ describe('the auth routes', () => {
     const response = await read(await disconnect);
     expect(response.status).toBe(204);
     expect(localGone).toBe(true);
-    expect(pdsUntouched).toBe(true);
+    expect(whileRevoking).toEqual(before);
     expect(w.app.log.logs).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1211,7 +1221,7 @@ describe('the auth routes', () => {
     expect((await w.sessionGet(token)).status).toBe(401);
     expect((await w.sessionGet(replacement)).status).toBe(200);
     expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(1);
-    expect(w.pds.count('com.atproto.repo.createRecord', ALICE)).toBe(recordsBefore);
+    expect(await repository()).toEqual(before);
   });
 
   it('disconnect_effect: a refresh already in flight cannot restore the deleted grant', async () => {
