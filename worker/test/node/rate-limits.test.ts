@@ -84,6 +84,18 @@ async function setup() {
 
 describe('application fixed-window limits', () => {
   it('keeps a recently used exhausted IP limited after 10,000 other keys arrive and expires idle IPs at the HTTP boundary', async () => {
+    const evictionClock = fixedClock();
+    const eviction = new FixedWindowSet(120, 60_000, () => evictionClock.nowMs());
+    for (let i = 0; i < 120; i++) eviction.take('oldest-exhausted');
+    for (let i = 0; i < 120; i++) eviction.take('recent-exhausted');
+    for (let i = 0; i < 9_998; i++) eviction.take(`other:${i}`);
+    expect(eviction.size).toBe(10_000);
+    expect(eviction.take('recent-exhausted').allowed).toBe(false);
+    expect(eviction.take('one-more').allowed).toBe(true);
+    expect(eviction.size).toBe(10_000);
+    expect(eviction.take('oldest-exhausted').allowed).toBe(true);
+    expect(eviction.take('recent-exhausted').allowed).toBe(false);
+
     const { clock, send } = await setup();
     for (let i = 0; i < 120; i++) expect((await send('/api/v1/meta', 'GET', undefined, '192.0.2.10')).status).toBe(200);
     const exhausted = await send('/api/v1/meta', 'GET', undefined, '192.0.2.10');

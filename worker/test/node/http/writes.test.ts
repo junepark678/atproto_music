@@ -258,7 +258,13 @@ describe('POST /api/v1/scrobbles', () => {
     }
     expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
     const oldLastSeen = T0 - 25 * 60 * 60_000;
-    w.app.db.run('UPDATE web_sessions SET last_seen_ms = ? WHERE did = ?', oldLastSeen, ALICE);
+    const oldExpiresAt = T0 + 10 * 24 * 60 * 60_000;
+    w.app.db.run(
+      'UPDATE web_sessions SET last_seen_ms = ?, expires_at_ms = ? WHERE did = ?',
+      oldLastSeen,
+      oldExpiresAt,
+      ALICE,
+    );
 
     const csrfRefused = await w.send('POST', '/api/v1/scrobbles', {
       as: alice,
@@ -276,9 +282,27 @@ describe('POST /api/v1/scrobbles', () => {
     expect(limited.headers.get('retry-after')).toBe('60');
     expect(limited.headers.get('set-cookie')).toBeNull();
     expect(
-      w.app.db.one<{ last_seen_ms: number }>('SELECT last_seen_ms FROM web_sessions WHERE did = ?', ALICE),
-    ).toEqual({ last_seen_ms: oldLastSeen });
+      w.app.db.one<{ last_seen_ms: number; expires_at_ms: number }>(
+        'SELECT last_seen_ms, expires_at_ms FROM web_sessions WHERE did = ?',
+        ALICE,
+      ),
+    ).toEqual({ last_seen_ms: oldLastSeen, expires_at_ms: oldExpiresAt });
     expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
+
+    w.kit.clock.advance(60_000);
+    const renewed = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'guard-renews-after-limit-window',
+      body: { ...LISTEN, track: 'Renewed after limit window' },
+    });
+    expect(renewed.status).toBe(202);
+    expect(renewed.headers.get('set-cookie')).not.toBeNull();
+    const renewedSession = w.app.db.one<{ last_seen_ms: number; expires_at_ms: number }>(
+      'SELECT last_seen_ms, expires_at_ms FROM web_sessions WHERE did = ?',
+      ALICE,
+    );
+    expect(renewedSession?.last_seen_ms).toBe(w.kit.clock.nowMs());
+    expect(renewedSession?.expires_at_ms).toBeGreaterThan(oldExpiresAt);
   });
 
   it('M6.2.1/rate_boundary: composed sessions share mutation budgets and signed reads bypass anonymous IP limits', async () => {
