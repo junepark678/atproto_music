@@ -24,13 +24,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import * as http from 'node:http';
-import { type AddressInfo, createServer as createNetServer } from 'node:net';
+import { type AddressInfo, createConnection, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as sqlite from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { SCHEMA_VERSION } from '../../worker/src/do/schema';
+import { MIGRATIONS, SCHEMA_VERSION } from '../../worker/src/do/schema';
 import { E2E_BUNDLE, gitSha, MAIN_BUNDLE, MAIN_METAFILE, main, NO_COMMIT_SHA, removeE2e } from '../build-server.ts';
 import { packageCandidate } from '../package-node-release';
 
@@ -184,6 +184,42 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+function expectTcpRefused(port: number): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    socket.once('connect', () => {
+      socket.destroy();
+      reject(new Error(`unexpected TCP listener on ${port}`));
+    });
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ECONNREFUSED') resolvePromise();
+      else reject(error);
+    });
+    socket.setTimeout(1000, () => {
+      socket.destroy();
+      reject(new Error(`TCP probe timed out on ${port}`));
+    });
+  });
+}
+
+function expectUnixRefused(path: string): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const socket = createConnection(path);
+    socket.once('connect', () => {
+      socket.destroy();
+      reject(new Error(`unexpected unix listener at ${path}`));
+    });
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') resolvePromise();
+      else reject(error);
+    });
+    socket.setTimeout(1000, () => {
+      socket.destroy();
+      reject(new Error(`unix probe timed out at ${path}`));
+    });
+  });
+}
+
 interface Proc {
   child: ChildProcess;
   output: () => string;
@@ -225,6 +261,29 @@ async function runMain(env: Record<string, string>, args: string[] = [], cwd = R
   const p = startMain(env, args, cwd);
   const { code } = await p.exited;
   return { code, output: p.output() };
+}
+
+async function runMainWithActivationMetadata(env: Record<string, string>, args: string[]) {
+  const child = spawn(
+    '/bin/sh',
+    ['-c', 'LISTEN_PID=$$; export LISTEN_PID; exec "$NODE_EXE" "$MAIN_BUNDLE" "$@"', 'atmusic-activated-test', ...args],
+    {
+      env: { ...env, LISTEN_FDS: '1', NODE_EXE: process.execPath, MAIN_BUNDLE: MAIN },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  children.push(child);
+  let output = '';
+  child.stdout?.on('data', (chunk: Buffer) => {
+    output += chunk.toString();
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    output += chunk.toString();
+  });
+  const { code } = await new Promise<{ code: number | null }>((resolvePromise) =>
+    child.once('exit', (exitCode) => resolvePromise({ code: exitCode })),
+  );
+  return { code, output };
 }
 
 function notes(f: Fixture): string[] {
@@ -675,6 +734,76 @@ describe('build-server and main.mjs', () => {
       removeE2e(DEFAULT_OUT_DIR);
     }
   }, 60_000);
+
+  it('M1.4.1/migrate_only migrates and reruns offline, refuses unsafe databases, and never binds', async () => {
+    const f = await fixture();
+    const first = await runMainWithActivationMetadata(f.env, ['--migrate-only', '--init']);
+    expect([first.code, first.output]).toEqual([0, expect.any(String)]);
+    const db = new sqlite.DatabaseSync(f.dbPath, { readOnly: true });
+    const ledger = db.prepare('SELECT version, name FROM schema_migrations ORDER BY version').all();
+    expect(ledger.at(-1)?.version).toBe(MIGRATIONS.at(-1)?.version);
+    db.close();
+    const adminPath = join(f.dir, 'run', 'atmusic', 'admin.sock');
+    expect(existsSync(adminPath)).toBe(false);
+    await expectTcpRefused(portOf(f));
+    await expectUnixRefused(adminPath);
+    expect(notes(f)).toEqual([]);
+
+    const second = await runMainWithActivationMetadata(f.env, ['--migrate-only']);
+    expect(second.code, second.output).toBe(0);
+    const verify = new sqlite.DatabaseSync(f.dbPath, { readOnly: true });
+    expect(verify.prepare('SELECT version, name FROM schema_migrations ORDER BY version').all()).toEqual(ledger);
+    verify.close();
+    await expectTcpRefused(portOf(f));
+    await expectUnixRefused(adminPath);
+
+    const brokenConfig = await runMain({ ...f.env, ATMUSIC_PUBLIC_ORIGIN: 'http://127.0.0.1:1' }, ['--migrate-only']);
+    expect(brokenConfig.code).toBe(78);
+    const missing = await fixture();
+    const refused = await runMain(missing.env, ['--migrate-only']);
+    expect(refused.code).not.toBe(0);
+    expect(existsSync(missing.dbPath)).toBe(false);
+
+    const badDb = await fixture();
+    mkdirSync(dirname(badDb.dbPath), { recursive: true });
+    const seed = new sqlite.DatabaseSync(badDb.dbPath);
+    seed.exec(
+      "CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES ('preserved'); CREATE TABLE users(conflict TEXT)",
+    );
+    seed.close();
+    const failed = await runMain(badDb.env, ['--migrate-only']);
+    expect(failed.code).not.toBe(0);
+    const readable = new sqlite.DatabaseSync(badDb.dbPath, { readOnly: true });
+    expect(readable.prepare('SELECT value FROM marker').get()).toEqual({ value: 'preserved' });
+    readable.close();
+  }, 30_000);
+
+  it('migrate_only exits 75 while a separate process holds the database lock', async () => {
+    const f = await fixture();
+    expect((await runMain(f.env, ['--migrate-only', '--init'])).code).toBe(0);
+    const holder = spawn(
+      process.execPath,
+      [
+        '-e',
+        "const s=require('node:sqlite'); const d=new s.DatabaseSync(process.argv[1]); d.exec('PRAGMA locking_mode=EXCLUSIVE'); d.prepare('SELECT 1').get(); process.stdout.write('locked\\n'); setInterval(()=>{},1000)\n",
+        f.dbPath,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    children.push(holder);
+    await new Promise<void>((resolvePromise, reject) => {
+      let data = '';
+      holder.stdout?.on('data', (chunk: Buffer) => {
+        data += chunk.toString();
+        if (data.includes('locked')) resolvePromise();
+      });
+      holder.once('exit', () => reject(new Error('database lock holder exited early')));
+    });
+    const locked = await runMain(f.env, ['--migrate-only']);
+    expect([locked.code, locked.output]).toEqual([75, expect.stringContaining('database_locked')]);
+    holder.kill('SIGTERM');
+    await new Promise<void>((resolvePromise) => holder.once('exit', () => resolvePromise()));
+  }, 15_000);
 
   it('a second main.mjs on the same database exits 75 database_locked after the production busy timeout even with a different ATMUSIC_ADMIN_SOCKET, and a stale socket file is replaced', async () => {
     const f = await fixture();

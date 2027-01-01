@@ -207,16 +207,19 @@
     },
     {
       "case": "M1.4.1/bind_precedence",
-      "target": "worker/test/node/run.test.ts › an inherited LISTEN_FDS socket wins over ATMUSIC_LISTEN, which wins over the 127.2.0.1:8888 default"
+      "target": "worker/test/node/run.test.ts › an inherited LISTEN_FDS socket wins over ATMUSIC_LISTEN, which wins over the 127.2.0.1:8888 default",
+      "note": "The same real-process test also passes a matching activation descriptor to --migrate-only while the database lock is held and proves the TCP connection is refused before releasing the lock."
     },
     {
       "case": "M1.4.1/migrate_only",
       "target": "worker/test/node/run.test.ts › migrations finish before listen: the port accepts no connection until the database is migrated",
       "also": [
-        "worker/test/storage/migrate.test.ts › re-running migrate is a no-op",
-        "worker/test/storage/migrate.test.ts › fresh DO applies migration 1 and seeds indexing_status/backfill_generation/ingest_checkpoint"
+        "scripts/test/build-server.test.ts › M1.4.1/migrate_only migrates and reruns offline, refuses unsafe databases, and never binds",
+        "scripts/test/build-server.test.ts › migrate_only exits 75 while a separate process holds the database lock",
+        "worker/test/node/run.test.ts › --migrate-only validates the complete ledger when the newest version is already recorded without making a backup",
+        "worker/test/node/run.test.ts › an unreadable migration ledger exits through cleanup on startup and --migrate-only"
       ],
-      "note": "The Node host proves startup migrations finish before listener bind and refuses admission until ready. It has no standalone --migrate-only command; this is a proposed architecture replacement, not evidence that the original CLI case is already satisfied or retired."
+      "note": "Real main.mjs processes prove the schema is current, a second run leaves the ledger unchanged, matching LISTEN_PID/LISTEN_FDS metadata does not lead to a listener, the TCP and unix endpoints refuse connections, missing databases are not created without --init, lock contention exits 75, invalid config exits 78, and a failed migration leaves existing data readable. The run() cases also reject a renamed ledger row or a latest-only ledger with a missing table, without backing up or modifying either database."
     },
     {
       "case": "M1.4.1/invalid_config",
