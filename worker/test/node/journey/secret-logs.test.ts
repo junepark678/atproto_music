@@ -22,6 +22,7 @@
 // body (test 1), and in every public /api/v1, /2.0 and /1 read (test 2).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkResponse } from '../../acceptance/support/openapi';
 import { testSecretsDocument } from '../support/app';
 import { md5Hex } from '../support/fake-lastfm';
 import {
@@ -370,5 +371,32 @@ describe('secrets in logs and bodies', () => {
     expect(ok).toBeGreaterThanOrEqual(reads.length - 4);
     const recent = await w.lastfmRead({ method: 'user.getRecentTracks', user });
     expect((recent.body as { recenttracks: { track: unknown[] } }).recenttracks.track.length).toBe(3);
+
+    // A write the PDS has not accepted yet is private: nothing pumps the outbox here, so it stays queued.
+    const pending = await w.send('POST', '/api/v1/scrobbles', {
+      as: run.session,
+      body: { artist: 'PENDING-ARTIST-MARKER', track: 'PENDING-TRACK-MARKER', listenedAt: '2026-01-15T11:49:00Z' },
+      headers: { 'idempotency-key': 'PENDING-KEY-MARKER' },
+    });
+    expect(pending.status).toBe(202);
+    expect(
+      w.count('operations', "did = ? AND state = 'queued' AND idempotency_key = ?", alice.did, 'PENDING-KEY-MARKER'),
+    ).toBe(1);
+    const profilePath = `/api/v1/users/${alice.did}/profile`;
+    const profile = await w.send('GET', profilePath);
+    expect(profile.status).toBe(200);
+    expect(Object.keys(profile.body as Record<string, unknown>)).toEqual(PUBLIC_PROFILE_FIELDS);
+    // The schema closes `indexing` too: no extra nested field, and no outbox state such as `queued`.
+    expect(checkResponse('GET', profilePath, profile)).toBe('valid');
+    const privateColumns = ['operations', 'web_sessions', 'oauth_sessions']
+      .flatMap((table) => Object.keys(w.db.one<Record<string, unknown>>(`SELECT * FROM ${table} LIMIT 1`) ?? {}))
+      // The profile documents `did` and `indexing.state`; no other stored column name is public.
+      .filter((name) => name !== 'did' && name !== 'state');
+    expect(privateColumns).toEqual(
+      expect.arrayContaining(['record_json', 'idempotency_key', 'token_hash', 'ciphertext']),
+    );
+    for (const name of privateColumns) expect(profile.text).not.toContain(`"${name}"`);
+    expect(profile.text).not.toContain('PENDING-');
+    expect(leaks(secrets, profile.text)).toEqual([]);
   }, 120_000);
 });
