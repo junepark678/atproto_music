@@ -11,12 +11,16 @@ import { createContext } from 'preact';
 import { useContext } from 'preact/hooks';
 import { type ApiClient, type ApiFailure, createApiClient, isApiFailure } from '../api/client';
 import type { Session, SessionChangeKind } from '../session/client';
+import { detectedTimeZone, isTimeZone } from './time-zone';
 
 export interface ScrobbleDraftValues {
   artist: string;
   track: string;
   album: string;
+  /** Wall-clock text; it names a moment only together with `timeZone`. */
   listenedAt: string;
+  /** The zone `listenedAt` was typed in. */
+  timeZone: string;
   durationSeconds: string;
   recordingMbid: string;
 }
@@ -88,6 +92,8 @@ function readStoredDraft(): ScrobbleDraft | null {
         track: values.track,
         album: values.album,
         listenedAt: values.listenedAt,
+        // Drafts from before the zone could be chosen were typed in the browser's own.
+        timeZone: isTimeZone(values.timeZone) ? values.timeZone : detectedTimeZone(),
         durationSeconds: values.durationSeconds,
         recordingMbid: values.recordingMbid,
       },
@@ -167,6 +173,8 @@ export function setSession(
       if (stored?.did === session.did) {
         draft = stored;
         state.scrobbleDraft.value = stored;
+        // Keeps the zone an older draft was just given, should the browser's own change later.
+        writeStoredDraft(stored);
         draftRevision.set(state, stored.revision);
       } else if (stored !== null) {
         writeStoredDraft(null);

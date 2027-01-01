@@ -61,6 +61,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -206,6 +207,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -229,6 +231,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -745,6 +748,7 @@ describe('web/test/session/client.test.ts', () => {
       listenedAt: '2026-01-15T12:00:00Z',
       durationSeconds: '',
       recordingMbid: '',
+      timeZone: 'UTC',
     });
     const stop = listenForSessionReady(h.client);
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
@@ -916,6 +920,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -959,6 +964,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -990,6 +996,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -1070,6 +1077,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -1094,6 +1102,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Persisted Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };

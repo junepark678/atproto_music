@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import LastfmAuthorize from '../../src/routes/lastfm-authorize';
 import type { Session } from '../../src/session/client';
 import { AppStateContext, createAppState } from '../../src/state/store';
+import { setTimeZonePreference } from '../../src/state/time-zone';
 import { signIn, stubServer } from '../cookie-session';
 
 const session: Session = {
@@ -28,6 +29,7 @@ async function mount() {
 }
 
 afterEach(() => {
+  setTimeZonePreference('auto');
   vi.unstubAllGlobals();
   window.history.replaceState(null, '', '/');
 });
@@ -84,6 +86,21 @@ it('the page shows the client name, labelled unverified unless it is an issued a
     requestsBeforeDeny,
   );
   render(null, denyRoot);
+});
+
+it('a changed time zone shows the same request moment in the new zone', async () => {
+  stubServer(async () => Response.json({ lastfmApps: [] }));
+  const opened = Date.parse('2026-01-15T11:00:00Z');
+  const now = vi.spyOn(Date, 'now').mockReturnValue(opened);
+  const shownIn = (timeZone: string) =>
+    new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone }).format(opened);
+  const root = await mount();
+  await vi.waitFor(() => expect(root.textContent).toContain('Unverified application'));
+  expect(root.querySelectorAll('dd')[1]?.textContent).toContain(shownIn('UTC'));
+  now.mockReturnValue(opened + 25 * 60_000);
+  setTimeZonePreference('Asia/Tokyo');
+  await vi.waitFor(() => expect(root.querySelectorAll('dd')[1]?.textContent).toContain(shownIn('Asia/Tokyo')));
+  render(null, root);
 });
 
 it('the page adds no second main landmark', async () => {

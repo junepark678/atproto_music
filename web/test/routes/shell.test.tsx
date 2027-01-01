@@ -47,6 +47,21 @@ describe('web/test/routes/shell.test.tsx', () => {
     root.remove();
   });
 
+  it('offers Settings signed out, where the time zone can be chosen', async () => {
+    (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/signin');
+    const root = document.createElement('div');
+    document.body.append(root);
+    render(<App state={createAppState()} loadMetaOnMount={false} />, root);
+    const links = [...root.querySelectorAll('nav[aria-label="Primary"] a')];
+    expect(links.map((link) => [link.textContent, link.getAttribute('href')])).toEqual([
+      ['Feed', '/feed'],
+      ['Settings', '/settings'],
+      ['Sign in', '/signin'],
+    ]);
+    render(null, root);
+    root.remove();
+  });
+
   it('the settings route gives signed-out users a sign-in prompt', async () => {
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/settings');
     const root = document.createElement('div');

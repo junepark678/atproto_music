@@ -72,6 +72,28 @@ test('creating an app password, linking ListenBrainz with a fake token, and star
   await expect(page.getByRole('status')).toHaveText('Authorization denied. This application was not given access.');
 });
 
+test('a time zone chosen signed out survives a reload and reaches the other open tab', async ({ page, context }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const other = await context.newPage();
+  for (const tab of [page, other]) {
+    await tab.goto('/feed');
+    const nav = tab.getByRole('navigation', { name: 'Primary' });
+    await expect(nav.getByRole('link')).toHaveText(['Feed', 'Settings', 'Sign in']);
+    for (const link of await nav.getByRole('link').all()) await expect(link).toBeInViewport();
+    await nav.getByRole('link', { name: 'Settings' }).click();
+    await expect(tab.getByLabel('Display time zone')).toHaveValue('auto');
+    await expect(tab.getByText(/^Example: .* UTC$/)).toBeVisible();
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await page.getByLabel('Display time zone').selectOption('Asia/Tokyo');
+  for (const tab of [page, other]) {
+    await expect(tab.getByLabel('Display time zone')).toHaveValue('Asia/Tokyo');
+    await expect(tab.getByText(/^Example: .* GMT\+9$/)).toBeVisible();
+  }
+  await page.reload();
+  await expect(page.getByLabel('Display time zone')).toHaveValue('Asia/Tokyo');
+});
+
 test('a new app password survives another read of the same session and is gone once another tab signs out or in', async ({
   page,
   context,
