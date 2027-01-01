@@ -230,7 +230,16 @@ function signInErrorRedirect(code: SignInErrorCode, cookies: readonly string[]):
 /** A page load by a browser that shows HTML. Browsers without Fetch Metadata send no Sec-Fetch-Mode. */
 function isPageNavigation(headers: Headers): boolean {
   const mode = headers.get('sec-fetch-mode');
-  return (mode === null || mode === 'navigate') && (headers.get('accept') ?? '').toLowerCase().includes('text/html');
+  return (mode === null || mode === 'navigate') && acceptsHtml(headers.get('accept') ?? '');
+}
+
+/** Whether an Accept header lists `text/html` itself with a quality above zero. */
+function acceptsHtml(accept: string): boolean {
+  return accept.split(',').some((range) => {
+    const [type, ...params] = range.split(';').map((part) => part.trim().toLowerCase());
+    const quality = params.find((param) => param.startsWith('q='));
+    return type === 'text/html' && (quality === undefined || Number(quality.slice(2)) > 0);
+  });
 }
 
 /** The sign-in page's code for a refused callback. */

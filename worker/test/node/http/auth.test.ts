@@ -138,7 +138,7 @@ function rawGet(app: TestApp, path: string, headers: Record<string, string>): Pr
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('end', () => {
         const status = res.statusCode ?? 0;
-        resolve(read(new Response(status === 303 ? null : Buffer.concat(chunks), { status, headers: answer })));
+        resolve(read(new Response(Buffer.concat(chunks), { status, headers: answer })));
       });
       res.on('error', reject);
     }).on('error', reject);
@@ -1094,7 +1094,7 @@ describe('the auth routes', () => {
     ];
 
     for (const { page, json, prepare, restore } of refusals) {
-      for (const headers of [PAGE_LOAD, { accept: 'text/html' }]) {
+      for (const headers of [PAGE_LOAD, { accept: 'application/json, Text/HTML; level=1; q=0.1' }]) {
         const attempt = await prepare();
         const r = await w.callbackWith(headers, attempt.path, attempt.binding);
         restore?.();
@@ -1107,6 +1107,8 @@ describe('the auth routes', () => {
         {},
         { accept: 'application/json' },
         { ...PAGE_LOAD, 'sec-fetch-mode': 'cors' },
+        { accept: 'application/json, text/html;q=0' },
+        { accept: 'text/html-sandboxed' },
       ];
       for (const headers of clients) {
         const attempt = await prepare();
