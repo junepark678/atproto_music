@@ -72,11 +72,19 @@ export interface Connection {
   ended: boolean;
   flows: number;
   callbacks: number;
+  /** Sign-ins that stored a session in this connection. */
+  signIns: number;
   signOutPending: boolean;
 }
 export const oauthConnectionFlow = new AsyncLocalStorage<Connection>();
-/** True inside the library's callback, which deletes the previous session only to store the next one. */
-export const replacingSession = new AsyncLocalStorage<boolean>();
+/** The library's callback, which deletes the previous session only to store the next one. */
+export interface Replacement {
+  did: string;
+  /** The callback has the account's lock, and keeps it until it ends. */
+  locked: boolean;
+  ended: PromiseWithResolvers<void>;
+}
+export const replacingSession = new AsyncLocalStorage<Replacement>();
 
 /** Work that belongs to a connection may touch only its account, and nothing once the connection has ended. */
 export function outsideConnection(did: string): boolean {
@@ -370,7 +378,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
   current(did: string): Connection {
     let connection = this.connections.get(did);
     if (connection === undefined) {
-      connection = { did, ended: false, flows: 0, callbacks: 0, signOutPending: false };
+      connection = { did, ended: false, flows: 0, callbacks: 0, signIns: 0, signOutPending: false };
       this.connections.set(did, connection);
     }
     return connection;
@@ -543,17 +551,18 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
   /** Delete the session (held and stored); a callback's replacement is not journaled. */
   del(did: string): void {
     if (outsideConnection(did)) return;
-    this.bump(did);
-    this.held.delete(did);
+    const held = this.held.has(did);
     this.deps.db.tx(() => {
       const deleted = this.deps.db.all<{ one: number }>(
         'DELETE FROM oauth_sessions WHERE did = ? RETURNING 1 AS one',
         did,
       ).length;
-      if (deleted > 0 && replacingSession.getStore() !== true) {
+      if ((deleted > 0 || held) && replacingSession.getStore()?.did !== did) {
         this.deps.revocations.record({ kind: 'oauth_session', did });
       }
     });
+    this.bump(did);
+    this.held.delete(did);
   }
 
   /** Whether the DID has a session, held or stored. */

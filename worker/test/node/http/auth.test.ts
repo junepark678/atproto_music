@@ -1625,7 +1625,7 @@ describe('the auth routes', () => {
     const token = await w.signIn(alice);
     const csrf = await w.csrf(token);
     let guardedWrites = 0;
-    const connection = { did: ALICE, ended: false, flows: 0, callbacks: 0, signOutPending: false };
+    const connection = { did: ALICE, ended: false, flows: 0, callbacks: 0, signIns: 0, signOutPending: false };
     const writer = sessionWriter(
       {
         did: ALICE,
@@ -2150,15 +2150,15 @@ describe('the auth routes', () => {
     await expect(w.app.composed.app.auth.oauth.restore(BOB, false)).rejects.toThrow();
   });
 
-  /** Holds the callback's own identity check, the second fresh lookup of a sign-in; the OAuth library's passes. */
-  const holdIdentityCheck = (w: World, failure?: () => Error) => {
+  /** Holds the callback's own identity check, the second fresh lookup of a sign-in; the OAuth library's comes first. */
+  const holdIdentityCheck = (w: World, failure?: () => Error, nth = 2) => {
     const identity = w.app.composed.core.deps.identity;
     const resolveDid = identity.resolveDid.bind(identity);
     const reached = Promise.withResolvers<void>();
     const held = Promise.withResolvers<void>();
     let fresh = 0;
     identity.resolveDid = async (...args) => {
-      if (args[1]?.fresh !== true || ++fresh !== 2) return resolveDid(...args);
+      if (args[1]?.fresh !== true || ++fresh !== nth) return resolveDid(...args);
       reached.resolve();
       await held.promise;
       if (failure !== undefined) throw failure();
@@ -2270,6 +2270,69 @@ describe('the auth routes', () => {
     expect((await second).headers.get('location')).toBe('/');
     expect(grantOf(w, ALICE)).toMatchObject({ status: 'active', stored: [{}], live: 1 });
     expect(w.count('web_sessions')).toBe(webSessions + (c.location === '/' ? 2 : 1));
+  });
+
+  it.each([
+    { work: 'a token refresh', journal: [] },
+    { work: 'a sign-out', journal: ['web_session'] },
+  ])(
+    'disconnect_effect: $work that starts while a sign-in replaces the session leaves the new one alone',
+    async (c) => {
+      const w = await world();
+      const alice = await w.addUser(ALICE, 'alice');
+      const cookie = await w.signIn(alice);
+      const csrf = await w.csrf(cookie);
+      w.advance(3_700_000); // the access token has expired
+      const pending = await w.begin(alice.handle);
+      const callback = await w.browse(pending.authorizeUrl);
+      const revoke = holdAnswer(w, '/oauth/revoke');
+      const answer = w.callbackWith(PAGE_LOAD, callback, pending.binding);
+      await revoke.reached;
+      const { oauth } = w.app.composed.app.auth;
+      const headers = { cookie: `${SESSION_COOKIE}=${cookie}`, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': csrf };
+      const other =
+        c.work === 'a token refresh'
+          ? oauth.restore(ALICE).then((session) => session.did)
+          : w.app.fetch('/api/v1/auth/logout', { method: 'POST', headers }).then((r) => r.status);
+      // Time enough to finish, if it did not wait for the sign-in.
+      const waiting = new Promise((resolve) => setTimeout(() => resolve('waiting'), 250));
+      expect(await Promise.race([other, waiting])).toBe('waiting');
+      const check = holdIdentityCheck(w, undefined, 1); // the library's own lookup is over
+      revoke.release();
+      await check.reached;
+      // The sign-in still has its last check before it, and no web session yet.
+      expect(await other).toBe(c.work === 'a token refresh' ? ALICE : 204);
+      expect(grantOf(w, ALICE)).toMatchObject({ status: 'active', stored: [{}], live: 1 });
+      check.release();
+      expect((await answer).headers.get('location')).toBe('/');
+      expect(grantOf(w, ALICE)).toMatchObject({ status: 'active', stored: [{}], live: 1 });
+      expect(w.revocations.entries().map((entry) => entry.kind)).toEqual(c.journal);
+    },
+  );
+
+  it('disconnect_effect: the loss of a session that could not be written to the database is journaled', async () => {
+    let full = false;
+    const w = await world({
+      wrapDb: (db) => ({
+        one: (...args) => db.one(...args),
+        all: (...args) => db.all(...args),
+        tx: (fn) => db.tx(fn),
+        run: (sql, ...args) => {
+          if (full && sql.includes('INSERT INTO oauth_sessions')) throw new Error('disk full');
+          return db.run(sql, ...args);
+        },
+      }),
+    });
+    const alice = await w.addUser(ALICE, 'alice');
+    full = true;
+    await w.signIn(alice);
+    const { oauth } = w.app.composed.app.auth;
+    expect(oauth.degraded()).toBe(true);
+    expect(grantOf(w, ALICE)).toMatchObject({ status: 'active', stored: [], live: 1 });
+    await loseSession(w);
+    expect(oauth.degraded()).toBe(false);
+    expect(w.accountStatus(ALICE)).toBe('reauth_required');
+    expect(w.revocations.entries().map((entry) => entry.kind)).toEqual(['oauth_session']);
   });
 
   it('disconnect_effect: a sign-in that the policy refuses is refused as such when the timed check came first', async () => {
@@ -2925,7 +2988,7 @@ describe('the auth routes', () => {
 
   it('disconnect_effect: a 401 for the old grant does not block the work of a newer connection', async () => {
     const clock = fixedClock();
-    const connection = { did: ALICE, ended: false, flows: 0, callbacks: 0, signOutPending: false };
+    const connection = { did: ALICE, ended: false, flows: 0, callbacks: 0, signIns: 0, signOutPending: false };
     let connected = true;
     const writer = sessionWriter(
       {
@@ -2995,7 +3058,7 @@ describe('the auth routes', () => {
 
   it('a live writer that joins an ended refresh classifies the failure as transient', async () => {
     const w = await world();
-    const connection = { did: ALICE, ended: false, flows: 0, callbacks: 0, signOutPending: false };
+    const connection = { did: ALICE, ended: false, flows: 0, callbacks: 0, signIns: 0, signOutPending: false };
     const writer = sessionWriter(
       {
         did: ALICE,
