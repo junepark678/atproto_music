@@ -4,6 +4,9 @@ import { checkTag } from '../package-node-release';
 import type { CaseRecord } from '../report-tests';
 
 it('unrun_gate: every required recovery journey must be present and pass exactly once', () => {
+  expect(REQUIRED_RECOVERY_TARGETS).toContain(
+    'scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint',
+  );
   const passing = REQUIRED_RECOVERY_TARGETS.map(
     (target): CaseRecord => ({ target, result: 'passed', executed: 1, command: 'fixture', commit: 'test' }),
   );

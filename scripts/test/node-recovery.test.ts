@@ -14,8 +14,13 @@ import { fixtureKeys } from '@atmusic/atproto/test-support/keys';
 import { routerTransport } from '@atmusic/atproto/test-support/router-transport';
 import { type CommitResult, SignedRepo } from '@atmusic/atproto/test-support/signed-repo';
 import { fixedClock } from '@atmusic/core/test-support/clock';
+import { seededRandom } from '@atmusic/core/test-support/random';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { createBox } from '../../worker/src/crypto/box';
+import { parseSecrets } from '../../worker/src/node/secrets';
 import { testEnv, testSecretsDocument } from '../../worker/test/node/support/app';
+import { main as adminMain } from '../admin/atmusic-admin';
+import { main as restoreMain } from '../admin/restore';
 import { main as build } from '../build-server';
 import { runGuard as guard } from '../check-node-bundle';
 
@@ -80,6 +85,7 @@ async function world() {
   doh.setTxt('_atproto.bob.test', [`did=${BOB}`]);
   let authority = '';
   let proc: ChildProcess;
+  let adminSocket = '';
   let output = '';
   let exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   let requestId = 0;
@@ -174,6 +180,7 @@ async function world() {
       ),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
+    adminSocket = join(dir, 'run', 'atmusic', 'admin.sock');
     proc.stdout?.on('data', (b: Buffer) => {
       output += b.toString();
     });
@@ -307,6 +314,18 @@ async function world() {
   return {
     start,
     send,
+    dir,
+    adminSocket: () => adminSocket,
+    session: () => signed,
+    async sendAs(method: string, path: string, session: { token: string; csrf: string }) {
+      const previous = signed;
+      signed = session;
+      try {
+        return await send(method, path);
+      } finally {
+        signed = previous;
+      }
+    },
     signIn,
     advance,
     inspect,
@@ -1154,6 +1173,155 @@ it('packaged_follow_feed_recovery: second-PDS create, update and delete persist 
     expect((await w.send('GET', followingPath)).body).toEqual(afterDelete.following);
     expect((await w.inspect()).scrobbles?.some((row) => row.uri === uri)).toBe(false);
     expect(await w.bobRepo.list(SCROBBLE)).toEqual([]);
+
+    // Disconnect with one accepted, never-sent operation. Local credentials and
+    // the queued operation disappear, while the already-published repository
+    // remains intact on the PDS.
+    const queued = await w.send(
+      'POST',
+      '/api/v1/scrobbles',
+      { artist: 'Disconnect Artist', track: 'Never Sent', listenedAt },
+      'disconnect-never-sent',
+    );
+    expect(queued.status).toBe(202);
+    const queuedId = queued.body.operation.id as string;
+    const pdsBeforeDisconnect = await w.repo.list(SCROBBLE);
+    const disconnected = await w.send('DELETE', '/api/v1/account/connection');
+    expect(disconnected.status).toBe(204);
+    expect((await w.send('GET', '/api/v1/auth/session')).status).toBe(401);
+    expect((await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`)).status).toBe(200);
+    const afterDisconnect = await w.inspect();
+    expect(afterDisconnect.operations?.find((row) => row.id === queuedId)?.state).toBe('cancelled');
+    expect(afterDisconnect.accounts?.find((row) => row.did === ALICE)?.oauth_status).toBe('signed_out');
+    expect(afterDisconnect.oauth_sessions?.some((row) => row.did === ALICE)).toBe(false);
+    expect(await w.repo.list(SCROBBLE)).toEqual(pdsBeforeDisconnect);
+    expect(await w.stop('SIGTERM')).toEqual({ code: 0, signal: null });
+  } finally {
+    await w.close();
+  }
+}, 120_000);
+
+it('packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint', async () => {
+  clock.set(new Date(NOW).toISOString());
+  const w = await world();
+  const adminOutput: string[] = [];
+  const restoreOutput: string[] = [];
+  const restoreErrors: string[] = [];
+  const systemctlCalls: string[] = [];
+  try {
+    await w.start();
+    await w.signIn();
+    await w.until((s) => s.ingest_checkpoint?.[0]?.connected === 1);
+    expect((await w.send('POST', '/api/v1/notify', { did: BOB })).status).toBe(202);
+    await w.until((s) => s.users?.some((row) => row.did === BOB && row.indexing_state === 'current') === true);
+    const remoteInput = {
+      $type: SCROBBLE,
+      artist: 'Restore External Artist',
+      track: 'Retained Index Row',
+      listenedAt: new Date(NOW - 120_000).toISOString(),
+      createdAt: new Date(NOW - 120_000).toISOString(),
+    };
+    const external = await w.externalCreateRecord('restoreexternal1', remoteInput);
+    expect(external.status).toBe(200);
+    const externalCommit = w.commits.at(-1);
+    if (!externalCommit) throw new Error('missing restore fixture commit');
+    expect(await w.command<JetstreamEvent[]>('events', { commits: [externalCommit] })).toHaveLength(1);
+    await w.until((s) => s.scrobbles?.some((row) => row.uri === external.body.uri) === true);
+
+    const submit = async (track: string, key: string) => {
+      const response = await w.send(
+        'POST',
+        '/api/v1/scrobbles',
+        { artist: 'Restore Artist', track, listenedAt: new Date(NOW - 60_000).toISOString() },
+        key,
+      );
+      expect(response.status).toBe(202);
+      const id = response.body.operation.id as string;
+      await w.until((s) => s.operations?.some((row) => row.id === id && row.state === 'succeeded') === true);
+      return id;
+    };
+    const firstId = await submit('Before Backup', 'restore-before-backup');
+    const checkpointBeforeBackup = (await w.inspect()).ingest_checkpoint?.[0]?.cursor;
+    const backupCode = await adminMain(['--socket', w.adminSocket(), 'backup'], {
+      env: { ATMUSIC_ADMIN_SOCKET: w.adminSocket() },
+      out: (value) => adminOutput.push(value),
+      err: (value) => adminOutput.push(value),
+    });
+    expect(backupCode, adminOutput.join('')).toBe(0);
+    const backup = JSON.parse(adminOutput.join('')) as { status: string; path: string };
+    expect(backup.status).toBe('ok');
+    expect(backup.path).toMatch(/\.db$/);
+
+    const revokedSession = w.session();
+    if (!revokedSession) throw new Error('missing pre-backup web session');
+    expect((await w.send('POST', '/api/v1/auth/logout')).status).toBe(204);
+    await w.signIn();
+    const secondId = await submit('After Backup', 'restore-after-backup');
+    const remoteBeforeRestore = await w.repo.list(SCROBBLE);
+    expect(remoteBeforeRestore).toHaveLength(2);
+    expect(remoteBeforeRestore.map((row) => (row.value as { track: string }).track)).toEqual([
+      'Before Backup',
+      'After Backup',
+    ]);
+    expect((await w.inspect()).operations?.find((row) => row.id === secondId)?.state).toBe('succeeded');
+    expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
+
+    const env = testEnv(w.dir);
+    const restoreCode = await restoreMain(
+      [
+        '--db',
+        join(w.dir, 'state', 'atmusic.db'),
+        '--state-dir',
+        join(w.dir, 'state'),
+        '--secrets',
+        join(w.dir, 'secrets.json'),
+        '--no-ready-check',
+        backup.path,
+      ],
+      {
+        env: { ...env, HOME: join(w.dir, 'home') },
+        out: (value) => restoreOutput.push(value),
+        err: (value) => restoreErrors.push(value),
+        systemctl: async (args) => {
+          systemctlCalls.push(args.join(' '));
+          return {
+            code: args[0] === 'is-active' ? 3 : 0,
+            stdout: args[0] === 'is-active' ? 'inactive\ninactive\n' : '',
+            stderr: '',
+          };
+        },
+        onStep: () => undefined,
+      },
+    );
+    expect(restoreCode, `${restoreOutput.join('')}\n${restoreErrors.join('')}`).toBe(0);
+    expect(systemctlCalls).toEqual([
+      'stop atmusic.socket atmusic.service',
+      'is-active atmusic.socket atmusic.service',
+      'start atmusic.socket atmusic.service',
+    ]);
+
+    await w.start();
+    expect((await w.send('GET', '/api/v1/auth/session')).status).toBe(200);
+    expect((await w.sendAs('GET', '/api/v1/auth/session', revokedSession)).status).toBe(401);
+    expect(await w.repo.list(SCROBBLE)).toEqual(remoteBeforeRestore);
+    const restored = await w.inspect();
+    expect(restored.operations?.find((row) => row.id === firstId)?.state).toBe('succeeded');
+    expect(restored.operations?.find((row) => row.id === secondId)?.state).toBe('succeeded');
+    const oauth = restored.oauth_sessions?.find((row) => row.did === ALICE);
+    expect(oauth).toBeTruthy();
+    const box = createBox(parseSecrets(testSecretsDocument()).encryptionKeys, seededRandom(0x108));
+    const tokenSet = JSON.parse(
+      box.openText('oauth-session', Buffer.from(oauth?.ciphertext_hex as string, 'hex'), ALICE),
+    );
+    expect(tokenSet.tokenSet.sub).toBe(ALICE);
+    expect(restored.scrobbles).toMatchObject([{ uri: external.body.uri, did: BOB, track: 'Retained Index Row' }]);
+    expect((await w.send('GET', `/api/v1/users/${BOB}/scrobbles?limit=10`)).body.items).toHaveLength(1);
+    expect((await w.send('GET', '/api/v1/feed?scope=global')).body.items).toHaveLength(1);
+    expect((await w.send('GET', `/api/v1/users/${BOB}/stats`)).body.totalScrobbles).toBe(1);
+    expect(restored.ingest_checkpoint?.[0]?.cursor).toBe(checkpointBeforeBackup);
+    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.createRecord', status: 200 })).toBe(2);
+    expect(w.as.revocations).toHaveLength(1);
+    expect(restoreOutput.join('')).toContain('atmusic restore:');
     expect(await w.stop('SIGTERM')).toEqual({ code: 0, signal: null });
   } finally {
     await w.close();

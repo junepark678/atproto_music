@@ -1231,7 +1231,11 @@
     },
     {
       "case": "M6.3.1/restore_state",
-      "target": "scripts/test/restore.test.ts › a restored database whose OAuth sessions and linked credentials open with the configured keys reports ready"
+      "target": "scripts/test/restore.test.ts › a restored database whose OAuth sessions and linked credentials open with the configured keys reports ready",
+      "also": [
+        "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint"
+      ],
+      "note": "The restore unit test proves encrypted session opening; the built guarded child process adds the online-backup, process-kill and actual restore-CLI path."
     },
     {
       "case": "M6.3.1/wrong_key",
@@ -1295,11 +1299,12 @@
     },
     {
       "case": "M6.4.2/packaged_recovery",
-      "target": "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume",
+      "target": "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint",
       "also": [
-        "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database"
+        "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database",
+        "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume"
       ],
-      "note": "Additional current-Node SIGKILL subprocess coverage, with shared production-input guard. Full packaged backup restore/installer acceptance is not established by this target."
+      "note": "The guarded e2e.mjs child runs against deterministic OAuth/PDS fixtures; the journey takes an online backup through the child’s admin socket, SIGKILLs it, invokes scripts/admin/restore.ts with controlled systemd, then restarts the child and verifies exact remote, restored-index, operation, revocation and checkpoint outcomes."
     },
     {
       "case": "M6.4.2/unrun_gate",
