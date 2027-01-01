@@ -47,6 +47,9 @@ async function open(session: Session = SESSION) {
     removal: async (): Promise<Response | undefined> => undefined,
     /** The CSRF token of every removal that was sent. */
     removals: [] as (string | null)[],
+    /** The answer to what the index does with the account; null answers 503. */
+    indexing: 'current' as 'current' | 'recovering' | 'suppressed' | null,
+    statusReads: [] as string[],
     polls: 0,
   };
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
@@ -56,6 +59,13 @@ async function open(session: Session = SESSION) {
       return Response.json({ ...META, capabilities: [...META.capabilities, 'publication'] });
     if (pathname === '/api/v1/auth/session')
       return sender === null ? new Response(null, { status: 401 }) : Response.json(sender);
+    if (pathname === '/api/v1/records/status') {
+      const uri = new URL(String(input), 'https://music.test').searchParams.get('uri')!;
+      server.statusReads.push(uri);
+      if (server.indexing === null) return refusal(503, 'unavailable');
+      const indexing = { state: server.indexing, caughtUp: false, lastIndexedAt: null, lagSeconds: null };
+      return Response.json({ uri, state: 'unknown', indexing });
+    }
     if (pathname === '/api/v1/feed') return Response.json({ ...example<object>('scrobble-page'), items: [] });
     if (pathname === CONNECTION) {
       const token = new Headers(init.headers).get('X-CSRF-Token');
@@ -157,7 +167,7 @@ it('removes access once however often it is confirmed, drops what the tab kept f
   expect(copy).toContain('unfinished import stays stored here and can also continue then');
   expect(copy).toContain('remain in your repository as public records, and this site keeps showing them');
   expect(copy).toContain('provider may still list this app');
-  expect(copy).toContain('wait until your public profile says “Profile not found”. An empty profile is not enough');
+  expect(copy).toContain('cancel and stop indexing first, because removing access signs you out');
   expect(copy).toContain('download it first. This only works while indexing is on');
   expect(copy).not.toContain('did:');
   expect(h.confirmation()!.querySelector('a.export-link')?.getAttribute('href')).toContain(`/users/${DID}/export`);
@@ -197,6 +207,36 @@ it('removes access once however often it is confirmed, drops what the tab kept f
   (link('Feed') as HTMLElement).click();
   await vi.waitFor(() => expect(h.root.querySelector('h1')?.textContent).toBe('Feed'));
   expect(h.text()).not.toContain(REMOVED);
+});
+
+it('says that the site no longer shows the account only when the server has just said so', async () => {
+  const h = await open();
+  const HIDDEN = 'This site does not show them, because indexing is turned off';
+  const SHOWN = 'this site keeps showing them unless you have stopped indexing';
+  const reopen = async () => {
+    h.button('Cancel')!.click();
+    await vi.waitFor(() => expect(h.confirmation()).toBeNull());
+    const reads = h.server.statusReads.length;
+    await h.ask();
+    await vi.waitFor(() => expect(h.server.statusReads.length).toBeGreaterThan(reads));
+    await settle();
+    return h.confirmation()!.textContent!;
+  };
+  await h.ask();
+  // An account whose first snapshot is still out has no profile yet, and is not hidden.
+  h.server.indexing = 'recovering';
+  expect(await reopen()).toContain(SHOWN);
+  h.server.indexing = 'suppressed';
+  const hidden = await reopen();
+  expect(hidden).toContain(HIDDEN);
+  expect(hidden).not.toContain(SHOWN);
+  for (const answer of [null, 'current'] as const) {
+    h.server.indexing = answer;
+    const shown = await reopen();
+    expect(shown).toContain(SHOWN);
+    expect(shown).not.toContain(HIDDEN);
+  }
+  expect(new Set(h.server.statusReads)).toEqual(new Set([`at://${DID}/com.example.atmusic.settings/self`]));
 });
 
 it('moves the focus to the question, and back to the button on cancel, which sends nothing', async () => {
