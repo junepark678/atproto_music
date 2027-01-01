@@ -50,8 +50,9 @@ it('the built SPA never uses local storage, takes no build-time value and contai
   expect(bundle).not.toContain('localStorage');
   // The ways Vite can copy a value of the build machine into the app.
   expect(source + build).not.toMatch(/import\.meta\.env|process\.env|loadEnv|%VITE_|\bdefine:/);
-  // Last.fm API keys and shared secrets are 32 hex digits; our own keys are longer.
+  // Last.fm API keys and shared secrets are 32 hex digits, our own keys are longer and ListenBrainz tokens are UUIDs.
   expect(bundle).not.toMatch(/\b[0-9a-f]{32,}\b/i);
+  expect(bundle).not.toMatch(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i);
   // XML namespaces, links to MusicBrainz pages and a library's error text. The app can't call another
   // origin anyway: `connect-src 'self'` (scripts/test/gen-config.test.ts).
   const known = ['http://www.w3.org', 'https://github.com', 'https://musicbrainz.org'];
