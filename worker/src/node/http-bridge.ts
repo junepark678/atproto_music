@@ -68,6 +68,10 @@ import type { AddressInfo } from 'node:net';
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
 import { errorResponse, toErrorResponse } from '../http/error';
 import { newRequestId } from '../http/request-id';
+import { lastfmResponse } from '../lastfm/encode';
+import { LastfmError } from '../lastfm/errors';
+import { formatWithoutBody } from '../lastfm/params';
+import { LB_INTERNAL_ERROR_MESSAGE, LB_UNAVAILABLE_MESSAGE, lbError, withLbCors } from '../listenbrainz/errors';
 import { formatIp, parseIp } from './client-ip';
 
 export const KEEP_ALIVE_TIMEOUT_MS = 100_000;
@@ -78,6 +82,8 @@ export const REQUEST_TIMEOUT_MS = 600_000;
 export const DEFAULT_LISTEN = '127.2.0.1:8888';
 /** The first inherited socket of systemd socket activation (sd_listen_fds). */
 export const SD_LISTEN_FDS_START = 3;
+export const MAX_PENDING_WRITES = 1_024;
+export const MAX_PENDING_WRITES_PER_CLIENT = 128;
 
 /** Body caps of ADR 0005 §3.6, in bytes. */
 export const BODY_CAPS = {
@@ -164,10 +170,7 @@ export function listenBrainzTooLarge(status: 400 | 413, message: string): BodyPo
 
 /** A Last.fm-shaped error 6 with HTTP 413, JSON or XML as §7.1 picks from the query and Accept. */
 export function lastfmTooLarge({ requestId, url, headers }: TooLargeContext): Response {
-  const json =
-    url.searchParams.get('format') === 'json' ||
-    (headers.get('accept') ?? '').toLowerCase().includes('application/json');
-  if (json) {
+  if (formatWithoutBody(url, headers) === 'json') {
     return new Response(JSON.stringify({ error: 6, message: LASTFM_BODY_TOO_LARGE }), {
       status: 413,
       headers: withHeaders(noStore('application/json; charset=utf-8', requestId), LASTFM_TOO_LARGE_CORS_HEADERS),
@@ -322,6 +325,10 @@ export interface BridgeOptions {
   caps?: (pathname: string, method: string) => BodyPolicy;
   /** Request ids of the bridge's own error answers; cryptoRandom in production. */
   random?: Random;
+  /** Whom a pending write counts against (MAX_PENDING_WRITES_PER_CLIENT); without it only the total is limited. */
+  writeClient?: (request: Request, peer: string | undefined) => string;
+  /** Logs an admission-key failure using the composed route's safe request fields. */
+  onWriteClientError?: (request: Request, requestId: string, error: unknown) => void;
 }
 
 export interface BridgeServer {
@@ -332,6 +339,69 @@ export interface BridgeServer {
   start(): Promise<BoundAddress>;
   /** Stops accepting, aborts in-flight handlers, and closes every connection. */
   close(): Promise<void>;
+}
+
+class WriteAdmission {
+  #pending = 0;
+  #byClient = new Map<string, number>();
+
+  acquire(client: string | null): (() => void) | null {
+    if (this.#pending >= MAX_PENDING_WRITES) return null;
+    const clientPending = client === null ? 0 : (this.#byClient.get(client) ?? 0);
+    if (clientPending >= MAX_PENDING_WRITES_PER_CLIENT) return null;
+    this.#pending++;
+    if (client !== null) this.#byClient.set(client, clientPending + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#pending--;
+      if (client !== null) {
+        const remaining = (this.#byClient.get(client) ?? 1) - 1;
+        if (remaining === 0) this.#byClient.delete(client);
+        else this.#byClient.set(client, remaining);
+      }
+    };
+  }
+}
+
+function isWriteRequest(pathname: string, method: string): boolean {
+  const verb = method.toUpperCase();
+  if (pathname.startsWith('/api/v1/')) return !['GET', 'HEAD', 'OPTIONS'].includes(verb);
+  if ((pathname === '/2.0' || pathname === '/2.0/') && verb === 'POST') return true;
+  return pathname.startsWith('/1/') && verb === 'POST';
+}
+
+function overloadedResponse(url: URL, headers: Headers, requestId: string): Response {
+  const pathname = url.pathname;
+  if (pathname.startsWith('/2.0')) {
+    const response = lastfmResponse(new LastfmError(16), formatWithoutBody(url, headers));
+    response.headers.set('retry-after', '1');
+    response.headers.set('x-request-id', requestId);
+    response.headers.set('access-control-allow-origin', '*');
+    return response;
+  }
+  if (pathname.startsWith('/1/')) {
+    return withLbCors(lbError(503, LB_UNAVAILABLE_MESSAGE, { 'retry-after': '1', 'x-request-id': requestId }));
+  }
+  return errorResponse('service_busy', 503, requestId, undefined, {
+    headers: { 'retry-after': '1', 'x-request-id': requestId },
+  });
+}
+
+function internalFailureResponse(url: URL, headers: Headers, requestId: string): Response {
+  if (url.pathname.startsWith('/2.0')) {
+    const response = lastfmResponse(new LastfmError(8), formatWithoutBody(url, headers));
+    response.headers.set('x-request-id', requestId);
+    response.headers.set('access-control-allow-origin', '*');
+    return response;
+  }
+  if (url.pathname.startsWith('/1/')) {
+    return lbError(500, LB_INTERNAL_ERROR_MESSAGE, { 'x-request-id': requestId });
+  }
+  const response = errorResponse('internal_error', undefined, requestId);
+  response.headers.set('x-request-id', requestId);
+  return response;
 }
 
 class BodyTooLargeError extends Error {
@@ -360,6 +430,7 @@ export function createServer(options: BridgeOptions): BridgeServer {
   const caps = options.caps ?? bodyPolicyFor;
   const random = options.random ?? cryptoRandom;
   const inFlight = new Set<AbortController>();
+  const admission = new WriteAdmission();
   let bound: BoundAddress | null = null;
 
   const server = http.createServer({
@@ -386,12 +457,56 @@ export function createServer(options: BridgeOptions): BridgeServer {
   });
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let release: (() => void) | null = null;
+    let handlerSettled = false;
+    let responseSettled = false;
+    const releaseWhenSettled = (): void => {
+      if (!handlerSettled || !responseSettled) return;
+      release?.();
+      release = null;
+      res.off('finish', onResponseSettled);
+      res.off('close', onResponseSettled);
+    };
+    const onResponseSettled = (): void => {
+      responseSettled = true;
+      releaseWhenSettled();
+    };
+    try {
+      await handleRequest(
+        req,
+        res,
+        (value) => {
+          release = value;
+          if (value === null) return;
+          res.once('finish', onResponseSettled);
+          res.once('close', onResponseSettled);
+          if (res.writableFinished || res.destroyed) onResponseSettled();
+        },
+        () => {
+          handlerSettled = true;
+          releaseWhenSettled();
+        },
+      );
+    } finally {
+      handlerSettled = true;
+      releaseWhenSettled();
+    }
+  }
+
+  async function handleRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    setRelease: (release: (() => void) | null) => void,
+    markHandlerSettled: () => void,
+  ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
     const controller = new AbortController();
     inFlight.add(controller);
     let answered = false;
+    let answerPromise: Promise<void> | null = null;
     res.on('close', () => {
       inFlight.delete(controller);
+      // The admission slot remains occupied until the handler and response writer settle.
       if (!res.writableFinished && !controller.signal.aborted) {
         controller.abort(new DOMException('The client disconnected.', 'AbortError'));
       }
@@ -399,11 +514,13 @@ export function createServer(options: BridgeOptions): BridgeServer {
 
     const answer = async (response: Response): Promise<void> => {
       if (answered) {
-        await response.body?.cancel().catch(() => undefined);
+        cancelWithoutWaiting(response.body === null ? null : () => response.body!.cancel());
+        await answerPromise;
         return;
       }
       answered = true;
-      await writeResponse(req, res, method, response);
+      answerPromise = writeResponse(req, res, method, response);
+      await answerPromise;
     };
     const bridgeError = (code: Parameters<typeof errorResponse>[0], status: number): Response => {
       const requestId = newRequestId(random);
@@ -450,27 +567,31 @@ export function createServer(options: BridgeOptions): BridgeServer {
 
     const headers = inboundHeaders(req);
     const policy = caps(url.pathname, method);
-    const cap = policy.limit;
-    const requestUrl = url;
-    const tooLarge = (): Response => policy.tooLarge({ requestId: newRequestId(random), url: requestUrl, headers });
     const declared = req.headers['content-length'];
-    if (policy.precheckDeclared && declared !== undefined && /^[0-9]+$/.test(declared) && Number(declared) > cap) {
-      await answer(tooLarge());
+    if (
+      policy.precheckDeclared &&
+      declared !== undefined &&
+      /^[0-9]+$/.test(declared) &&
+      Number(declared) > policy.limit
+    ) {
+      await answer(policy.tooLarge({ requestId: newRequestId(random), url, headers }));
       return;
     }
-
-    const overflow = () => {
-      if (!controller.signal.aborted) controller.abort(new BodyTooLargeError(`body exceeds ${cap} bytes`));
-      void answer(tooLarge());
-    };
     const hasBody = method !== 'GET' && method !== 'HEAD';
+    const tooLarge = (): Response => policy.tooLarge({ requestId: newRequestId(random), url, headers });
     const init: RequestInit & { duplex?: 'half' } = { method, headers, signal: controller.signal };
     const counter = { bytes: 0 };
     if (hasBody) {
-      init.body = bodyStream(req, cap, counter, overflow);
+      init.body = bodyStream(req, policy.limit, counter, () => {
+        if (!controller.signal.aborted) controller.abort(new BodyTooLargeError(`body exceeds ${policy.limit} bytes`));
+        try {
+          void answer(tooLarge()).catch(() => res.destroy());
+        } catch {
+          res.destroy();
+        }
+      });
       init.duplex = 'half';
     }
-
     let request: Request;
     try {
       request = new Request(url.href, init);
@@ -478,8 +599,31 @@ export function createServer(options: BridgeOptions): BridgeServer {
       await answer(bridgeError('bad_request', 400));
       return;
     }
-
-    let response: Response;
+    if (isWriteRequest(url.pathname, method)) {
+      let client: string | null;
+      try {
+        client = options.writeClient?.(request, req.socket.remoteAddress) ?? null;
+      } catch (error) {
+        const requestId = newRequestId(random);
+        try {
+          options.onWriteClientError?.(request, requestId, error);
+        } catch {
+          // A broken log sink never changes the controlled error answer.
+        }
+        const response = internalFailureResponse(url, headers, requestId);
+        await answer(response);
+        return;
+      }
+      const release = admission.acquire(client);
+      setRelease(release);
+      if (release === null) {
+        await answer(overloadedResponse(url, headers, newRequestId(random)));
+        return;
+      }
+    }
+    let response: Response | undefined;
+    let handlerError: unknown;
+    let handlerFailed = false;
     try {
       response = await options.handler(request, {
         peer: req.socket.remoteAddress,
@@ -488,8 +632,12 @@ export function createServer(options: BridgeOptions): BridgeServer {
         bodyBytesRead: () => counter.bytes,
       });
     } catch (error) {
-      response = toErrorResponse(error, newRequestId(random));
+      handlerFailed = true;
+      handlerError = error;
+    } finally {
+      markHandlerSettled();
     }
+    if (handlerFailed) response = toErrorResponse(handlerError, newRequestId(random));
     if (!(response instanceof Response))
       response = toErrorResponse(new TypeError('handler result'), newRequestId(random));
     await answer(response);
@@ -617,14 +765,24 @@ function bodyStream(
 
 const NO_BODY_STATUS = new Set([101, 204, 205, 304]);
 
+function cancelWithoutWaiting(cancel: (() => Promise<unknown>) | null): void {
+  if (cancel === null) return;
+  try {
+    void cancel().catch(() => undefined);
+  } catch {
+    // Cancellation must not hold up the HTTP response or its admission slot.
+  }
+}
+
 async function writeResponse(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   method: string,
   response: Response,
 ): Promise<void> {
+  const body = response.body;
   if (res.destroyed || res.headersSent) {
-    await response.body?.cancel().catch(() => undefined);
+    cancelWithoutWaiting(body === null ? null : () => body.cancel());
     return;
   }
   res.statusCode = response.status;
@@ -638,9 +796,8 @@ async function writeResponse(
   // Unread request bytes must never be parsed as the next request.
   if (!req.complete) res.setHeader('connection', 'close');
 
-  const body = response.body;
   if (body === null || method === 'HEAD' || NO_BODY_STATUS.has(response.status)) {
-    await body?.cancel().catch(() => undefined);
+    cancelWithoutWaiting(body === null ? null : () => body.cancel());
     res.end();
     return;
   }
@@ -650,14 +807,14 @@ async function writeResponse(
     for (;;) {
       const next = await Promise.race([reader.read(), closed]);
       if (next === 'closed') {
-        await reader.cancel().catch(() => undefined);
+        cancelWithoutWaiting(() => reader.cancel());
         return;
       }
       if (next.done) break;
       if (!res.write(next.value)) {
         const drained = await Promise.race([once(res, 'drain').then(() => 'drained' as const), closed]);
         if (drained === 'closed') {
-          await reader.cancel().catch(() => undefined);
+          cancelWithoutWaiting(() => reader.cancel());
           return;
         }
       }
@@ -666,7 +823,7 @@ async function writeResponse(
   } catch {
     // The handler's body stream failed mid-response: the status is already
     // sent, so the only honest signal left is an aborted connection.
-    await reader.cancel().catch(() => undefined);
+    cancelWithoutWaiting(() => reader.cancel());
     res.destroy();
   }
 }

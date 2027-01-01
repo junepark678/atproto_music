@@ -43,7 +43,7 @@ RecordStatus = {uri: ListenUri, state: "indexed"|"pending"|"absent"|"excluded"|"
 
 Lists use default `limit=20`, maximum 100 and `cursor`. Statistics top lists use default `limit=10`, maximum 100, without cursor. `limit=0`, negative, noninteger or above maximum returns 422; do not silently clamp.
 
-No v1.1 read route reads a session, cookie, CSRF token or Origin header, so no v1.1 read route returns 401 or 403. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16); public v1.1 read responses are byte-identical with and without a session cookie.
+No v1.1 public resource payload depends on the session cookie, CSRF token or Origin header. For these routes the Node host looks up the session only to choose the rate-limit budget, and a successful payload is byte-identical with or without a session cookie. A v1.2 route can use an optional session where its row says so: an owner also sees their own private now-playing row. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16).
 
 ## Endpoints and outcomes
 
@@ -65,7 +65,7 @@ No v1.1 read route reads a session, cookie, CSRF token or Origin header, so no v
 | GET `/api/v1/users/{did}/following` | `limit`, `cursor` | 200 Page<Follow> |
 | GET `/api/v1/users/{did}/followers` | `limit`, `cursor` | 200 Page<Follow> |
 | GET `/api/v1/users/{did}/export` | DID | 200 `{schemaVersion:1,did:DID,exportedAt:timestamp,indexing:Indexing,scrobbles:Scrobble[],follows:Follow[]}`, attachment `music-export.json`, `Cache-Control: no-store`; unknown/inactive 404 (A9, N3) |
-| POST `/api/v1/notify` | NotifyInput, at most 2 KiB | 202 NotifyAccepted; malformed JSON 400, body over 2 KiB 413, unknown field or invalid/unconfigured URI or DID 422, rate limited 429 with `Retry-After`, new-DID admission exhausted 503 `queue_full` (N1) |
+| POST `/api/v1/notify` | NotifyInput, at most 2 KiB | 202 NotifyAccepted; malformed JSON 400, body over 2 KiB 413, unknown field or invalid/unconfigured URI or DID 422, rate limited 429 with `Retry-After`, storage not ready 503 `not_ready`, new-DID admission exhausted 503 `queue_full`, or bridge admission full 503 `service_busy` with `Retry-After` (N1) |
 | GET `/api/v1/records/status` | `uri` | 200 RecordStatus, `Cache-Control: no-store`; invalid URI 422 (N2) |
 
 Disconnect retains only the minimal DID suppression marker needed to prevent automatic reingestion; it does not claim erasure from the external PDS or other services. Export contains the owner's indexed public records and snapshot indexing metadata, with no credentials. See [account control limits](../account-controls.md).
@@ -73,6 +73,10 @@ Disconnect retains only the minimal DID suppression marker needed to prevent aut
 Disconnect (A10): the owner writes the repo-signed `<prefix>.settings/self` record ([`lexicons/settings.json`](../../lexicons/settings.json)) with `indexing: "disabled"` and sends notify. Once that record's proof verifies, one transaction deletes the DID's local data and keeps only the suppression marker; only `<prefix>.settings` hints are processed for a suppressed DID. Deleting the record, or `indexing: "enabled"` at a newer revision, lifts the suppression and admits a fresh verified snapshot. The opt-out record is public.
 
 Notify (N1) is an untrusted hint: it can only make the AppView check public signed truth and cannot inject data. `{uri}` must name a record in a configured collection; `{did}` admits an unknown DID, or schedules a snapshot when the last one is over 24 hours old. Limits are 60 requests per minute per client IP (`CF-Connecting-IP`) and 600 per hour per DID; new DIDs enter only through admission (50 per hour, at most 1,024 pending snapshot jobs). A suppressed DID's non-settings hints are accepted with 202 and ignored.
+
+On the Node host, application writes have a process-wide limit of 1,024 unacknowledged HTTP requests. A further write gets 503 `service_busy` with `Retry-After: 1` before its body is consumed or its handler runs. One client can hold at most 128 of them: the signed-in account on `/api/v1/`, otherwise the client IP (the Last.fm and ListenBrainz routes do not read the session cookie). The slot is held through response `finish` or terminal `close` and released after the handler settles. Notify can answer 503 `queue_full` when new-DID admission is full; the bridge can answer 503 `service_busy` when write admission is full, including on `POST /api/v1/auth/start`.
+
+Application mutations that pass the session and CSRF/Origin checks are limited to 60 per fixed minute per authenticated DID across sessions; a refused session or CSRF check does not consume that budget. Each session mutation can answer 429 `rate_limited` with `Retry-After` before body parsing, session renewal or mutation. Public `/api/v1` reads, including cover art, are limited to 120 per fixed minute per trusted client IP when no valid session is present (IPv6 keys use /64); these 429 answers also include `Retry-After`. It is the public resource payload and authorization that do not depend on cookies; the Node host checks a session only to choose the signed-in or anonymous budget. Retry-After is the whole seconds to the next minute boundary. Counters are process-local, expire after a minute idle and retain at most 10,000 keys per counter, evicting the least recently touched key at capacity. Health, OAuth, static assets, Last.fm, ListenBrainz, notify, sign-in start and the admin socket keep their own limits.
 
 `/api/v1/meta` includes the full frozen shape and advertises only initialized capabilities. Empty global indexing begins as recovering, not a fabricated current state. Unknown collection owner DIDs do not cause unbounded implicit network fetching.
 
@@ -141,12 +145,12 @@ The existing [`link.json`](../../api/examples/v1.2/link.json) fixture shows a cu
 | Route | Auth | Request | Success payload / status |
 | --- | --- | --- | --- |
 | GET `/oauth/jwks.json` | none | none | 200 `{keys: [{kty:"EC", crv:"P-256", x, y, kid, alg:"ES256", use:"sig"}]}`, never `d` (§5.4) |
-| POST `/api/v1/auth/start` | Origin only | `{handle}` | 200 `{authorizeUrl}` and the `__Host-atmusic_oauth` cookie; 403 `csrf_failed` or `signin_not_allowed`, 422 `fields.handle`, 429 (10/min per IP), 502 `oauth_upstream` |
+| POST `/api/v1/auth/start` | Origin only | `{handle}` | 200 `{authorizeUrl}` and the `__Host-atmusic_oauth` cookie; 403 `csrf_failed` or `signin_not_allowed`, 422 `fields.handle`, 429 (10/min per IP), 502 `oauth_upstream`, 503 `service_busy` with `Retry-After` |
 | GET `/oauth/callback` | `__Host-atmusic_oauth` | `state`, `code`, `iss` or `error` | 303 to `/` with the session cookie, or to `/signin?error=denied` or `provider` after an AS error; 403 `oauth_binding_mismatch` or `signin_not_allowed`, 502 `oauth_upstream`, which a page navigation accepting `text/html` gets as 303 to `/signin?error=expired`, `mismatch`, `not_allowed` or `provider` |
 | GET `/api/v1/auth/session` | session | none | 200 Session; 401 |
 | POST `/api/v1/auth/logout` | session + CSRF | `{everywhere?}` | 204 |
 | DELETE `/api/v1/account/connection` | session + CSRF | none | 204: OAuth session deleted locally, every web session, protocol credential and link deleted, pending sign-in states removed, unsent operations cancelled; upstream revocation is attempted after the response |
-| POST `/api/v1/scrobbles` | session + CSRF | ScrobbleInput, `Idempotency-Key` | 202 Accepted; 400 `idempotency_key_required` or `invalid_idempotency_key`, 409 `idempotency_conflict`, 429 `rate_limited` with `Retry-After` over the daily listen cap (nothing written, key unbound), 503 `publication_disabled` |
+| POST `/api/v1/scrobbles` | session + CSRF | ScrobbleInput, `Idempotency-Key` | 202 Accepted; 400 `idempotency_key_required` or `invalid_idempotency_key`, 409 `idempotency_conflict`, 429 `rate_limited` with `Retry-After` for either the 60 mutations per minute session budget or the daily listen cap (nothing written, key unbound on the daily cap), 503 `publication_disabled` or bridge `service_busy` with `Retry-After` |
 | DELETE `/api/v1/scrobbles/{id}` | session + CSRF | URL-encoded AT URI | 202 Accepted; another DID's record 404 |
 | PUT `/api/v1/follows/{did}` | session + CSRF | DID | 202 Accepted |
 | DELETE `/api/v1/follows/{did}` | session + CSRF | DID | 202 Accepted |
