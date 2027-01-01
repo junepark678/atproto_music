@@ -25,6 +25,15 @@ test('creating an app password, linking ListenBrainz with a fake token, and star
   await page.getByLabel('ListenBrainz user token').fill(E2E_LISTENBRAINZ_TOKEN);
   await page.getByRole('button', { name: 'Connect ListenBrainz' }).click();
   await expect(page.getByRole('status')).toHaveText('ListenBrainz connected.');
+  await expect(page.locator('.link-status-pill')).toHaveText('Active');
+  await expect(page.getByRole('button', { name: 'Disconnect ListenBrainz' })).toBeVisible();
+  await expect(page.locator('.link-last-synced')).toContainText('Not yet');
+  await expect(page.getByRole('checkbox', { name: 'Send scrobbles and loves' })).toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'Send now playing' })).toBeChecked();
+  const pullListenBrainz = page.getByRole('checkbox', { name: 'Bring in new scrobbles from ListenBrainz' });
+  await expect(pullListenBrainz).toBeChecked();
+  await pullListenBrainz.uncheck();
+  await expect(pullListenBrainz).not.toBeChecked();
 
   await page.goto('/settings/imports');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Import listening history');
@@ -61,4 +70,51 @@ test('creating an app password, linking ListenBrainz with a fake token, and star
   await expect(page.getByRole('button', { name: 'Deny' })).toBeFocused();
   await page.getByRole('button', { name: 'Deny' }).click();
   await expect(page.getByRole('status')).toHaveText('Authorization denied. This application was not given access.');
+});
+
+test('a new app password survives another read of the same session and is gone after a new sign-in', async ({
+  page,
+  context,
+}) => {
+  const signIn = async (tab: typeof page) => {
+    await tab.goto('/signin');
+    await tab.getByLabel('Your handle').fill(carol.handle);
+    await tab.getByRole('button', { name: 'Sign in' }).click();
+    await authorizeOnFixtureAs(tab, carol);
+    await tab.waitForURL((url) => url.pathname === '/feed');
+  };
+  await signIn(page);
+  await page.goto('/settings/credentials');
+  const label = `e2e-session-${Date.now()}`;
+  await page.getByLabel('Label', { exact: true }).first().fill(label);
+  await page.getByRole('button', { name: 'Create app password' }).click();
+  const secret = page.getByRole('textbox', { name: 'App password' });
+  const value = await secret.inputValue();
+  await expect(page.getByText(label)).toBeVisible();
+
+  const other = await context.newPage();
+  await other.goto('/feed');
+  /** Makes the first tab read its cookie session again, as a sign-in in another tab does. */
+  const announce = async () => {
+    const read = page.waitForResponse((response) => response.url().endsWith('/api/v1/auth/session'));
+    await other.evaluate(() => {
+      const channel = new BroadcastChannel('atmusic-session');
+      channel.postMessage('session-ready');
+      channel.close();
+    });
+    return (await (await read).json()) as { did: string; csrfToken: string };
+  };
+  const same = await announce();
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 200)));
+  await expect(secret).toHaveValue(value);
+
+  await context.clearCookies();
+  await signIn(other);
+  const replacement = await announce();
+  expect(replacement.did).toBe(same.did);
+  expect(replacement.csrfToken).not.toBe(same.csrfToken);
+  await expect(secret).toHaveCount(0);
+  await expect(page.getByText(label)).toBeVisible();
+  await page.getByRole('listitem').filter({ hasText: label }).getByRole('button', { name: 'Revoke' }).click();
+  await expect(page.getByText(label)).toHaveCount(0);
 });

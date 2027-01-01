@@ -23,6 +23,14 @@ export function formatLocalTime(timestamp: string, options: LocalTimeOptions = {
   return Number.isNaN(ms) ? timestamp : formatLocalTimeMs(ms, options);
 }
 
+/** A UTC RFC 3339 timestamp → local clock time, e.g. `2:32 PM`. */
+export function formatLocalClock(timestamp: string): string {
+  const ms = Date.parse(timestamp);
+  return Number.isNaN(ms)
+    ? timestamp
+    : new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: activeTimeZone() }).format(ms);
+}
+
 /** Epoch ms or a timestamp → a local calendar date, e.g. `Jan 15, 2026`. */
 export function formatLocalDate(value: string | number): string {
   const ms = typeof value === 'number' ? value : Date.parse(value);
@@ -63,9 +71,9 @@ function wallClockParts(ms: number, timeZone: string | undefined) {
   };
 }
 
-/** Epoch ms → a `datetime-local` input value in the selected zone (`2026-01-15T20:00:00`). */
-export function toLocalInput(ms: number): string {
-  const p = wallClockParts(ms, activeTimeZone());
+/** Epoch ms → a `datetime-local` input value in the selected zone, or in `timeZone` (`2026-01-15T20:00:00`). */
+export function toLocalInput(ms: number, timeZone = activeTimeZone()): string {
+  const p = wallClockParts(ms, timeZone);
   return `${p.year}-${pad(p.month)}-${pad(p.day)}T${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}`;
 }
 

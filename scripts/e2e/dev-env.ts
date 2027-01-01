@@ -99,7 +99,20 @@ export function portsFromEnv(env: NodeJS.ProcessEnv = process.env): E2ePorts {
   };
 }
 
-export type AccountName = 'alice' | 'bob' | 'carol';
+/**
+ * `listener-*` accounts exist only in the Playwright stack and are indexed once
+ * a spec notifies them: alice, bob and carol of docs/planning/TESTING.md with
+ * the shared read-model fixture's scrobbles, one account without records, one
+ * whose only scrobble names no album, and the writer of publishing.spec.ts.
+ */
+export type ListenerName =
+  | 'listener-alice'
+  | 'listener-bob'
+  | 'listener-carol'
+  | 'listener-empty'
+  | 'listener-single'
+  | 'listener-writer';
+export type AccountName = 'alice' | 'bob' | 'carol' | ListenerName;
 
 export interface E2eAccount {
   name: AccountName;
@@ -363,14 +376,16 @@ export interface DevEnv {
   close(): Promise<void>;
 }
 
+type DevAccountName = Exclude<AccountName, ListenerName>;
+
 /** Account passwords: fixed (the network is local and lives only for one run). */
-const PASSWORDS: Readonly<Record<AccountName, string>> = {
+const PASSWORDS: Readonly<Record<DevAccountName, string>> = {
   alice: 'alice-e2e-password',
   bob: 'bob-e2e-password',
   carol: 'carol-e2e-password',
 };
 
-async function createAccount(pds: TestPds, name: AccountName, pdsHost: string): Promise<E2eAccount> {
+async function createAccount(pds: TestPds, name: DevAccountName, pdsHost: string): Promise<E2eAccount> {
   const handle = `${name}.test`;
   const agent = pds.getAgent();
   const res = await agent.createAccount({ email: `${name}@e2e.test`, handle, password: PASSWORDS[name] });
@@ -402,18 +417,25 @@ function isoSeconds(ms: number): string {
 export async function startDevEnv(ports: E2ePorts = portsFromEnv()): Promise<DevEnv> {
   // Loaded here, not at module scope: playwright.config.ts and the specs
   // import this module's constants and must not load the PDS stack.
-  const { mockResolvers, TestPds, TestPlc } = await import('@atproto/dev-env');
+  const [{ mockResolvers }, { createOwnedTestPds, createOwnedTestPlc }] = await Promise.all([
+    import('@atproto/dev-env'),
+    import('../../worker/test/node/support/dev-env-startup'),
+  ]);
   const closers: Array<() => Promise<void>> = [];
   const close = async () => {
     for (const c of closers.reverse()) await c().catch(() => undefined);
   };
   try {
-    const plc = await TestPlc.create({ port: ports.plc });
+    const plc = await createOwnedTestPlc({ port: ports.plc }, { retryCollisions: false });
     closers.push(() => plc.close());
     const plcUrl = `http://127.0.0.1:${plc.port}`;
-    const pds1 = await TestPds.create({ port: ports.pds1, hostname: 'pds1.test', didPlcUrl: plcUrl });
+    const pds1 = await createOwnedTestPds({ port: ports.pds1, hostname: 'pds1.test', didPlcUrl: plcUrl }, undefined, {
+      retryCollisions: false,
+    });
     closers.push(() => pds1.close());
-    const pds2 = await TestPds.create({ port: ports.pds2, hostname: 'pds2.test', didPlcUrl: plcUrl });
+    const pds2 = await createOwnedTestPds({ port: ports.pds2, hostname: 'pds2.test', didPlcUrl: plcUrl }, undefined, {
+      retryCollisions: false,
+    });
     closers.push(() => pds2.close());
     // Each PDS resolves its own DIDs (OAuth, handle checks) against its loopback port.
     mockResolvers(pds1.ctx.idResolver, pds1);

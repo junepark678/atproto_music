@@ -9,6 +9,7 @@ import type { Did, Statistics, StatsWindow } from '@atmusic/core/api-types';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ApiClient } from '../api/client';
 import { formatLocalTime, plural } from './format';
+import { MusicBrainzLink } from './musicbrainz-links';
 import { EmptyState, ErrorState, LoadingState } from './state-views';
 
 export const WINDOWS: readonly { id: StatsWindow; label: string }[] = [
@@ -87,7 +88,7 @@ export function StatsPanel({ api, did }: { api: ApiClient; did: Did }) {
   );
 }
 
-function StatsBody({ stats }: { stats: Statistics }) {
+export function StatsBody({ stats }: { stats: Statistics }) {
   const windowLabel = WINDOWS.find((w) => w.id === stats.window)?.label ?? stats.window;
   return (
     <div class="stats-body" data-window={stats.window}>
@@ -114,19 +115,31 @@ function StatsBody({ stats }: { stats: Statistics }) {
       ) : (
         <>
           <h3 id="top-artists">Top artists</h3>
-          <ol aria-labelledby="top-artists" class="top-artists">
+          <ol aria-labelledby="top-artists" class="ranked-list top-artists">
             {stats.topArtists.map((a, i) => (
               <li key={`${i}`}>
-                <span class="artist">{a.artist}</span> — {plural(a.scrobbleCount, 'scrobble')}
+                <span class="artist">
+                  <MusicBrainzLink kind="artist" mbid={a.artistMbid}>
+                    {a.artist}
+                  </MusicBrainzLink>
+                </span>
+                <span class="ranked-count">{plural(a.scrobbleCount, 'scrobble')}</span>
               </li>
             ))}
           </ol>
           <h3 id="top-tracks">Top tracks</h3>
-          <ol aria-labelledby="top-tracks" class="top-tracks">
+          <ol aria-labelledby="top-tracks" class="ranked-list top-tracks">
             {stats.topTracks.map((t, i) => (
               <li key={`${i}`}>
-                <span class="track">{t.track}</span> by <span class="artist">{t.artist}</span> —{' '}
-                {plural(t.scrobbleCount, 'scrobble')}
+                <span class="track">
+                  <MusicBrainzLink kind="recording" mbid={t.recordingMbid}>
+                    {t.track}
+                  </MusicBrainzLink>
+                </span>
+                <span class="ranked-description">
+                  by <span class="artist">{t.artist}</span>
+                </span>
+                <span class="ranked-count">{plural(t.scrobbleCount, 'scrobble')}</span>
               </li>
             ))}
           </ol>
@@ -134,11 +147,18 @@ function StatsBody({ stats }: { stats: Statistics }) {
           {stats.topAlbums.length === 0 ? (
             <EmptyState>No album information in this window.</EmptyState>
           ) : (
-            <ol aria-labelledby="top-albums" class="top-albums">
+            <ol aria-labelledby="top-albums" class="ranked-list top-albums">
               {stats.topAlbums.map((a, i) => (
                 <li key={`${i}`}>
-                  <span class="album">{a.album}</span> by <span class="artist">{a.artist}</span> —{' '}
-                  {plural(a.scrobbleCount, 'scrobble')}
+                  <span class="album">
+                    <MusicBrainzLink kind="release" mbid={a.releaseMbid}>
+                      {a.album}
+                    </MusicBrainzLink>
+                  </span>
+                  <span class="ranked-description">
+                    by <span class="artist">{a.artist}</span>
+                  </span>
+                  <span class="ranked-count">{plural(a.scrobbleCount, 'scrobble')}</span>
                 </li>
               ))}
             </ol>

@@ -1,7 +1,8 @@
 // TypeScript shapes of every API payload in docs/planning/API.md as amended by
 // ADR 0004 §9 (api/openapi.yaml 1.1.0). Frozen in Wave 0. ADR 0005 B14
-// (api/openapi.yaml 1.2.0) adds, additively only, the optional Scrobble
-// fields, the extended Capability union and the v1.2 DTOs at the end.
+// (api/openapi.yaml 1.2.0) adds the optional Scrobble fields, extended
+// Capability union and v1.2 DTOs. Draft B23 adds optional MusicBrainz DTO and
+// statistics fields without changing required fields or existing values.
 //
 // Kept DTOs are byte-for-byte the v1 shapes: every object is closed, and an
 // absent optional field is omitted, never null or "". Timestamps in responses
@@ -66,6 +67,33 @@ export interface Scrobble {
   submissionClient?: string;
   /** Lowercase DNS name. */
   musicService?: string;
+  musicbrainz?: MusicBrainzMatch;
+}
+
+export interface MusicBrainzMatch {
+  recordingMbid: string;
+  title: string;
+  artistCredit: string;
+  artistMbids: string[];
+  releaseMbid?: string;
+  releaseTitle?: string;
+  releaseGroupMbid?: string;
+  durationSeconds?: number;
+  matchedBy: 'mbid' | 'search';
+  syncedAt: Timestamp;
+}
+
+export interface Love {
+  uri: AtUri;
+  cid: Cid;
+  did: Did;
+  artist: string;
+  track: string;
+  album?: string;
+  recordingMbid?: string;
+  createdAt: Timestamp;
+  indexedAt: Timestamp;
+  musicbrainz?: MusicBrainzMatch;
 }
 
 /** `GET /api/v1/scrobbles/{id}`. */
@@ -102,24 +130,61 @@ export interface Profile {
   indexing: Indexing;
 }
 
+export interface NowPlaying {
+  artist: string;
+  track: string;
+  album?: string;
+  albumArtist?: string;
+  trackNumber?: number;
+  durationSeconds?: number;
+  recordingMbid?: string;
+  releaseMbid?: string;
+  releaseGroupMbid?: string;
+  artistMbids?: string[];
+  isrc?: string;
+  startedAt: Timestamp;
+  updatedAt: Timestamp;
+  expiresAt: Timestamp;
+  scrobbledAt?: Timestamp;
+  client?: { name: string; version?: string };
+  musicService?: string;
+  mediaPlayer?: string;
+  musicbrainz?: MusicBrainzMatch;
+  source: 'lastfm' | 'listenbrainz' | 'web';
+  shared?: boolean;
+}
+export interface NowPlayingFeedItem {
+  did: Did;
+  handle: Handle | null;
+  nowPlaying: NowPlaying;
+}
+export interface NowPlayingFeed {
+  items: NowPlayingFeedItem[];
+  serverTime: Timestamp;
+}
+
 export type StatsWindow = 'all' | '7d' | '30d' | '365d';
 export const STATS_WINDOWS: readonly StatsWindow[] = ['all', '7d', '30d', '365d'];
 
 export interface TopArtist {
   artist: string;
   scrobbleCount: number;
+  artistMbid?: string;
 }
 
 export interface TopTrack {
   artist: string;
   track: string;
   scrobbleCount: number;
+  recordingMbid?: string;
 }
 
 export interface TopAlbum {
   artist: string;
   album: string;
   scrobbleCount: number;
+  releaseMbid?: string;
+  releaseGroupMbid?: string;
 }
 
 export interface Statistics {
@@ -364,6 +429,45 @@ export interface Link {
   lastError: ErrorSlug | null;
   createdAt: Timestamp;
   updatedAt: Timestamp;
+  /** Best-effort synchronization status; absent on older servers. */
+  sync?: {
+    backfill: {
+      state: 'pending' | 'running' | 'done' | 'skipped';
+      /** Eligible indexed-history items settled by enqueue or skip; not upstream deliveries. */
+      done: number;
+      /** Eligible candidate work discovered so far, including duplicate skips; grows during a running backfill. */
+      total: number;
+      lastError?: 'retry_exhausted';
+    };
+    pullEnabled: boolean;
+    /** Current durable pull-writer hold; absent until the first staged pull page. */
+    holdReason?:
+      | 'session_missing'
+      | 'reauth_required'
+      | 'publication_disabled'
+      | 'scope_insufficient'
+      | 'session_restore_transient'
+      | 'legacy_dedupe_coverage'
+      | 'staging_capacity'
+      | 'credential_unavailable'
+      | 'lastfm_not_configured'
+      | 'listenbrainz_not_configured'
+      | 'listenbrainz_page_saturated'
+      | 'upstream_unauthorized'
+      | 'upstream_retry'
+      | 'retry_exhausted'
+      | 'remote_user_not_found'
+      | 'lastfm_key_rejected'
+      | 'lastfm_error';
+    /** True only when OAuth sign-in or refresh is required. */
+    needsReauth?: boolean;
+    lastSuccessAt?: Timestamp;
+    lastFailureAt?: Timestamp;
+    lastError?: ErrorSlug | null;
+    lastPulledAt?: Timestamp;
+    queued: number;
+    failed: number;
+  };
 }
 
 export type ImportSource = 'lastfm_api' | 'lastfm_json' | 'listenbrainz_api' | 'listenbrainz_zip';

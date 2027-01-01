@@ -362,7 +362,7 @@ class CaseMapTests(unittest.TestCase):
         entries = {e['case']: e for e in case_map['cases']}
         # Review round 2: cases whose coverage exists are mapped, not retired.
         self.assertEqual(entries['M1.4.1/migrate_only']['target'], 'worker/test/node/run.test.ts › migrations finish before listen: the port accepts no connection until the database is migrated')
-        self.assertEqual(entries['M2.3.2/session_expiry']['target'], 'worker/test/node/bff/oauth-client.test.ts › invalid_grant on refresh deletes the session and marks the account reauth_required; a TransportError keeps the session')
+        self.assertEqual(entries['M2.3.2/session_expiry']['target'], 'worker/test/node/http/auth.test.ts › GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry')
         self.assertEqual(entries['M6.4.1/checksum']['target'], 'scripts/test/build-server.test.ts › Node candidate tag/version, deterministic archive and checksum bind the real bundle; tampering, dirty sources and stale committed inputs fail closed')
         self.assertEqual(vcm.node_wave_test_ids(node_waves())[entries['M7.3.1/anonymous_following']['target']][1], 'N5-01')
 
@@ -467,6 +467,7 @@ class NodeWavesTests(unittest.TestCase):
         for case, amendment, b_id in [('M2.2.2/par_pkce', 'A3', 'B3'), ('M1.1.4/required_auth', 'D', 'B16')]:
             case_map = copy.deepcopy(base)
             entry = next(e for e in case_map['cases'] if e['case'] == case)
+            entry.pop('also', None)
             entry['target'], entry['reason'] = f'retired:{amendment}', reason
             expected = (f'{case}: retired:{amendment} cites ADR 0004 amendment {amendment}, superseded by {b_id} (ADR 0005 B19); '
                         'map the case to a declared test or retire it under a B amendment that names it')

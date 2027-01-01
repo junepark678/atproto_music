@@ -236,6 +236,7 @@ CONTRACT_VERSION = '1.2.0'
 # The v1.1 entries are frozen in MVP.md and API.md as amended by ADR 0004 §9
 # (A3, A8, A9, A10, N1–N3); ADR 0005 B14 keeps every one of them.
 V11_STATUSES = {
+    ('GET', '/api/v1/cover-art/{releaseMbid}'): {200, 404, 422},
     ('GET', '/health/live'): {200},
     ('GET', '/health/ready'): {200, 503},
     ('GET', '/api/v1/meta'): {200, 429},
@@ -258,6 +259,8 @@ V11_STATUSES = {
 # ADR 0005 §5.7, §11.4, §12.1 and B14: the v1.2 cookie, write, account,
 # credential, link and import routes, and the JWKS document.
 V12_STATUSES = {
+    ('GET', '/api/v1/users/{did}/now-playing'): {200, 422, 429},
+    ('GET', '/api/v1/feed/now-playing'): {200, 401, 429},
     ('GET', '/oauth/jwks.json'): {200},
     ('POST', '/api/v1/auth/start'): {200, 400, 403, 413, 422, 429, 502},
     ('GET', '/oauth/callback'): {303, 403, 502},
@@ -361,7 +364,7 @@ UPLOAD_MAX_BODY_BYTES = 64 * 1024 * 1024
 # api/examples/*.json); AMENDMENTS-node.md "Package deviations" records this against node-waves.json.
 V11_CASES = 'response-cases.json'
 V12_CASES = 'v1.2/response-cases.json'
-INVENTORY_FILES = {V11_CASES, 'schema-cases.json', V12_CASES}
+INVENTORY_FILES = {V11_CASES, 'schema-cases.json', V12_CASES, 'component-cases.json'}
 LEGACY_CASES = {('GET', '/oauth/client-metadata.json', 200): 'OAuthClientMetadata'}
 LEXICON_PREFIX = 'com.example.atmusic'
 LEXICON_COLLECTIONS = {'scrobble', 'follow', 'settings', 'love'}
@@ -421,6 +424,15 @@ V11_SHAPES = {
     'NotifyAccepted': {'': (['state'], ['state'])},
     'RecordStatus': {'': (['cid', 'indexing', 'reason', 'revision', 'state', 'uri'], ['indexing', 'state', 'uri'])},
 }
+M1_OPTIONAL_SHAPES = {
+    'Scrobble': {'': ['musicbrainz']},
+    'Love': {'': ['musicbrainz']},
+    'Statistics': {
+        '.topArtists[]': ['artistMbid'],
+        '.topTracks[]': ['recordingMbid'],
+        '.topAlbums[]': ['releaseMbid', 'releaseGroupMbid'],
+    },
+}
 # The response schema of every v1.1 operation status, from the 1.1.0 document. B14 re-binds only
 # the client metadata document (static public client -> dynamic confidential client).
 V11_REBOUND = {('GET', '/oauth/client-metadata.json', 200): 'ConfidentialClientMetadata'}
@@ -445,7 +457,7 @@ def object_shapes(schema, path=''):
 
 
 def v11_compatibility(spec):
-    """Every v1.1 schema keeps every property and its required set; v1.1 routes keep their response schemas (B14)."""
+    """Keep frozen v1.1 shapes plus the optional draft B23 MusicBrainz additions."""
     schemas = spec['components']['schemas']
     for name, frozen in V11_SHAPES.items():
         require(name in schemas, f'v1.1 compatibility: schema {name} was removed')
@@ -461,6 +473,16 @@ def v11_compatibility(spec):
                 # Every v1.1 object stays closed; only the legacy client metadata admits extension fields.
                 require(schemas[name].get('additionalProperties') is (name == 'OAuthClientMetadata'),
                         f'v1.1 compatibility: {name} changed additionalProperties')
+    for name, paths in M1_OPTIONAL_SHAPES.items():
+        require(name in schemas, f'M1 MusicBrainz contract: schema {name} is missing')
+        current = object_shapes(schemas[name])
+        for path, optional in paths.items():
+            require(path in current, f'M1 MusicBrainz contract: {name}{path} is not an object')
+            properties, required = current[path]
+            missing = sorted(set(optional) - set(properties))
+            require(not missing, f'M1 MusicBrainz contract: {name}{path} lost optional fields {missing}')
+            required_now = sorted(set(optional) & set(required))
+            require(not required_now, f'M1 MusicBrainz contract: {name}{path} made optional fields required {required_now}')
     found = operations(spec)
     checked = 0
     for (method, path), statuses in V11_STATUSES.items():
@@ -686,9 +708,8 @@ def error_code_controls(spec):
         ('idempotency_conflict missing from the v1.2 vocabulary', None, None,
          {code: status for code, status in V12_ERROR_CODES.items() if code != 'idempotency_conflict'},
          "v1.2/error-409-idempotency.json uses 'idempotency_conflict', which neither errors.ts nor the v1.2 vocabulary defines"),
-        ('csrf_failed defined in errors.ts with status 400', None,
-         replaced("  'bad_request', //", "  'csrf_failed', //\n  'bad_request', //").replace('  bad_request: 400,\n', '  csrf_failed: 400,\n  bad_request: 400,\n', 1),
-         None, 'errors.ts serves the v1.2 code csrf_failed as 400, but the contract says 403'),
+        ('csrf_failed given DEFAULT_STATUS 400', None, replaced('  csrf_failed: 403,', '  csrf_failed: 400,'), None,
+         'errors.ts serves the v1.2 code csrf_failed as 400, but the contract says 403'),
     ]
     for label, mutated_cases, mutated_text, vocabulary, expected in controls:
         try:
@@ -788,6 +809,10 @@ def session_access(spec):
                     'session_access: only /oauth/callback is bound to the __Host-atmusic_oauth cookie')
         elif mode == 'public':
             require(key == ('GET', '/oauth/jwks.json') and operation.get('security') == [], f'session_access: {key} may not be public')
+        elif mode == 'public-owner-session':
+            require(key == ('GET', '/api/v1/users/{did}/now-playing') and operation.get('security') == []
+                    and 401 not in statuses and 403 not in statuses,
+                    f'session_access: {key} is public with optional owner-session visibility and must not require authentication')
         else:
             raise ContractError(f'session_access: {key} has unknown x-auth-mode {mode!r}')
         counts[mode] = counts.get(mode, 0) + 1
@@ -932,6 +957,16 @@ def _check_case(spec, validator_type, checker, validated, found, case, key):
     if 'content' not in response:
         require(case.get('body', 'missing') is None and 'example' not in case, f'response_examples: {key} must have no response body')
         return 0
+    if key[:2] == ('GET', '/api/v1/cover-art/{releaseMbid}') and key[2] == 200:
+        media_types = set(response['content'])
+        require(media_types == {'image/jpeg', 'image/png', 'image/webp'}, 'response_examples: cover-art must document all accepted binary media types')
+        names = [ref['$ref'].rsplit('/', 1)[1] for item in response['content'].values() for ref in item.get('examples', {}).values()]
+        require(set(names) == {'cover-art-jpeg', 'cover-art-png', 'cover-art-webp'}, 'response_examples: each cover-art media type needs its binary adapter fixture')
+        for name, media_type in zip(names, sorted(media_types)):
+            fixture = fixture_value(spec, name)
+            require(fixture == {'mediaType': media_type, 'base64': 'AQID'}, f'response_examples: invalid binary fixture {name}')
+            validated.add(name)
+        return 0
     media = response['content']['application/json']
     declared_example = media['examples']['fixture']['$ref'].rsplit('/', 1)[1]
     require(case.get('example') == declared_example, f'response_examples: fixture not bound to OpenAPI example for {key}')
@@ -1016,6 +1051,9 @@ def component_examples(spec, validator_type, checker, validated):
 
 def example_inventory(spec, validated, files=None):
     """Every api/examples payload (top level and v1.2/) is a declared component example, and every component example was validated."""
+    component_cases = load_json(API / 'examples/component-cases.json')
+    require(isinstance(component_cases, dict) and component_cases,
+            'example_inventory: component-cases.json must map component schemas to fixture IDs')
     declared = {}
     for name, example in spec['components']['examples'].items():
         external = example.get('externalValue', '')
@@ -1024,6 +1062,11 @@ def example_inventory(spec, validated, files=None):
                 f'example_inventory: {name} must live directly in api/examples or api/examples/v1.2')
         require(relative.startswith('v1.2/') == name.startswith('v1.2-'), f'example_inventory: {name} and its file {relative} disagree on v1.2')
         declared[relative] = name
+    for schema, fixture_id in component_cases.items():
+        example = spec['components']['examples'].get(fixture_id)
+        require(example is not None and example.get('x-schema') == schema and
+                example.get('externalValue') == f'examples/{fixture_id}.json',
+                f'example_inventory: {schema} fixture ID {fixture_id} is not bound to its matching component schema')
     if files is None:
         files = {str(p.relative_to(API / 'examples')) for p in (API / 'examples').rglob('*') if p.is_file()}
     payloads = set(files) - INVENTORY_FILES
@@ -1329,6 +1372,8 @@ def compatibility_controls(spec):
          "v1.1 compatibility: Statistics.topAlbums[] lost properties ['album']"),
         ('Scrobble makes albumArtist required', lambda: v11_compatibility(spec_with(lambda s: s['Scrobble']['required'].append('albumArtist'))),
          'v1.1 compatibility: Scrobble changed its required set'),
+        ('Scrobble loses MusicBrainz contract field', lambda: v11_compatibility(spec_with(lambda s: s['Scrobble']['properties'].pop('musicbrainz'))),
+         "M1 MusicBrainz contract: Scrobble lost optional fields ['musicbrainz']"),
         ('Error envelope loses requestId', lambda: v11_compatibility(spec_with(
             lambda s: (s['Error']['properties']['error']['properties'].pop('requestId'),
                        s['Error']['properties']['error']['required'].remove('requestId')))),
@@ -1470,7 +1515,7 @@ def main():
           f'({V11_CASES} and {V12_CASES}), {negative} rejected wrong-type responses, {requests} request, {queries} query and {components} component fixtures')
     accepted, rejected_cases = schema_cases(spec, validator_type, checker)
     print(f'PASS schema_cases: {accepted} accepted and {rejected_cases} rejected UTF-8/scalar, timestamp, identifier, notify, record-status, export, '
-          'client-metadata and v1.2 (optional scrobble fields, operations, sessions, accounts, credentials, links, imports, JWKS) cases')
+          'client-metadata and v1.2 (optional scrobble fields, MusicBrainz DTOs, statistics MBIDs, operations, sessions, accounts, credentials, links, imports, JWKS) cases')
     used, defined, pending = error_codes(spec)
     controls = error_code_controls(spec)
     print(f'PASS error_codes: the {used} codes of api/examples error envelopes are defined in packages/core/src/errors.ts or the v1.2 '

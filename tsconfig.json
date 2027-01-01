@@ -10,7 +10,13 @@
     "lib": ["es2024"],
     "types": ["node"]
   },
-  "include": ["*.ts", "scripts/**/*.ts", "packages/*/vitest.config.ts", "worker/vitest.*.config.ts"],
+  "include": [
+    "*.ts",
+    "scripts/**/*.ts",
+    "tests/fixtures/read_models.json",
+    "packages/*/vitest.config.ts",
+    "worker/vitest.*.config.ts"
+  ],
   "references": [
     { "path": "packages/core" },
     { "path": "packages/atproto" },

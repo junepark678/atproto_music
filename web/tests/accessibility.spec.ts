@@ -16,6 +16,8 @@
 
 import AxeBuilder from '@axe-core/playwright';
 import type { APIRequestContext, Locator, Page } from '@playwright/test';
+import profile from '../../api/examples/profile.json' with { type: 'json' };
+import scrobblePage from '../../api/examples/scrobble-page.json' with { type: 'json' };
 import {
   account,
   authorizeOnFixtureAs,
@@ -26,6 +28,7 @@ import {
   readNetwork,
   workerOrigin,
 } from '../../scripts/e2e/dev-env';
+import { toLocalInput } from '../src/components/format';
 import { expect, test } from './fixtures';
 
 let net: E2eNetwork;
@@ -58,6 +61,67 @@ test.beforeAll(async () => {
       { timeout: 60_000 },
     )
     .toBe(200);
+});
+
+test('public profile now-playing card is rendered and accessible', async ({ page }) => {
+  const releaseMbid = '33333333-3333-4333-8333-333333333333';
+  const coverRoute = `**/api/v1/cover-art/${releaseMbid}`;
+  const releaseCover = Promise.withResolvers<void>();
+  await page.route(coverRoute, async (route) => {
+    await releaseCover.promise;
+    await route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="64"><rect width="80" height="64" fill="navy"/></svg>',
+    });
+  });
+  await page.route('**/api/v1/users/*/now-playing', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        nowPlaying: {
+          artist: 'Björk',
+          track: 'Jóga',
+          album: 'Homogenic',
+          releaseMbid,
+          startedAt: '2026-01-15T11:58:00Z',
+          updatedAt: '2026-01-15T11:58:00Z',
+          expiresAt: '2026-01-15T12:03:00Z',
+          durationSeconds: 180,
+          source: 'web',
+          shared: true,
+        },
+        serverTime: '2026-01-15T12:00:00Z',
+      }),
+    }),
+  );
+  await page.goto(`/u/${bob.did}`, { waitUntil: 'domcontentloaded' });
+  await settled(page, `@${bob.handle}`);
+  await expect(page.getByRole('article', { name: 'Now playing' })).toContainText('Jóga');
+  await expect(page.getByRole('progressbar', { name: 'Track progress' })).toHaveAttribute('max', '180');
+  await expect(page.getByRole('progressbar', { name: 'Track progress' })).toHaveAttribute(
+    'aria-valuetext',
+    /^\d:\d{2} \/ 3:00$/,
+  );
+  const artwork = page.locator('.now-playing-art');
+  const cover = artwork.locator('img');
+  try {
+    await expect(artwork).toHaveCSS('border-radius', '50%');
+    await expect(cover).toHaveCSS('opacity', '0');
+  } finally {
+    releaseCover.resolve();
+  }
+  await cover.evaluate((img) => img.decode());
+  await expect(cover).toHaveCSS('opacity', '1');
+  await expect(artwork).toHaveCSS('border-radius', '0px');
+  await expect(cover).toHaveCSS('object-fit', 'contain');
+  await expectAccessible(page, 'public profile with now-playing card');
+
+  await page.route(coverRoute, (route) => route.fulfill({ status: 404 }));
+  await page.reload();
+  await expect(artwork).toBeVisible();
+  await expect(cover).toHaveCount(0);
+  await expect(artwork).toHaveCSS('border-radius', '50%');
 });
 
 // ---------------------------------------------------------------------------
@@ -159,6 +223,225 @@ async function tabTo(page: Page, target: Locator, label: string, max = 80): Prom
 
 // ---------------------------------------------------------------------------
 
+test('long verified handles fit signed-in screens on a narrow phone', async ({ page, request }) => {
+  await signIn(page, request, carol);
+  await page.setViewportSize({ width: 320, height: 700 });
+  const handle = `${'w'.repeat(60)}.${'a'.repeat(50)}.test`;
+  await page.route('**/api/v1/users/*/profile', (route) =>
+    route.fulfill({ json: { ...profile, did: carol.did, handle } }),
+  );
+  for (const path of ['/settings', '/signin', `/u/${carol.did}`]) {
+    await page.goto(path);
+    const main = page.getByRole('main');
+    await expect(main).toContainText(`@${handle}`);
+    await expect(main).not.toContainText(carol.did);
+    await expect(page.locator('[data-state="loading"]')).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBe(320);
+    for (const link of await nav(page).getByRole('link').all()) {
+      await expect(link).toBeInViewport();
+      await link.click({ trial: true });
+    }
+  }
+});
+
+/** Serves populated settings subpages whose user-chosen names are `name`, one unbroken word. */
+async function populateSettings(page: Page, name: string): Promise<void> {
+  const createdAt = '2026-01-15T12:00:00Z';
+  const credential = { id: 'credential-1', label: name, createdAt, lastUsedAt: null };
+  await page.route('**/api/v1/account/credentials', (route) =>
+    route.fulfill({
+      json: {
+        appPasswords: [credential],
+        listenbrainzTokens: [credential],
+        lastfmApps: [{ apiKey: 'key-1', name, createdAt }],
+        lastfmSessions: [{ id: 'session-1', apiKey: 'key-1', clientName: name, createdAt, lastUsedAt: null }],
+      },
+    }),
+  );
+  await page.route('**/api/v1/links', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: 'link-1',
+            service: 'listenbrainz',
+            remoteUser: name,
+            forwardScrobbles: true,
+            forwardNowPlaying: true,
+            status: 'active',
+            lastError: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ],
+      },
+    }),
+  );
+  await page.route('**/api/v1/imports', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: 'import-1',
+            source: 'listenbrainz_api',
+            remoteUser: name,
+            state: 'done',
+            fetched: 10,
+            staged: 10,
+            duplicates: 0,
+            invalid: 0,
+            written: 10,
+            failed: 0,
+            etaSeconds: null,
+            error: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ],
+      },
+    }),
+  );
+}
+
+const SETTINGS_SUBPAGES = [
+  ['/settings/credentials', 'Credentials'],
+  ['/settings/links', 'Connected services'],
+  ['/settings/imports', 'Import listening history'],
+] as const;
+
+test('populated settings subpages fit a narrow phone with 64-character names', async ({ page, request }) => {
+  await signIn(page, request, carol);
+  await page.setViewportSize({ width: 320, height: 700 });
+  const name = 'W'.repeat(64);
+  await populateSettings(page, name);
+  for (const [path, title] of SETTINGS_SUBPAGES) {
+    await page.goto(path);
+    await settled(page, title);
+    await expect(page.getByRole('main')).toContainText(name);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBe(320);
+  }
+  await page.goto('/settings/credentials');
+  await expect(page.getByRole('button', { name: 'Revoke' })).toHaveCount(3);
+  for (const revoke of await page.getByRole('button', { name: 'Revoke' }).all()) await revoke.click({ trial: true });
+});
+
+/** Lowest contrast of each text control's border against its own fill and the surface behind it. */
+async function controlBorderContrast(page: Page): Promise<Array<{ control: string; ratio: number }>> {
+  return page.evaluate(() => {
+    const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
+    const luminance = (color: string) => {
+      const [r = 0, g = 0, b = 0] = channels(color)
+        .slice(0, 3)
+        .map((value) => value / 255)
+        .map((value) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (a: string, b: string) => {
+      const [dark = 0, light = 0] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+      return (light + 0.05) / (dark + 0.05);
+    };
+    const surfaceBehind = (element: Element) => {
+      for (let node = element.parentElement; node !== null; node = node.parentElement) {
+        const { backgroundColor } = getComputedStyle(node);
+        if (channels(backgroundColor)[3] !== 0) return backgroundColor;
+      }
+      throw new Error('no opaque background');
+    };
+    return [
+      ...document.querySelectorAll('main :is(input:not([type="checkbox"], [type="radio"]), select, textarea)'),
+    ].map((element) => {
+      const { borderTopColor, backgroundColor } = getComputedStyle(element);
+      const ratio = Math.min(
+        contrast(borderTopColor, backgroundColor),
+        contrast(borderTopColor, surfaceBehind(element)),
+      );
+      return { control: element.id, ratio };
+    });
+  });
+}
+
+test('form controls keep a 3:1 border and pass axe in light and dark mode', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  const check = async (path: string, title: string) => {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.goto(path);
+      await settled(page, title);
+      await expectAccessible(page, `${path} ${colorScheme}`);
+      // The same control inside a card, whose surface differs from the page's.
+      await page.evaluate(() => {
+        const card = document.createElement('div');
+        card.className = 'link-card';
+        const input = document.createElement('input');
+        input.id = 'control-in-card';
+        card.append(input);
+        document.getElementById('main')?.append(card);
+      });
+      const controls = await controlBorderContrast(page);
+      expect(controls.length, path).toBeGreaterThan(1);
+      for (const { control, ratio } of controls)
+        expect(ratio, `${path} ${colorScheme} #${control} has ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(3);
+
+      const input = page.locator('#control-in-card');
+      const border = () => input.evaluate((element) => getComputedStyle(element).borderTopColor);
+      const states = [await border()];
+      await input.hover();
+      states.push(await border());
+      await page.mouse.move(0, 0);
+      await input.evaluate((element) => element.setAttribute('aria-invalid', 'true'));
+      states.push(await border());
+      expect(new Set(states).size, `${path} ${colorScheme}: resting, hover and invalid borders`).toBe(3);
+      await input.focus();
+      await expectVisibleFocus(page, `${path} ${colorScheme} control`);
+      await expect(input).toHaveCSS('opacity', '1');
+      await input.evaluate((element: HTMLInputElement) => {
+        element.disabled = true;
+      });
+      await expect(input).toHaveCSS('opacity', '0.65');
+    }
+  };
+  await check('/signin', 'Sign in');
+  await signIn(page, request, carol);
+  await populateSettings(page, 'W'.repeat(64));
+  await check('/scrobble', 'Add a scrobble');
+  for (const [path, title] of SETTINGS_SUBPAGES) await check(path, title);
+});
+
+test('long track titles fit a narrow feed and scope tabs work from the keyboard', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const track = 'X'.repeat(130);
+  await page.route('**/api/v1/feed?scope=global', (route) =>
+    route.fulfill({ json: { ...scrobblePage, items: [{ ...scrobblePage.items[0], track }] } }),
+  );
+  await page.goto('/feed');
+  await expect(page.getByRole('link', { name: `${track} (MusicBrainz)` })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  const global = page.getByRole('tab', { name: 'Global' });
+  const following = page.getByRole('tab', { name: 'Following' });
+  await global.focus();
+  await page.keyboard.press('Control+End');
+  await expect(global).toBeFocused();
+  await expect(global).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('tabpanel')).toBeFocused();
+  await global.focus();
+  for (const [key, focused] of [
+    ['End', following],
+    ['Home', global],
+    ['ArrowLeft', following],
+    ['ArrowRight', global],
+  ] as const) {
+    await page.keyboard.press(key);
+    await expect(focused).toBeFocused();
+    await expect(focused).toHaveAttribute('tabindex', '0');
+    await expect(global).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('tabpanel', { name: 'Global' })).toContainText(track);
+  }
+  await page.keyboard.press('End');
+  await page.keyboard.press('Space');
+  await expect(following).toHaveAttribute('aria-selected', 'true');
+});
+
 test('signin, feed, profile, scrobble, settings/links, settings/imports, settings/credentials and lastfm/authorize have no axe violations', async ({
   page,
   request,
@@ -210,7 +493,35 @@ test('signin, feed, profile, scrobble, settings/links, settings/imports, setting
   await signIn(page, request, carol);
   await settled(page, 'Feed');
   await expectAccessible(page, 'signed-in /feed');
-  await page.getByRole('tab', { name: 'Following' }).click();
+  const panel = page.getByRole('tabpanel');
+  await expect(panel.locator('li[data-uri]').first()).toBeVisible();
+  // Capture the first render with the new label, before a later effect could clear old rows.
+  await panel.evaluate((element) => {
+    const observer = new MutationObserver(() => {
+      element.dataset.rowsAtSwitch = String(element.querySelectorAll('li[data-uri]').length);
+      observer.disconnect();
+    });
+    observer.observe(element, { attributes: true, attributeFilter: ['aria-labelledby'] });
+  });
+  const releasePage = Promise.withResolvers<void>();
+  await page.route(
+    '**/api/v1/feed?scope=following*',
+    async (route) => {
+      await releasePage.promise;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  try {
+    await page.getByRole('tab', { name: 'Global' }).press('ArrowRight');
+    await expect(page.getByRole('tab', { name: 'Following' })).toBeFocused();
+    await expect(panel).toHaveAccessibleName('Global');
+    await page.keyboard.press('Enter');
+    await expect(panel).toHaveAttribute('data-rows-at-switch', '0');
+    await expect(panel.locator('[data-state="loading"]')).toBeVisible();
+  } finally {
+    releasePage.resolve();
+  }
   await expect(page.locator('#feed-panel [data-state="empty"]')).toBeVisible();
   await expectAccessible(page, 'signed-in /feed following');
 
@@ -343,18 +654,25 @@ test('keyboard-only journey reaches sign-in, scrobble submit, window tabs, follo
   await tabTo(page, page.getByLabel('Artist'), 'artist field');
   await page.keyboard.type('Kate Bush');
   await tabTo(page, page.getByLabel('Track'), 'track field');
-  await page.keyboard.type('Cloudbusting');
+  const trackTitle = 'W'.repeat(20);
+  await page.keyboard.type(trackTitle);
   await tabTo(page, page.getByLabel('Album (optional)'), 'album field');
   await page.keyboard.type('Hounds of Love');
-  await tabTo(page, page.getByLabel('Listened at'), 'listened-at field');
-  await page.keyboard.press('Control+A');
-  await page.keyboard.type(new Date(net.fixtureNowMs - 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z'));
+  const listenedAt = page.getByLabel('Listened at');
+  await tabTo(page, listenedAt, 'listened-at field');
+  const validLocalDateTime = toLocalInput(net.fixtureNowMs - 60_000, 'UTC').slice(0, 16);
+  await listenedAt.fill(validLocalDateTime);
+  await expect(listenedAt).toHaveValue(validLocalDateTime);
   await tabTo(page, page.getByRole('button', { name: 'Publish scrobble' }), 'publish button');
   await page.keyboard.press('Enter');
-  const submitted = page.locator('li[data-op-id]').filter({ hasText: 'Cloudbusting' }).locator('.op-status');
+  const submitted = page.locator('li[data-op-id]').filter({ hasText: trackTitle }).locator('.op-status');
   await expect(submitted).toHaveAttribute('data-op-state', 'indexed', { timeout: 60_000 });
+  const desktopSize = page.viewportSize()!;
+  await page.setViewportSize({ width: 320, height: 700 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await page.setViewportSize(desktopSize);
   const records = await pdsListRecords(carol, `${net.prefix}.scrobble`);
-  expect(records.map((r) => r.value.track)).toEqual(['Cloudbusting']);
+  expect(records.map((r) => r.value.track)).toEqual([trackTitle]);
   const history = await request.get(`/api/v1/users/${enc(carol.did)}/scrobbles`);
   expect(((await history.json()) as { items: Array<{ uri: string }> }).items.map((s) => s.uri)).toEqual([
     records[0]?.uri,

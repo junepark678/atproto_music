@@ -7,6 +7,12 @@ import { describe, expect, it } from 'vitest';
 
 const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url)), 'utf8');
 
+it('does not keep the retired Rust tag-triggered release workflow', () => {
+  expect(() =>
+    readFileSync(fileURLToPath(new URL('../../.github/workflows/release.yml', import.meta.url)), 'utf8'),
+  ).toThrow();
+});
+
 function job(name: string): string {
   const found = new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z][a-z-]*:|$(?![\\s\\S]))`, 'm').exec(workflow);
   if (found === null) throw new Error(`missing CI job ${name}`);
@@ -30,6 +36,17 @@ describe('CI runtime prerequisites', () => {
       expect(run).toBeGreaterThan(install);
     });
   }
+});
+
+it('runs for pull requests and master pushes, and never cancels the master run that a deploy waits for', () => {
+  // The next setting after pull_request, past blanks and comments, is not nested
+  // under it: no branch or path filter can skip a pull request.
+  expect(workflow).toMatch(
+    /^ {2}push:\n {4}branches: \[master\]\n {2}pull_request:\n(?:[ \t]*(?:#.*)?\n)*(?= {0,2}[^\s#])/m,
+  );
+  expect(workflow).toMatch(
+    /group: ci-\$\{\{ github\.event_name == 'pull_request' && github\.ref \|\| github\.run_id \}\}\n {2}cancel-in-progress: true\n/,
+  );
 });
 
 it('TypeScript and candidate gates pin Python 3.13 for streaming archive checks', () => {

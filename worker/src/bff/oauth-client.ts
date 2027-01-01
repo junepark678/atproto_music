@@ -39,9 +39,10 @@
 // unknown state, a cookie mismatch, a malformed authorization response, an
 // issuer or subject mismatch and an identity our rules reject are all 403
 // `oauth_binding_mismatch`; a transient failure is 502 `oauth_upstream`. The
-// finer cause is `OAuthFlowError.reason`, for logs only. `oauth_denied` (an
-// AS-reported error such as access_denied) is the signal for N3-01's 303 to
-// `/signin?error=denied`, not a response body.
+// finer cause is `OAuthFlowError.reason`, for logs and the sign-in page's
+// message, never a response code. `oauth_denied` (an AS-reported error) is the
+// signal for N3-01's 303 to `/signin?error=denied` or `?error=provider`, not a
+// response body.
 //   - A definite mismatch (another DID, another issuer, or a document our rules
 //     reject) revokes the new session and is 403 `oauth_binding_mismatch`.
 //   - A resolution error (PLC or DNS timeout, 5xx, TransportError) revokes
@@ -128,7 +129,7 @@ export const OAUTH_ERROR_STATUS = {
    * our identity rules reject. No session is kept.
    */
   oauth_binding_mismatch: 403,
-  /** The AS redirected with an error (e.g. access_denied): N3-01 answers 303 to /signin?error=denied. */
+  /** The AS redirected with an error: N3-01 answers 303 to /signin?error=denied (access_denied) or ?error=provider. */
   oauth_denied: 303,
   /** The sign-in policy refuses the DID (§5.7). */
   signin_not_allowed: 403,
@@ -140,7 +141,10 @@ export const OAUTH_ERROR_STATUS = {
 
 export type OAuthErrorCode = keyof typeof OAUTH_ERROR_STATUS;
 
-/** The finer cause of an OAuthFlowError, for logs only (never a response code). */
+/**
+ * The finer cause of an OAuthFlowError: for logs, and for choosing the sign-in
+ * page's message (http/auth.ts). Never a response code.
+ */
 export type OAuthFailureReason =
   | 'state_missing'
   | 'state_unknown'
@@ -169,7 +173,7 @@ const DEFAULT_REASON: Record<OAuthErrorCode, OAuthFailureReason> = {
 
 export class OAuthFlowError extends Error {
   readonly status: number;
-  /** The finer cause (logs only). */
+  /** The finer cause (never a response code). */
   readonly reason: OAuthFailureReason;
   constructor(
     readonly code: OAuthErrorCode,
@@ -526,6 +530,15 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         handle = normalizeHandleInput(input);
         did = await deps.identity.resolveHandle(handle);
       }
+      if (o.allow && !o.allow(did)) {
+        throw new OAuthFlowError('signin_not_allowed', 'the sign-in policy refuses this DID');
+      }
+      if (handle !== null) {
+        const identity = await deps.identity.resolveDid(did, { fresh: true, resolvedFrom: handle });
+        if (identity.handle !== handle) {
+          throw new OAuthFlowError('handle_unresolved', 'the DID document does not claim the handle');
+        }
+      }
     } catch (error) {
       if (error instanceof OAuthFlowError) throw error;
       if (isIdentityError(error, 'invalid_handle'))
@@ -534,7 +547,6 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         throw new OAuthFlowError('handle_unresolved', 'the handle does not resolve', { cause: error });
       throw new OAuthFlowError('oauth_upstream', 'handle resolution failed', { cause: error });
     }
-    if (o.allow && !o.allow(did)) throw new OAuthFlowError('signin_not_allowed', 'the sign-in policy refuses this DID');
 
     // Capabilities first: an AS without PAR or S256 PKCE is refused before any state exists.
     let metadata: Awaited<ReturnType<NodeOAuthClient['oauthResolver']['resolveFromIdentity']>>['metadata'];

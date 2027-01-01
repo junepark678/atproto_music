@@ -1,5 +1,6 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { existsSync, rmSync } from 'node:fs';
+import { access, mkdtemp, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -14,16 +15,56 @@ import {
   deadlineTimer,
   type IngestDependencies,
   NODE_INGEST_ENV,
+  pollRecordIndex,
   recoverPdsCreate,
   runNodeIngest,
   spec,
 } from '../live/node_ingest_check.ts';
 import { NODE_ENV, type NodeGateContext, type NodeGateIO, runNodeGate } from '../live/node-live-gate.ts';
-import { startOwnedChromium } from '../live/owned-chromium.ts';
+import type { OwnedChromiumLaunch, OwnedChromiumStop } from '../live/owned-chromium.ts';
 import { OAUTH_ENV } from '../live/workers_oauth_check.ts';
+import { createOwnedIngestTestOwner, type OwnedIngestTestOwner } from './owned-ingest-test-owner.ts';
 
 const REPO = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const TSX = createRequire(resolve(REPO, 'package.json')).resolve('tsx/cli');
+
+const ownedRmHook = vi.hoisted(() => ({
+  current: null as null | {
+    matches(path: string): boolean;
+    before(path: string): Promise<void>;
+    track(path: string, operation: Promise<void>): void;
+    succeeded(path: string): void;
+    failed(path: string, error: unknown): void;
+    settled(path: string): void;
+  },
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rm: async (...args: Parameters<typeof actual.rm>) => {
+      const path = String(args[0]);
+      const hook = ownedRmHook.current;
+      if (hook === null || !hook.matches(path)) return actual.rm(...args);
+      const operation = (async () => {
+        try {
+          await hook.before(path);
+          await actual.rm(...args);
+          hook.succeeded(path);
+        } catch (error) {
+          hook.failed(path, error);
+          throw error;
+        } finally {
+          hook.settled(path);
+        }
+      })();
+      hook.track(path, operation);
+      return operation;
+    },
+  };
+});
+
 const DID_A = 'did:plc:abcdefghijklmnopqrstuvwx';
 const DID_B = 'did:plc:zyxwvutsrqponmlkjihgfedc';
 const URI_A = `at://${DID_A}/org.atproto.music.scrobble/3jzfcijpj2z2a`;
@@ -32,6 +73,56 @@ const CID_A = 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const CID_B = 'bafyreibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const REV_PRESENT = '3jzfcijpj2z2a';
 const REV_ABSENT = '3jzfcijpj2z2b';
+const STATUS_URI = URI_B;
+
+function controlledClock(start = 0) {
+  let now = start;
+  return { now: () => now, advance: (ms: number) => (now += ms) };
+}
+
+const INDEXING = { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null };
+const PENDING = { uri: STATUS_URI, state: 'pending', indexing: INDEXING };
+
+test('index polling reports missing coverage when a valid pending answer leaves 0.5 ms', async () => {
+  const clock = controlledClock(0.5);
+  const getStatus = vi.fn(async () => PENDING);
+  await expect(
+    pollRecordIndex(STATUS_URI, 0.5, getStatus, clock.now, async () => void clock.advance(0.5)),
+  ).rejects.toThrow('was not indexed within 0.0005 s');
+  expect(getStatus).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['a 500', () => Promise.reject(new Error('GET /api/v1/records/status returned 500')), 'returned 500'],
+  ['a pending answer', async () => PENDING, 'no valid record status received before the deadline'],
+])(
+  'index polling does not report missing coverage when %s is the first answer and arrives late',
+  async (_label, answer, message) => {
+    const clock = controlledClock();
+    const getStatus = async () => {
+      clock.advance(1.5);
+      return answer();
+    };
+    await expect(pollRecordIndex(STATUS_URI, 1, getStatus, clock.now, async () => undefined)).rejects.toThrow(message);
+  },
+);
+
+test.each([
+  ['missing state', { uri: STATUS_URI }, 'malformed record status'],
+  ['another record', { ...PENDING, uri: URI_A }, 'malformed record status'],
+  ['non-string state', { ...PENDING, state: ['excluded'] }, 'malformed record status'],
+  ['unknown with a revision', { ...PENDING, state: 'unknown', revision: REV_PRESENT }, 'malformed record status'],
+  ['negative lag', { ...PENDING, indexing: { ...INDEXING, lagSeconds: -1 } }, 'malformed record status'],
+  ['indexed without a revision', { ...PENDING, state: 'indexed', cid: CID_B, revision: '' }, 'malformed record status'],
+  ['excluded', { ...PENDING, state: 'excluded', reason: 'invalid_record' }, 'app excluded the record'],
+])('index polling fails immediately for a status answer with %s', async (_label, answer, message) => {
+  const clock = controlledClock();
+  const getStatus = vi.fn(async () => answer);
+  await expect(
+    pollRecordIndex(STATUS_URI, 100, getStatus, clock.now, async (ms) => void clock.advance(ms)),
+  ).rejects.toThrow(message);
+  expect(getStatus).toHaveBeenCalledTimes(1);
+});
 
 const goodEnv: Record<string, string> = {
   [NODE_ENV.origin]: 'https://music.atproto-music.org',
@@ -70,6 +161,153 @@ function makeContext(
     fail: (message) => failures.push(message),
     block: () => undefined,
     cleanup: (message) => cleanup.push(message),
+  };
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((r, j) => {
+    resolve = r;
+    reject = j;
+  });
+  return { promise, resolve, reject };
+}
+
+function rootRmProbe(owner: OwnedIngestTestOwner, root: () => string | undefined, mode: 'allow' | 'hold' | 'reject') {
+  const started = deferred<void>();
+  const settled = deferred<void>();
+  const gate = deferred<void>();
+  const state: { succeeded: boolean; error?: string; operation?: Promise<void> } = { succeeded: false };
+  const control = {
+    matches: (path: string) => path === root(),
+    async before() {
+      started.resolve();
+      if (mode === 'hold') await gate.promise;
+      if (mode === 'reject') throw new Error('injected owned-root rm failure');
+    },
+    track(path: string, operation: Promise<void>) {
+      state.operation = operation;
+      owner.trackOperation(`owned-root rm ${path}`, operation);
+    },
+    succeeded() {
+      state.succeeded = true;
+    },
+    failed(_path: string, error: unknown) {
+      state.error = error instanceof Error ? error.message : String(error);
+    },
+    settled() {
+      settled.resolve();
+    },
+  };
+  owner.assertActive();
+  ownedRmHook.current = control;
+  owner.deferCleanup(() => {
+    gate.resolve();
+    if (ownedRmHook.current === control) ownedRmHook.current = null;
+  });
+  return { started: started.promise, settled: settled.promise, state, release: () => gate.resolve() };
+}
+
+function observeBrowser(
+  browser: Browser,
+  contextRequested: { resolve(): void },
+  browserCloseRequested: { resolve(): void },
+): Browser {
+  return new Proxy(browser, {
+    get(target, property, receiver) {
+      if (property === 'newContext') {
+        return (...args: Parameters<Browser['newContext']>) => {
+          contextRequested.resolve();
+          return target.newContext(...args);
+        };
+      }
+      if (property === 'close') {
+        return (...args: Parameters<Browser['close']>) => {
+          browserCloseRequested.resolve();
+          return target.close(...args);
+        };
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+}
+
+function installStoppedBrowser(
+  owner: OwnedIngestTestOwner,
+  deps: IngestDependencies,
+): {
+  launch: () => OwnedChromiumLaunch | undefined;
+  contextRequested: Promise<void>;
+  browserCloseRequested: Promise<void>;
+  readyFulfilled: () => boolean;
+  sigstopSucceeded: () => boolean;
+  termination: () => OwnedChromiumStop | undefined;
+} {
+  let launch: OwnedChromiumLaunch | undefined;
+  let readyFulfilled = false;
+  let sigstopSucceeded = false;
+  let termination: OwnedChromiumStop | undefined;
+  let terminatePromise: Promise<OwnedChromiumStop> | undefined;
+  const contextRequested = deferred<void>();
+  const browserCloseRequested = deferred<void>();
+  deps.startBrowser = (launchDeadlineAt, cleanupDeadlineAt) => {
+    launch = owner.startChromium({ interactive: false, launchDeadlineAt, cleanupDeadlineAt });
+    const ready = launch.ready.then(
+      (browser) => {
+        readyFulfilled = true;
+        if (launch?.pid === undefined) throw new Error('owned Chromium PID is missing after ready');
+        process.kill(-launch.pid, 'SIGSTOP');
+        sigstopSucceeded = true;
+        contextRequested.resolve();
+        return observeBrowser(browser, contextRequested, browserCloseRequested);
+      },
+      (error: unknown) => {
+        contextRequested.reject(error);
+        throw error;
+      },
+    );
+    owner.trackOperation('ready and SIGSTOP witness', ready);
+    return {
+      ...launch,
+      ready,
+      terminate() {
+        terminatePromise ??= launch!.terminate();
+        owner.trackOperation('owned Chromium termination', terminatePromise);
+        void terminatePromise.then((status) => {
+          termination = status;
+        });
+        return terminatePromise;
+      },
+    };
+  };
+  return {
+    launch: () => launch,
+    contextRequested: contextRequested.promise,
+    browserCloseRequested: browserCloseRequested.promise,
+    readyFulfilled: () => readyFulfilled,
+    sigstopSucceeded: () => sigstopSucceeded,
+    termination: () => termination,
+  };
+}
+
+function ingestBudget(clockStartedAt: number) {
+  const timeoutMs = 3_000;
+  const recoveryReserveMs = Math.min(60_000, Math.floor(timeoutMs * 0.2));
+  const teardownReserveMs = Math.min(2_000, Math.floor(recoveryReserveMs / 2));
+  return {
+    launchDeadlineAt: clockStartedAt + timeoutMs - recoveryReserveMs,
+    recoveryDeadlineAt: clockStartedAt + timeoutMs - teardownReserveMs,
+    deadlineAt: clockStartedAt + timeoutMs,
   };
 }
 
@@ -161,6 +399,9 @@ function mockDependencies(
     wrongPdsCreateUri?: boolean;
     mismatchIdentity?: boolean;
     stallStatus?: boolean;
+    neverIndexPdsB?: boolean;
+    failPdsBStatus?: boolean;
+    holdLocalDelete?: boolean;
     malformedAppAck?: boolean;
     wrongProofRecord?: boolean;
     appProofMismatch?: boolean;
@@ -169,6 +410,7 @@ function mockDependencies(
     browserCloseMode?: 'reject' | 'hang';
   } = {},
 ) {
+  const clock = controlledClock();
   const recordStates = new Map<string, string>();
   let externalUri = URI_B;
   let operationPolls = 0;
@@ -256,12 +498,15 @@ function mockDependencies(
         if (path.includes('/records/status?')) {
           if (options.stallStatus) return new Promise<never>(() => {});
           const uri = new URL(path, goodEnv[NODE_ENV.origin]).searchParams.get('uri')!;
+          if (options.failPdsBStatus && uri === externalUri) return { status: 500, json: null };
           return {
             status: 200,
             json: {
-              state: recordStates.get(uri) ?? 'indexed',
+              uri,
+              state: options.neverIndexPdsB && uri === externalUri ? 'pending' : (recordStates.get(uri) ?? 'indexed'),
               cid: uri === URI_A ? CID_A : CID_B,
               revision: REV_PRESENT,
+              indexing: { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null },
             },
           };
         }
@@ -278,7 +523,11 @@ function mockDependencies(
         if (path.endsWith('/local-delete')) {
           return {
             status: 200,
-            json: { id: 'local-delete', state: 'succeeded', updatedAt: '2026-11-03T00:00:00.000Z' },
+            json: {
+              id: 'local-delete',
+              state: options.holdLocalDelete ? 'running' : 'succeeded',
+              updatedAt: '2026-11-03T00:00:00.000Z',
+            },
           };
         }
         throw new Error(`unexpected browser request ${method} ${path} with ${JSON.stringify(body)}`);
@@ -368,7 +617,8 @@ function mockDependencies(
       };
     }),
     now: () => new Date('2026-11-03T00:00:02.000Z'),
-    sleep: async () => undefined,
+    monotonicNow: clock.now,
+    sleep: async (ms) => void clock.advance(ms),
     checkIdentityPds: async (did) => {
       if (options.mismatchIdentity && did === DID_B) throw new Error('identity PDS mismatch');
     },
@@ -376,20 +626,76 @@ function mockDependencies(
   return { deps, browserCalls, browserRequests, state, deletePosts: () => ({ appDeletePosts, pdsDeletePosts }) };
 }
 
-test('zero-network preflight blocks and names missing Node inputs', async () => {
+test('missing Jetstream coverage reference blocks before any write or browser launch', async () => {
   const capture = ioCapture();
-  const run = vi.fn(spec.run);
-  expect(await runNodeGate({ ...spec, run }, {}, capture.io)).toBe(2);
+  const { deps, browserCalls, deletePosts } = mockDependencies();
+  const env = { ...goodEnv };
+  delete env[ENV.jetstreamCoverageRef];
+  const run = vi.fn((context: NodeGateContext) => runNodeIngest(context, deps));
+  expect(await runNodeGate({ ...spec, run }, env, capture.io)).toBe(2);
   const evidence = JSON.parse(capture.output().stdout) as { result: string; missing: string[] };
   expect(evidence.result).toBe('blocked');
-  expect(evidence.missing).toEqual(
-    expect.arrayContaining([
-      expect.stringContaining(NODE_ENV.origin),
-      expect.stringContaining(ENV.didA),
-      expect.stringContaining(NODE_INGEST_ENV.appPasswordB),
-    ]),
-  );
+  expect(evidence.missing.some((item) => item.includes(ENV.jetstreamCoverageRef))).toBe(true);
   expect(run).not.toHaveBeenCalled();
+  expect(browserCalls.launched).toBe(0);
+  expect(deletePosts()).toEqual({ appDeletePosts: 0, pdsDeletePosts: 0 });
+});
+
+test('coverage claim with an unindexed independent write fails with named evidence and cleans up PDS B', async () => {
+  const { deps, browserCalls, browserRequests, deletePosts } = mockDependencies({ neverIndexPdsB: true });
+  const capture = ioCapture();
+  const ingestSpec = { ...spec, run: (context: NodeGateContext) => runNodeIngest(context, deps) };
+  const env = { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' };
+
+  expect(await runNodeGate(ingestSpec, env, capture.io)).toBe(1);
+
+  const evidence = JSON.parse(capture.output().stdout) as {
+    schemaVersion: number;
+    result: string;
+    subjects: Array<{ did: string; uri: string | null; unresolved?: boolean }>;
+    results: { coverageFailure?: Record<string, unknown> };
+    cleanup: string;
+    failures: string[];
+  };
+  expect(evidence.schemaVersion).toBe(3);
+  expect(evidence.result).toBe('failed');
+  expect(evidence.results.coverageFailure).toEqual({
+    outcome: 'indexing_unavailable',
+    did: DID_B,
+    reason: 'not_indexed_before_deadline',
+    appCreateCallsForDid: 0,
+  });
+  expect(evidence.failures).toContain('Node ingest failed during PDS B scrobble indexing');
+  const externalSubject = evidence.subjects.find((subject) => subject.did === DID_B);
+  expect(externalSubject).toMatchObject({
+    uri: expect.stringMatching(new RegExp(`^at://${DID_B}/`)),
+    unresolved: false,
+  });
+  expect(
+    browserRequests.filter((request) => request.path === '/api/v1/scrobbles' && request.method === 'POST'),
+  ).toHaveLength(1);
+  expect(browserCalls.launched).toBe(1);
+  expect(deletePosts()).toMatchObject({ appDeletePosts: 1, pdsDeletePosts: 1 });
+  expect(evidence.cleanup).toContain(`${externalSubject?.uri} deleted and reconciled absent (pdsB)`);
+});
+
+test('an app error while waiting for the independent write is not reported as missing coverage', async () => {
+  const { deps } = mockDependencies({ failPdsBStatus: true });
+  const capture = ioCapture();
+  const ingestSpec = { ...spec, run: (context: NodeGateContext) => runNodeIngest(context, deps) };
+  expect(await runNodeGate(ingestSpec, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' }, capture.io)).toBe(1);
+  const evidence = JSON.parse(capture.output().stdout) as { failures: string[]; results: Record<string, unknown> };
+  expect(evidence.failures).toContain('Node ingest failed during PDS B scrobble indexing');
+  expect(evidence.results.coverageFailure).toBeUndefined();
+});
+
+test('cleanup sends the PDS B delete while the app A delete operation is still pending', async () => {
+  const { deps, deletePosts } = mockDependencies({ failPdsBStatus: true, holdLocalDelete: true });
+  const failures: string[] = [];
+  const cleanup: string[] = [];
+  await runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' }), deps);
+  expect(deletePosts()).toMatchObject({ appDeletePosts: 1, pdsDeletePosts: 1 });
+  expect(failures).toContain('Node ingest failed during PDS B scrobble indexing');
 });
 
 test.each([undefined, '', '60'])(
@@ -448,6 +754,7 @@ test('mocked app UI and PDS flow emits verifier-compatible CID and absence field
     statusCid: CID_A,
     indexedCid: CID_A,
     verifiedCid: CID_A,
+    indexedRevision: REV_PRESENT,
     lagMs: 2000,
   });
   expect(result.results.externalPublish).toMatchObject({
@@ -456,7 +763,9 @@ test('mocked app UI and PDS flow emits verifier-compatible CID and absence field
     statusCid: CID_B,
     indexedCid: CID_B,
     verifiedCid: CID_B,
+    indexedRevision: REV_PRESENT,
   });
+  expect(result.results.coverageFailure).toBeUndefined();
   expect(result.results.deleteReconcile).toEqual([
     expect.objectContaining({ uri: URI_A, via: 'app', absentVerified: true, method: 'exclusionProof' }),
     expect.objectContaining({ via: 'pdsB', absentVerified: true, method: 'exclusionProof' }),
@@ -807,11 +1116,13 @@ test('a forever-pending browser launch is terminated before evidence can return'
 });
 
 test('Node ingest reaps the actual owned startup process before returning timeout evidence', async () => {
+  const owner = createOwnedIngestTestOwner('startup timeout fixture');
   const { deps } = mockDependencies();
   const fixtureDir = await mkdtemp(join(tmpdir(), 'atmusic-ingest-test-'));
+  owner.deferCleanup(() => rmSync(fixtureDir, { recursive: true, force: true }));
   const pidFile = join(fixtureDir, 'pid');
   deps.startBrowser = (launchDeadlineAt, cleanupDeadlineAt) =>
-    startOwnedChromium({
+    owner.startChromium({
       interactive: false,
       launchDeadlineAt,
       cleanupDeadlineAt,
@@ -824,46 +1135,192 @@ test('Node ingest reaps the actual owned startup process before returning timeou
   const failures: string[] = [];
   const cleanup: string[] = [];
   const startedAt = performance.now();
-  await runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '1' }), deps);
-  const pid = Number(await readFile(pidFile, 'utf8'));
-  const emittedFailures = [...failures];
-  const emittedCleanup = [...cleanup];
+  try {
+    await runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '1' }), deps);
+    const pid = Number(await readFile(pidFile, 'utf8'));
+    const emittedFailures = [...failures];
+    const emittedCleanup = [...cleanup];
 
-  expect(performance.now() - startedAt).toBeLessThan(1_300);
-  expect(() => process.kill(pid, 0)).toThrow();
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  expect(failures).toEqual(emittedFailures);
-  expect(cleanup).toEqual(emittedCleanup);
-  expect(failures).toContain('Node ingest failed during PDS identity checks');
-  await rm(fixtureDir, { recursive: true, force: true });
+    expect(performance.now() - startedAt).toBeLessThan(1_300);
+    expect(() => process.kill(pid, 0)).toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(failures).toEqual(emittedFailures);
+    expect(cleanup).toEqual(emittedCleanup);
+    expect(failures).toContain('Node ingest failed during PDS identity checks');
+  } finally {
+    await owner.cleanup();
+  }
 });
 
-test('a stalled actual owned Chromium is killed within the ingest teardown reserve', async () => {
+test('controlled completed teardown removes a stopped ready Chromium before the virtual hard deadline', async () => {
+  const owner = createOwnedIngestTestOwner('completed ingest teardown');
+  const clock = owner.useControlledBudgetClock();
+  const budget = ingestBudget(clock.startedAt);
   const { deps } = mockDependencies();
-  let owned: ReturnType<typeof startOwnedChromium> | undefined;
-  deps.startBrowser = (launchDeadlineAt, cleanupDeadlineAt) => {
-    owned = startOwnedChromium({ interactive: false, launchDeadlineAt, cleanupDeadlineAt });
-    return {
-      ...owned,
-      ready: owned.ready.then((browser) => {
-        if (owned?.pid !== undefined) process.kill(-owned.pid, 'SIGSTOP');
-        return browser;
-      }),
-    };
-  };
+  const stopped = installStoppedBrowser(owner, deps);
+  const rmProbe = rootRmProbe(owner, () => stopped.launch()?.root, 'allow');
   const failures: string[] = [];
   const cleanup: string[] = [];
-  const startedAt = performance.now();
-  await runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '3' }), deps);
-  const elapsedMs = performance.now() - startedAt;
+  let ingest: Promise<Awaited<ReturnType<typeof runNodeIngest>>> | undefined;
+  try {
+    ingest = runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '3' }), deps);
+    await stopped.contextRequested;
+    await clock.advanceTo(budget.launchDeadlineAt);
+    await stopped.browserCloseRequested;
+    await clock.advanceTo(budget.recoveryDeadlineAt);
+    await rmProbe.started;
+    await ingest;
+    await rmProbe.settled;
+    const launch = stopped.launch()!;
+    const status = stopped.termination();
+    const evidence = {
+      readyFulfilled: stopped.readyFulfilled(),
+      sigstopSucceeded: stopped.sigstopSucceeded(),
+      status,
+      failures,
+      cleanup,
+      rootExists: existsSync(launch.root),
+      rmSucceeded: rmProbe.state.succeeded,
+      rmError: rmProbe.state.error,
+      virtualNow: clock.now(),
+      deadlineAt: budget.deadlineAt,
+    };
+    expect(stopped.readyFulfilled(), JSON.stringify(evidence)).toBe(true);
+    expect(stopped.sigstopSucceeded(), JSON.stringify(evidence)).toBe(true);
+    expect(clock.now() - clock.startedAt, JSON.stringify(evidence)).toBeLessThanOrEqual(3_000);
+    expect(clock.now(), JSON.stringify(evidence)).toBeLessThan(budget.deadlineAt);
+    expect(status, JSON.stringify(evidence)).toEqual({
+      processStopped: true,
+      connectionSettled: true,
+      profileRemoved: true,
+    });
+    expect(processAlive(launch.pid!), JSON.stringify(evidence)).toBe(false);
+    owner.assertGroupGone(launch.pid!);
+    await expect(access(launch.root), JSON.stringify(evidence)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(rmProbe.state.succeeded).toBe(true);
+    expect(rmProbe.state.error).toBeUndefined();
+    expect(failures).not.toContain('owned browser process termination was not confirmed during teardown');
+    expect(failures).not.toContain('owned browser temporary profile removal was not confirmed during teardown');
+    expect(cleanup).not.toContain(
+      'owned browser temporary profile removal was not confirmed; inspect the runner temp directory',
+    );
+  } finally {
+    rmProbe.release();
+    await owner.cleanup();
+    if (ingest !== undefined) await ingest.catch(() => undefined);
+  }
+});
 
-  expect(owned).toBeDefined();
-  expect(elapsedMs).toBeLessThan(3_100);
-  expect(failures).not.toContain('owned browser process termination was not confirmed during teardown');
-  expect(cleanup).not.toContain('owned browser process termination was not confirmed; inspect the runner process');
-  expect(owned!.pid).toBeDefined();
-  expect(() => process.kill(owned!.pid!, 0)).toThrow();
-  await expect(access(owned!.root)).rejects.toMatchObject({ code: 'ENOENT' });
+test('controlled deadline expiry reports failed rm until the held real removal completes', async () => {
+  const owner = createOwnedIngestTestOwner('expired ingest teardown');
+  const clock = owner.useControlledBudgetClock();
+  const budget = ingestBudget(clock.startedAt);
+  const { deps } = mockDependencies();
+  const stopped = installStoppedBrowser(owner, deps);
+  const rmProbe = rootRmProbe(owner, () => stopped.launch()?.root, 'hold');
+  const failures: string[] = [];
+  const cleanup: string[] = [];
+  let ingest: Promise<Awaited<ReturnType<typeof runNodeIngest>>> | undefined;
+  try {
+    ingest = runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '3' }), deps);
+    await stopped.contextRequested;
+    await clock.advanceTo(budget.launchDeadlineAt);
+    await stopped.browserCloseRequested;
+    await clock.advanceTo(budget.recoveryDeadlineAt);
+    await rmProbe.started;
+    expect(rmProbe.state.succeeded).toBe(false);
+    await clock.advanceTo(budget.deadlineAt);
+    await ingest;
+    const launch = stopped.launch()!;
+    const status = stopped.termination();
+    const rootExistsOnReturn = existsSync(launch.root);
+    const evidence = {
+      readyFulfilled: stopped.readyFulfilled(),
+      sigstopSucceeded: stopped.sigstopSucceeded(),
+      rmSettled: false,
+      rmSucceeded: rmProbe.state.succeeded,
+      rmError: rmProbe.state.error,
+      status,
+      rootExistsOnReturn,
+      failures,
+      cleanup,
+      virtualNow: clock.now(),
+      deadlineAt: budget.deadlineAt,
+    };
+    expect(clock.now(), JSON.stringify(evidence)).toBe(budget.deadlineAt);
+    expect(stopped.readyFulfilled(), JSON.stringify(evidence)).toBe(true);
+    expect(stopped.sigstopSucceeded(), JSON.stringify(evidence)).toBe(true);
+    expect(status, JSON.stringify(evidence)).toEqual({
+      processStopped: true,
+      connectionSettled: true,
+      profileRemoved: false,
+    });
+    expect(processAlive(launch.pid!), JSON.stringify(evidence)).toBe(false);
+    owner.assertGroupGone(launch.pid!);
+    expect(rootExistsOnReturn, JSON.stringify(evidence)).toBe(true);
+    expect(
+      failures.some((failure) => failure.startsWith('Node ingest failed during ')),
+      JSON.stringify(evidence),
+    ).toBe(true);
+    expect(failures).toContain('owned browser temporary profile removal was not confirmed during teardown');
+    expect(cleanup).toContain(
+      'owned browser temporary profile removal was not confirmed; inspect the runner temp directory',
+    );
+    expect(failures).not.toContain('owned browser process termination was not confirmed during teardown');
+
+    rmProbe.release();
+    await rmProbe.settled;
+    expect(rmProbe.state.succeeded).toBe(true);
+    expect(rmProbe.state.error).toBeUndefined();
+    expect(existsSync(launch.root)).toBe(false);
+  } finally {
+    rmProbe.release();
+    await owner.cleanup();
+    if (ingest !== undefined) await ingest.catch(() => undefined);
+  }
+});
+
+test('a rejected owned-root rm is reported and is not mistaken for successful cleanup', async () => {
+  const owner = createOwnedIngestTestOwner('rejected ingest rm');
+  const clock = owner.useControlledBudgetClock();
+  const budget = ingestBudget(clock.startedAt);
+  const { deps } = mockDependencies();
+  const stopped = installStoppedBrowser(owner, deps);
+  const rmProbe = rootRmProbe(owner, () => stopped.launch()?.root, 'reject');
+  const failures: string[] = [];
+  const cleanup: string[] = [];
+  let ingest: Promise<Awaited<ReturnType<typeof runNodeIngest>>> | undefined;
+  try {
+    ingest = runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '3' }), deps);
+    await stopped.contextRequested;
+    await clock.advanceTo(budget.launchDeadlineAt);
+    await stopped.browserCloseRequested;
+    await clock.advanceTo(budget.recoveryDeadlineAt);
+    await rmProbe.started;
+    await rmProbe.settled;
+    await ingest;
+    const launch = stopped.launch()!;
+    const status = stopped.termination();
+    const evidence = { status, rmSucceeded: rmProbe.state.succeeded, rmError: rmProbe.state.error, failures, cleanup };
+    expect(stopped.readyFulfilled(), JSON.stringify(evidence)).toBe(true);
+    expect(stopped.sigstopSucceeded(), JSON.stringify(evidence)).toBe(true);
+    expect(status, JSON.stringify(evidence)).toMatchObject({
+      processStopped: true,
+      connectionSettled: true,
+      profileRemoved: false,
+    });
+    expect(rmProbe.state.succeeded).toBe(false);
+    expect(rmProbe.state.error).toBe('injected owned-root rm failure');
+    expect(existsSync(launch.root)).toBe(true);
+    expect(failures).toContain('owned browser temporary profile removal was not confirmed during teardown');
+    expect(cleanup).toContain(
+      'owned browser temporary profile removal was not confirmed; inspect the runner temp directory',
+    );
+  } finally {
+    rmProbe.release();
+    await owner.cleanup();
+    if (ingest !== undefined) await ingest.catch(() => undefined);
+  }
 });
 
 test.each([1_100, 1_500])('browser startup scheduled at %d ms is canceled at the launch deadline', async (launchMs) => {

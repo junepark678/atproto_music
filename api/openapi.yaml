@@ -4,7 +4,7 @@
   "info": {
     "title": "AT Protocol Music API",
     "version": "1.2.0",
-    "description": "API contract v1.2 from docs/planning/API.md as amended by ADR 0004 §9 (docs/adr/0004-cloudflare-workers.md) and ADR 0005 B14 (docs/adr/0005-local-node-host-and-compat-apis.md §5.7, §16). A route in this specification is not a claim that the current executable implements it. Every v1.1 route and payload is unchanged except the additive optional Scrobble fields (ADR 0005 §6.2); no v1.1 read route reads a session, cookie, CSRF token or Origin header. v1.2 adds the confidential OAuth client (BFF) routes: sign-in, cookie sessions (__Host-atmusic_session) with CSRF (Origin plus X-CSRF-Token) on every unsafe cookie route, server writes into one outbox (202 Accepted with an Operation), the account, credential, link and import routes, and the dynamic /oauth/client-metadata.json and /oauth/jwks.json. The Last.fm 2.0 API (/2.0/) and the ListenBrainz API (/1/) are specified in ADR 0005 §7 and §8 and docs/compat/{lastfm,listenbrainz}.md, not here. Schema and transport fixtures use reserved identities and a fixture-only namespace; production publication requires an owner-controlled prefix. All application JSON objects are closed; absent optional fields are omitted, not null/empty. No response returns upstream access/refresh tokens, DPoP keys or private signing keys; the server holds them sealed at rest (ADR 0005 §5.5)."
+    "description": "API contract v1.2 from docs/planning/API.md as amended by ADR 0004 §9 (docs/adr/0004-cloudflare-workers.md) and ADR 0005 B14 (docs/adr/0005-local-node-host-and-compat-apis.md §5.7, §16). A route in this specification is not a claim that the current executable implements it. Every v1.1 route and payload is unchanged except additive optional Scrobble fields (ADR 0005 §6.2); no v1.1 read route reads a session, cookie, CSRF token or Origin header. Draft B23 adds optional MusicBrainz fields to Scrobble and Love DTOs and unambiguous MBIDs to Statistics without changing required fields or routes. v1.2 adds the confidential OAuth client (BFF) routes: sign-in, cookie sessions (__Host-atmusic_session) with CSRF (Origin plus X-CSRF-Token) on every unsafe cookie route, server writes into one outbox (202 Accepted with an Operation), the account, credential, link and import routes, and the dynamic /oauth/client-metadata.json and /oauth/jwks.json. The Last.fm 2.0 API (/2.0/) and the ListenBrainz API (/1/) are specified in ADR 0005 §7 and §8 and docs/compat/{lastfm,listenbrainz}.md, not here. Schema and transport fixtures use reserved identities and a fixture-only namespace; production publication requires an owner-controlled prefix. All application JSON objects are closed; absent optional fields are omitted, not null/empty. No response returns upstream access/refresh tokens, DPoP keys or private signing keys; the server holds them sealed at rest (ADR 0005 §5.5). Additive N1 B22 draft: detailed user now-playing and signed-in followed now-playing feed DTOs."
   },
   "servers": [
     {
@@ -1432,7 +1432,7 @@
       "get": {
         "operationId": "oauth_callback",
         "summary": "OAuth callback",
-        "description": "Completes the code exchange (ADR 0005 §5.5–§5.7). It requires the __Host-atmusic_oauth cookie whose SHA-256 equals the state binding, always clears that cookie, applies the sign-in policy to the session sub, checks the identity binding, admits the DID, sets __Host-atmusic_session and answers 303 to / (or a known SPA returnTo). An AS error such as access_denied is 303 to /signin?error=denied. A replayed, expired or unknown state, a cookie mismatch or a definite identity mismatch is 403 oauth_binding_mismatch and stores no session; a refused DID is 403 signin_not_allowed (revoked upstream, nothing stored); an identity-resolution error is 502 oauth_upstream with no session cookie.",
+        "description": "Completes the code exchange (ADR 0005 §5.5–§5.7). It requires the __Host-atmusic_oauth cookie whose SHA-256 equals the state binding, always clears that cookie, applies the sign-in policy to the session sub, checks the identity binding, admits the DID, sets __Host-atmusic_session and answers 303 to / (or a known SPA returnTo). An AS error is 303 to /signin?error=denied (access_denied) or /signin?error=provider. A replayed, expired or unknown state, a cookie mismatch or a definite identity mismatch is 403 oauth_binding_mismatch and stores no session; a refused DID is 403 signin_not_allowed (revoked upstream, nothing stored); an identity-resolution error is 502 oauth_upstream with no session cookie. A browser page navigation that accepts text/html gets each of these refusals as 303 to /signin?error=expired, mismatch, not_allowed or provider instead of the JSON body; the cookies are the same.",
         "x-contract": "1.2",
         "security": [],
         "x-auth-mode": "oauth-binding",
@@ -1455,11 +1455,11 @@
         ],
         "responses": {
           "303": {
-            "description": "Signed in, or the AS reported an error.",
+            "description": "Signed in, the AS reported an error, or a browser page navigation was refused.",
             "headers": {
               "Location": {
                 "required": true,
-                "description": "/ or a known SPA path, or /signin?error=denied.",
+                "description": "/ or a known SPA path, or /signin?error= with denied, expired, mismatch, not_allowed or provider.",
                 "schema": {
                   "type": "string",
                   "pattern": "^/"
@@ -4235,24 +4235,6 @@
               }
             }
           },
-          "401": {
-            "description": "No valid session cookie.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "examples": {
-                  "fixture": {
-                    "$ref": "#/components/examples/v1.2-error-401"
-                  }
-                }
-              }
-            },
-            "x-error-codes": [
-              "unauthenticated"
-            ]
-          },
           "400": {
             "description": "The query does not carry exactly one well-formed state and token, or the state is unknown, used or expired. Nothing is stored.",
             "content": {
@@ -4269,6 +4251,24 @@
             },
             "x-error-codes": [
               "bad_request"
+            ]
+          },
+          "401": {
+            "description": "No valid session cookie.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/v1.2-error-401"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthenticated"
             ]
           },
           "403": {
@@ -5450,6 +5450,283 @@
           }
         }
       }
+    },
+    "/api/v1/users/{did}/now-playing": {
+      "get": {
+        "operationId": "user_now_playing",
+        "summary": "User now playing",
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DidPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "no-store"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NowPlayingResponse"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/v1.2-now-playing-response"
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid DID",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "no-store"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-422"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "validation_failed"
+            ]
+          },
+          "429": {
+            "description": "Rate limited",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "no-store"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
+          }
+        },
+        "x-auth-mode": "public-owner-session",
+        "x-contract": "1.2"
+      }
+    },
+    "/api/v1/feed/now-playing": {
+      "get": {
+        "operationId": "now_playing_feed",
+        "summary": "Followed accounts now playing",
+        "security": [
+          {
+            "SessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "no-store"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NowPlayingFeed"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/v1.2-now-playing-feed"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "no-store"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/v1.2-error-401"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthenticated"
+            ]
+          },
+          "429": {
+            "description": "Rate limited",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "no-store"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
+          }
+        },
+        "x-auth-mode": "session",
+        "x-contract": "1.2"
+      }
+    },
+    "/api/v1/cover-art/{releaseMbid}": {
+      "get": {
+        "operationId": "cover_art",
+        "summary": "Cached cover art",
+        "description": "Returns a locally cached Cover Art Archive image. This request never fetches upstream.",
+        "parameters": [
+          {
+            "name": "releaseMbid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached image bytes",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/cover-art-jpeg"
+                  }
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/cover-art-png"
+                  }
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/cover-art-webp"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Cached cover art is absent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-404"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "422": {
+            "description": "Release UUID is invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-422"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "validation_failed"
+            ]
+          }
+        },
+        "security": [],
+        "x-auth-mode": "public"
+      }
     }
   },
   "components": {
@@ -5832,9 +6109,111 @@
           },
           "musicService": {
             "$ref": "#/components/schemas/MusicService"
+          },
+          "musicbrainz": {
+            "$ref": "#/components/schemas/MusicBrainzMatch"
           }
         },
         "description": "An indexed, proof-verified scrobble. The fields albumArtist through musicService are additive optional v1.2 fields (ADR 0005 §6.2); they are omitted when the record has none."
+      },
+      "MusicBrainzMatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Optional enrichment from an unambiguous local MusicBrainz match. It never replaces submitted display metadata or causes a read-path upstream request.",
+        "required": [
+          "recordingMbid",
+          "title",
+          "artistCredit",
+          "artistMbids",
+          "matchedBy",
+          "syncedAt"
+        ],
+        "properties": {
+          "recordingMbid": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "title": {
+            "$ref": "#/components/schemas/MusicText"
+          },
+          "artistCredit": {
+            "type": "string"
+          },
+          "artistMbids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Uuid"
+            }
+          },
+          "releaseMbid": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "releaseTitle": {
+            "$ref": "#/components/schemas/MusicText"
+          },
+          "releaseGroupMbid": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "durationSeconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "matchedBy": {
+            "type": "string",
+            "enum": [
+              "mbid",
+              "search"
+            ]
+          },
+          "syncedAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "Love": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "uri",
+          "cid",
+          "did",
+          "artist",
+          "track",
+          "createdAt",
+          "indexedAt"
+        ],
+        "properties": {
+          "uri": {
+            "$ref": "#/components/schemas/AtUri"
+          },
+          "cid": {
+            "$ref": "#/components/schemas/Cid"
+          },
+          "did": {
+            "$ref": "#/components/schemas/Did"
+          },
+          "artist": {
+            "$ref": "#/components/schemas/MusicText"
+          },
+          "track": {
+            "$ref": "#/components/schemas/MusicText"
+          },
+          "album": {
+            "$ref": "#/components/schemas/MusicText"
+          },
+          "recordingMbid": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "indexedAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "musicbrainz": {
+            "$ref": "#/components/schemas/MusicBrainzMatch"
+          }
+        },
+        "description": "A loved track read DTO. MusicBrainz enrichment is optional and never replaces submitted artist, track or album values."
       },
       "Follow": {
         "type": "object",
@@ -5978,6 +6357,9 @@
                 "scrobbleCount": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "artistMbid": {
+                  "$ref": "#/components/schemas/Uuid"
                 }
               }
             }
@@ -6002,6 +6384,9 @@
                 "scrobbleCount": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "recordingMbid": {
+                  "$ref": "#/components/schemas/Uuid"
                 }
               }
             }
@@ -6026,6 +6411,12 @@
                 "scrobbleCount": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "releaseMbid": {
+                  "$ref": "#/components/schemas/Uuid"
+                },
+                "releaseGroupMbid": {
+                  "$ref": "#/components/schemas/Uuid"
                 }
               }
             }
@@ -7291,6 +7682,18 @@
           "forwardNowPlaying": {
             "type": "boolean"
           },
+          "sync": {
+            "type": "object", "additionalProperties": false,
+            "required": ["backfill", "pullEnabled", "queued", "failed"],
+            "properties": {
+              "backfill": {"type": "object", "description": "done counts eligible indexed-history items settled by enqueue or skip; total counts eligible candidate work discovered so far (including duplicate skips) and can grow while state is running. These are queue-work progress counts, not upstream deliveries.", "additionalProperties": false, "required": ["state", "done", "total"], "properties": {"state": {"enum": ["pending", "running", "done", "skipped"]}, "done": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 0}, "lastError": {"enum": ["retry_exhausted"]}}},
+              "pullEnabled": {"type": "boolean"}, "lastSuccessAt": {"$ref": "#/components/schemas/Timestamp"},
+              "holdReason": {"enum": ["session_missing", "reauth_required", "publication_disabled", "scope_insufficient", "session_restore_transient", "legacy_dedupe_coverage", "staging_capacity", "credential_unavailable", "lastfm_not_configured", "listenbrainz_not_configured", "listenbrainz_page_saturated", "upstream_unauthorized", "upstream_retry", "retry_exhausted", "remote_user_not_found", "lastfm_key_rejected", "lastfm_error"]},
+              "needsReauth": {"type": "boolean", "description": "True only for a missing or expired OAuth session."},
+              "lastFailureAt": {"$ref": "#/components/schemas/Timestamp"}, "lastError": {"type": ["string", "null"], "pattern": "^[a-z0-9_]{1,64}$"},
+              "lastPulledAt": {"$ref": "#/components/schemas/Timestamp"}, "queued": {"type": "integer", "minimum": 0}, "failed": {"type": "integer", "minimum": 0}
+            }
+          },
           "status": {
             "enum": [
               "active",
@@ -7364,7 +7767,8 @@
           },
           "forwardNowPlaying": {
             "type": "boolean"
-          }
+          },
+          "pullEnabled": {"type": "boolean"}
         }
       },
       "ImportJob": {
@@ -7496,6 +7900,173 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 64
+          }
+        }
+      },
+      "NowPlaying": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "artist",
+          "track",
+          "startedAt",
+          "updatedAt",
+          "expiresAt",
+          "source"
+        ],
+        "properties": {
+          "artist": {
+            "type": "string"
+          },
+          "track": {
+            "type": "string"
+          },
+          "album": {
+            "type": "string"
+          },
+          "albumArtist": {
+            "type": "string"
+          },
+          "trackNumber": {
+            "type": "integer"
+          },
+          "durationSeconds": {
+            "type": "integer"
+          },
+          "recordingMbid": {
+            "type": "string"
+          },
+          "releaseMbid": {
+            "type": "string"
+          },
+          "releaseGroupMbid": {
+            "type": "string"
+          },
+          "artistMbids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "isrc": {
+            "type": "string"
+          },
+          "startedAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "expiresAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "scrobbledAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "client": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            }
+          },
+          "musicService": {
+            "type": "string"
+          },
+          "mediaPlayer": {
+            "type": "string"
+          },
+          "musicbrainz": {
+            "$ref": "#/components/schemas/MusicBrainzMatch",
+            "description": "Optional local match for this exact artist/track/album tuple. Added after visibility filtering; never fetched from MusicBrainz during the read."
+          },
+          "source": {
+            "enum": [
+              "lastfm",
+              "listenbrainz",
+              "web"
+            ]
+          },
+          "shared": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NowPlayingResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "nowPlaying",
+          "serverTime"
+        ],
+        "properties": {
+          "nowPlaying": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NowPlaying"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "serverTime": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "NowPlayingFeedItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "did",
+          "handle",
+          "nowPlaying"
+        ],
+        "properties": {
+          "did": {
+            "$ref": "#/components/schemas/Did"
+          },
+          "handle": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Handle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "nowPlaying": {
+            "$ref": "#/components/schemas/NowPlaying"
+          }
+        }
+      },
+      "NowPlayingFeed": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "serverTime"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "$ref": "#/components/schemas/NowPlayingFeedItem"
+            }
+          },
+          "serverTime": {
+            "$ref": "#/components/schemas/Timestamp"
           }
         }
       }
@@ -7694,7 +8265,7 @@
           "type": "string",
           "maxLength": 128
         },
-        "description": "An AS error such as access_denied: 303 to /signin?error=denied."
+        "description": "An AS error: 303 to /signin?error=denied (access_denied) or /signin?error=provider."
       },
       "LinkState": {
         "name": "state",
@@ -7757,6 +8328,21 @@
       "scrobble": {
         "summary": "Reserved offline schema fixture; not public publication evidence.",
         "externalValue": "examples/scrobble.json"
+      },
+      "love": {
+        "summary": "Reserved offline Love DTO fixture; not public publication evidence.",
+        "externalValue": "examples/love.json",
+        "x-schema": "Love"
+      },
+      "scrobble-musicbrainz": {
+        "summary": "Reserved offline Scrobble MusicBrainz DTO fixture; not public publication evidence.",
+        "externalValue": "examples/scrobble-musicbrainz.json",
+        "x-schema": "Scrobble"
+      },
+      "stats-musicbrainz": {
+        "summary": "Reserved offline Statistics MBID fixture; not public publication evidence.",
+        "externalValue": "examples/stats-musicbrainz.json",
+        "x-schema": "Statistics"
       },
       "scrobble-page": {
         "summary": "Reserved offline schema fixture; not public publication evidence.",
@@ -8006,6 +8592,26 @@
       "v1.2-import-input": {
         "summary": "v1.2 request fixture.",
         "externalValue": "examples/v1.2/import-input.json"
+      },
+      "v1.2-now-playing-response": {
+        "summary": "N1 response fixture.",
+        "externalValue": "examples/v1.2/now-playing-response.json"
+      },
+      "v1.2-now-playing-feed": {
+        "summary": "N1 response fixture.",
+        "externalValue": "examples/v1.2/now-playing-feed.json"
+      },
+      "cover-art-jpeg": {
+        "summary": "Tiny binary fixture described by the validator adapter.",
+        "externalValue": "examples/cover-art-jpeg.json"
+      },
+      "cover-art-png": {
+        "summary": "Tiny binary fixture described by the validator adapter.",
+        "externalValue": "examples/cover-art-png.json"
+      },
+      "cover-art-webp": {
+        "summary": "Tiny binary fixture described by the validator adapter.",
+        "externalValue": "examples/cover-art-webp.json"
       }
     },
     "securitySchemes": {

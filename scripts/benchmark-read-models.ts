@@ -140,6 +140,13 @@ const timing = {
   properties: { statements: int, coldMs: num, ...percentiles.properties },
 } as const;
 
+const routeSummary = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['requests', 'errors', 'p95Ms'],
+  properties: { requests: int, errors: int, p95Ms: num },
+};
+
 export const BENCH_REPORT_SCHEMA = {
   $schema: 'https://json-schema.org/draft/2020-12/schema',
   $id: 'https://atmusic.invalid/schemas/read-models-benchmark-3.json',
@@ -181,6 +188,11 @@ export const BENCH_REPORT_SCHEMA = {
         'totalMemoryBytes',
         'cgroupCpuMax',
         'cgroupMemoryMax',
+        'cgroupSwapMax',
+        'cpuAffinity',
+        'commit',
+        'bundleSha256',
+        'command',
         'timerIntegerMs',
       ],
       properties: {
@@ -195,6 +207,11 @@ export const BENCH_REPORT_SCHEMA = {
         totalMemoryBytes: { type: 'integer', minimum: 1 },
         cgroupCpuMax: nullableStr,
         cgroupMemoryMax: nullableStr,
+        cgroupSwapMax: nullableStr,
+        cpuAffinity: str,
+        commit: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+        bundleSha256: { type: ['string', 'null'], pattern: '^[0-9a-f]{64}$' },
+        command: str,
         timerIntegerMs: { type: 'boolean' },
       },
     },
@@ -217,19 +234,19 @@ export const BENCH_REPORT_SCHEMA = {
         sqlite: { enum: SUPPORTED_PLAN_SQLITE },
         history: {
           const:
-            "SEARCH scrobbles_owner_time (did=?), no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey",
+            "SEARCH scrobbles_owner_time (did=?), no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record",
         },
         global: {
           const:
-            "scrobbles_global_time in order, no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey",
+            "scrobbles_global_time in order, no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record",
         },
         following: {
           const:
-            "SEARCH scrobbles_owner_time per followee and follows_actor_subject, no SCAN; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey",
+            "SEARCH scrobbles_owner_time per followee and follows_actor_subject, no SCAN; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record",
         },
         stats: {
           const:
-            'every scrobbles statement SEARCHes scrobbles_owner_time or scrobbles_stats by DID, no SCAN; in a 7d, 30d or 365d window every scrobbles SEARCH is bounded by did=? AND listened_at>? AND listened_at<?; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey',
+            'every scrobbles statement SEARCHes scrobbles_owner_time or scrobbles_stats by DID, no SCAN; in a 7d, 30d or 365d window every scrobbles SEARCH is bounded by did=? AND listened_at>? AND listened_at<?; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record',
         },
         statsProbesAll: { const: 3 },
         statsProbesWindowed: { const: 4 },
@@ -537,6 +554,7 @@ export const BENCH_REPORT_SCHEMA = {
         'maxMs',
         'targetMs',
         'passed',
+        'routes',
       ],
       properties: {
         endpoints: { type: 'array', minItems: 2, items: str },
@@ -555,6 +573,15 @@ export const BENCH_REPORT_SCHEMA = {
         maxMs: num,
         targetMs: { const: 300 },
         passed: { type: 'boolean' },
+        routes: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['history', 'feed'],
+          properties: {
+            history: routeSummary,
+            feed: routeSummary,
+          },
+        },
       },
     },
     followUps: {
@@ -667,6 +694,11 @@ export interface BenchReport {
     totalMemoryBytes: number;
     cgroupCpuMax: string | null;
     cgroupMemoryMax: string | null;
+    cgroupSwapMax: string | null;
+    cpuAffinity: string;
+    commit: string;
+    bundleSha256: string | null;
+    command: string;
     timerIntegerMs: boolean;
   };
   limit: number;
@@ -732,6 +764,10 @@ export interface BenchReport {
     maxMs: number;
     targetMs: number;
     passed: boolean;
+    routes: {
+      history: { requests: number; errors: number; p95Ms: number };
+      feed: { requests: number; errors: number; p95Ms: number };
+    };
   };
   followUps: Array<{ id: string; summary: string; measured: number; threshold: number }>;
   passed: boolean;
@@ -752,56 +788,80 @@ export function reportErrors(value: unknown): string[] {
 
 const CGROUP_V2_ROOT = '/sys/fs/cgroup';
 
-/** Read the tightest finite v2 CPU and memory limits in the visible cgroup hierarchy. */
+/** This process's v2 cgroup directory, or null when it cannot be determined. */
+function cgroupDirectory(readFile: (path: string) => string | null): string | null {
+  const membership = readFile('/proc/self/cgroup');
+  const line = membership?.split(/\r?\n/).find((entry) => entry.startsWith('0::'));
+  const relativePath = line?.slice(3).trim();
+  if (!relativePath?.startsWith('/') || relativePath.split('/').includes('..')) return null;
+  return resolve(CGROUP_V2_ROOT, `.${relativePath}`);
+}
+
+const positiveInteger = (raw: string | undefined): number | null =>
+  raw !== undefined && /^[1-9][0-9]*$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+
+/** CPUs a cpu.max value allows: Infinity for `max`, null when it is missing or malformed. */
+function cpuQuota(raw: string | null): number | null {
+  const parts = raw?.trim().split(/\s+/) ?? [];
+  const period = positiveInteger(parts[1]);
+  if (parts.length !== 2 || period === null) return null;
+  if (parts[0] === 'max') return Number.POSITIVE_INFINITY;
+  const quota = positiveInteger(parts[0]);
+  return quota === null ? null : quota / period;
+}
+
+/** Bytes a memory.max value allows, as `cpuQuota`. */
+function memoryLimit(raw: string | null): number | null {
+  return raw?.trim() === 'max' ? Number.POSITIVE_INFINITY : positiveInteger(raw?.trim());
+}
+
+/** CPUs in a kernel list such as `0-1,4`, or null when it is malformed. */
+function affinityCount(list: string): number | null {
+  const ids = new Set<number>();
+  for (const part of list.split(',')) {
+    const m = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(part);
+    if (m === null) return null;
+    const [first, last] = [Number(m[1]), Number(m[2] ?? m[1])];
+    if (last < first) return null;
+    for (let cpu = first; cpu <= last; cpu++) ids.add(cpu);
+  }
+  return ids.size;
+}
+
+/**
+ * The tightest finite v2 CPU and memory limits in the visible cgroup hierarchy.
+ * In a container the visible root can hide limits above it, so those need
+ * separate evidence.
+ */
 export function effectiveCgroupLimits(readFile: (path: string) => string | null): {
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
 } {
-  const membership = readFile('/proc/self/cgroup');
-  const line = membership?.split(/\r?\n/).find((entry) => entry.startsWith('0::'));
-  if (line === undefined) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-  const relativePath = line.slice(3).trim();
-  if (!relativePath.startsWith('/') || relativePath.split('/').includes('..'))
-    return { cgroupCpuMax: null, cgroupMemoryMax: null };
-  const current = resolve(CGROUP_V2_ROOT, `.${relativePath}`);
-  if (current !== CGROUP_V2_ROOT && !current.startsWith(`${CGROUP_V2_ROOT}/`))
-    return { cgroupCpuMax: null, cgroupMemoryMax: null };
+  const unknown = { cgroupCpuMax: null, cgroupMemoryMax: null };
+  const current = cgroupDirectory(readFile);
+  if (current === null) return unknown;
 
-  const cpuLimits: Array<{ raw: string; quota: number }> = [];
-  const memoryLimits: Array<{ raw: string; bytes: number }> = [];
+  let cpu = { raw: null as string | null, limit: Number.POSITIVE_INFINITY };
+  let memory = { raw: null as string | null, limit: Number.POSITIVE_INFINITY };
   for (let directory = current; ; directory = dirname(directory)) {
-    const cpuRaw = readFile(join(directory, 'cpu.max'))?.trim();
-    const memoryRaw = readFile(join(directory, 'memory.max'))?.trim();
-    if (cpuRaw === undefined || memoryRaw === undefined) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-
-    const cpuParts = cpuRaw.split(/\s+/);
-    if (cpuParts.length !== 2) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-    const period = Number(cpuParts[1]);
-    if (!Number.isSafeInteger(period) || period <= 0) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-    if (cpuParts[0] !== 'max') {
-      const quota = Number(cpuParts[0]);
-      if (!Number.isSafeInteger(quota) || quota <= 0) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-      cpuLimits.push({ raw: cpuRaw, quota: quota / period });
-    }
-
-    if (memoryRaw !== 'max') {
-      const bytes = Number(memoryRaw);
-      if (!Number.isSafeInteger(bytes) || bytes <= 0) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-      memoryLimits.push({ raw: memoryRaw, bytes });
-    }
-
+    const cpuRaw = readFile(join(directory, 'cpu.max'));
+    const memoryRaw = readFile(join(directory, 'memory.max'));
+    // The kernel gives the root of the hierarchy no limit files: it is unlimited.
+    if (directory === CGROUP_V2_ROOT && cpuRaw === null && memoryRaw === null) break;
+    const cpuLimit = cpuQuota(cpuRaw);
+    const bytes = memoryLimit(memoryRaw);
+    if (cpuLimit === null || bytes === null) return unknown;
+    if (cpuLimit < cpu.limit) cpu = { raw: cpuRaw, limit: cpuLimit };
+    if (bytes < memory.limit) memory = { raw: memoryRaw, limit: bytes };
     if (directory === CGROUP_V2_ROOT) break;
-    const parent = dirname(directory);
-    if (!parent.startsWith(CGROUP_V2_ROOT)) return { cgroupCpuMax: null, cgroupMemoryMax: null };
   }
-
-  return {
-    cgroupCpuMax: cpuLimits.sort((a, b) => a.quota - b.quota)[0]?.raw ?? null,
-    cgroupMemoryMax: memoryLimits.sort((a, b) => a.bytes - b.bytes)[0]?.raw ?? null,
-  };
+  return { cgroupCpuMax: cpu.raw?.trim() ?? null, cgroupMemoryMax: memory.raw?.trim() ?? null };
 }
 
-/** The host facts the report's environment records (besides node, sqlite and the timer resolution). */
+/**
+ * The host facts the report's environment records (besides node, sqlite and the
+ * timer resolution). `readFile` returns null for a file that does not exist.
+ */
 export function hostFacts(readFile: (path: string) => string | null): {
   platform: string;
   arch: string;
@@ -811,7 +871,10 @@ export function hostFacts(readFile: (path: string) => string | null): {
   totalMemoryBytes: number;
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
+  cgroupSwapMax: string | null;
+  cpuAffinity: string;
 } {
+  const cgroup = cgroupDirectory(readFile);
   return {
     platform: platform(),
     arch: arch(),
@@ -819,44 +882,32 @@ export function hostFacts(readFile: (path: string) => string | null): {
     cpuModel: cpus()[0]?.model.trim() || 'unknown',
     logicalCpus: cpus().length,
     totalMemoryBytes: totalmem(),
-    ...effectiveCgroupLimits((path) => {
-      try {
-        return readFile(path);
-      } catch {
-        return null;
-      }
-    }),
+    ...effectiveCgroupLimits(readFile),
+    cgroupSwapMax: cgroup === null ? null : (readFile(join(cgroup, 'memory.swap.max'))?.trim() ?? null),
+    cpuAffinity: readFile('/proc/self/status')?.match(/^Cpus_allowed_list:\s*(.+)$/m)?.[1] ?? 'unknown',
   };
 }
 
 export interface VisibleProfileInput {
   passed: boolean;
-  environment: Pick<BenchReport['environment'], 'cgroupCpuMax' | 'cgroupMemoryMax'>;
+  environment: Pick<BenchReport['environment'], 'cgroupCpuMax' | 'cgroupMemoryMax' | 'cpuAffinity' | 'bundleSha256'>;
   http: Pick<
     BenchReport['http'],
     'paced' | 'intervalMs' | 'warmupRequests' | 'measuredRequests' | 'warmupErrors' | 'errors' | 'elapsedMs'
-  >;
-}
-
-function cpuQuota(raw: string | null): number | null {
-  if (raw === null) return null;
-  const parts = raw.trim().split(/\s+/);
-  if (parts.length !== 2 || parts[0] === 'max') return null;
-  const quota = Number(parts[0]);
-  const period = Number(parts[1]);
-  if (!Number.isSafeInteger(quota) || !Number.isSafeInteger(period) || quota <= 0 || period <= 0) return null;
-  return quota / period;
+  > & { routes: BenchReport['http']['routes'] };
 }
 
 /** Violations of the published M6.2.3 2-vCPU/2-GiB paced profile. */
 export function visibleProfileErrors(report: VisibleProfileInput): string[] {
   const errors: string[] = [];
   if (!report.passed) errors.push('the full benchmark report verdict must pass');
-  const cpus = cpuQuota(report.environment.cgroupCpuMax);
-  if (cpus !== 2) errors.push(`visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed ${cpus ?? 'unavailable'})`);
-  const memory = report.environment.cgroupMemoryMax;
-  if (memory === null || !/^[0-9]+$/.test(memory.trim()) || Number(memory.trim()) !== 2 * 1024 ** 3)
+  const cpuMax = report.environment.cgroupCpuMax;
+  if (cpuQuota(cpuMax) !== 2)
+    errors.push(`visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed ${cpuMax ?? 'unavailable'})`);
+  if (memoryLimit(report.environment.cgroupMemoryMax) !== 2 * 1024 ** 3)
     errors.push('visible cgroup-v2 memory.max must be exactly 2147483648 bytes (2 GiB)');
+  if (affinityCount(report.environment.cpuAffinity) !== 2)
+    errors.push(`the process must be pinned to exactly 2 CPUs (observed ${report.environment.cpuAffinity})`);
   if (report.http.paced !== true || report.http.intervalMs !== PACED_INTERVAL_MS)
     errors.push('HTTP requests must be paced every 100 ms (10 requests/second)');
   if (report.http.warmupRequests !== 300)
@@ -866,6 +917,9 @@ export function visibleProfileErrors(report: VisibleProfileInput): string[] {
     errors.push('HTTP measurement duration must be within 59-62 seconds');
   if (report.http.warmupErrors !== 0 || report.http.errors !== 0)
     errors.push('HTTP warmup and measurement must have zero errors');
+  if (Object.values(report.http.routes).some((r) => r.requests !== 300 || r.errors !== 0 || r.p95Ms >= 300))
+    errors.push('each HTTP route must have 300 measured requests, zero errors, and p95 below 300 ms');
+  if (report.environment.bundleSha256 === null) errors.push('worker/dist/node/main.mjs must be built first');
   return errors;
 }
 
@@ -884,9 +938,11 @@ function environmentRows(r: BenchReport): string[] {
     `| Runner | ${e.runner} |`,
     `| Node / SQLite | ${e.node} / ${e.sqlite} |`,
     `| Host | ${e.platform} ${e.arch} ${e.osRelease}; ${e.cpuModel}; ${e.logicalCpus} logical CPUs; ${fmt(e.totalMemoryBytes)} bytes RAM |`,
-    `| tightest visible cgroup-v2 cpu.max / memory.max | ${e.cgroupCpuMax ?? 'not present'} / ${e.cgroupMemoryMax ?? 'not present'} |`,
+    `| Tightest cgroup cpu.max / memory.max; own memory.swap.max | ${e.cgroupCpuMax ?? 'not present'} / ${e.cgroupMemoryMax ?? 'not present'}; ${e.cgroupSwapMax ?? 'not present'} |`,
+    `| CPU affinity | ${e.cpuAffinity} |`,
+    `| Commit / main bundle SHA-256 | ${e.commit} / ${e.bundleSha256 ?? 'not built'} |`,
+    `| Exact command | \`${e.command}\` |`,
     `| Visible process-profile checks | ${visibleProfileErrors(r).length === 0 ? 'match the paced 2-vCPU / 2-GiB values' : `not met: ${visibleProfileErrors(r).join('; ')}`} |`,
-    '| Host-level resource attestation | Not checked by this runner; required separately for M6.2.3 acceptance |',
     `| Timer | ${e.timerIntegerMs ? 'integer milliseconds' : 'sub-millisecond (performance.now)'} |`,
   ];
 }
@@ -956,7 +1012,9 @@ function reproduce(): string[] {
   return [
     '```sh',
     'run_root="work/bench/m6-$(date -u +%Y%m%dT%H%M%SZ)"',
-    'npx tsx scripts/benchmark-read-models.ts --paced --require-visible-profile --no-docs --out "$run_root/visible-profile/read-models.json"  # visible cgroup checks only; attest host/hidden parents separately',
+    'npx tsx scripts/build-server.ts',
+    'run="systemd-run --user --scope -p CPUQuota=200% -p MemoryMax=2G -p MemorySwapMax=0 -- taskset --cpu-list 0,1 npx tsx scripts/benchmark-read-models.ts --paced --require-visible-profile --no-docs --out $run_root/visible-profile/read-models.json"',
+    'ATMUSIC_BENCH_COMMAND="$run" sh -c "$run"  # the report records the whole command',
     'npx tsx scripts/benchmark-read-models.ts --paced --no-docs --out "$run_root/paced/read-models.json"  # paced local measurement; not M6.2.3 acceptance',
     'npx tsx scripts/benchmark-read-models.ts --no-docs --out "$run_root/unpaced/read-models.json"  # unpaced repository-gate run; never M6.2.3 acceptance',
     '```',
@@ -970,7 +1028,7 @@ export function renderReadModelsDoc(r: BenchReport): string {
   const lines = [
     '# Read-model benchmark (node:sqlite on the Node host)',
     '',
-    `Generated by \`scripts/benchmark-read-models.ts\` from the report of \`${r.generatedBy}\`. Local benchmark verdict: **${r.passed ? 'passed' : 'failed'}**; visible process-profile checks: **${visibleProfileErrors(r).length === 0 ? 'match' : 'not met'}**. This runner does not verify host-level effective limits or an operator attestation; both remain separate requirements for M6.2.3 acceptance. Queries run on node:sqlite (SQLite ${r.environment.sqlite}) in the Node process that serves them (ADR 0005); the index plan is the reproducible quantity and is asserted, timings are recorded beside it. No network is involved.`,
+    `Generated by \`scripts/benchmark-read-models.ts\` from the report of \`${r.generatedBy}\`. Local benchmark verdict: **${r.passed ? 'passed' : 'failed'}**; visible process-profile checks: **${visibleProfileErrors(r).length === 0 ? 'match' : 'not met'}**. Queries run on node:sqlite (SQLite ${r.environment.sqlite}) in the Node process that serves them (ADR 0005); the index plan is the reproducible quantity and is asserted, timings are recorded beside it. No network is involved.`,
     '',
     '## Environment',
     '',
@@ -990,6 +1048,7 @@ export function renderReadModelsDoc(r: BenchReport): string {
     `| Warmup | ${h.warmupRequests} requests, ${h.warmupErrors} errors (excluded from the latencies) |`,
     `| Measured | ${h.measuredRequests} requests in ${fmt(Math.round(h.elapsedMs))} ms, ${h.errors} errors |`,
     `| p95 (nearest rank ${h.p95Rank} of ${h.measuredRequests}) | ${ms(h.p95Ms)} ms; target below ${h.targetMs} ms |`,
+    `| Route p95 | History: ${h.routes.history.p95Ms.toFixed(2)} ms (${h.routes.history.requests} requests, ${h.routes.history.errors} errors); feed: ${h.routes.feed.p95Ms.toFixed(2)} ms (${h.routes.feed.requests} requests, ${h.routes.feed.errors} errors) |`,
     `| Mean / median / p99 / max | ${ms(h.meanMs)} / ${ms(h.p50Ms)} / ${ms(h.p99Ms)} / ${ms(h.maxMs)} ms |`,
     `| Result | ${h.passed ? 'passed' : 'failed'} |`,
     '',
@@ -1036,7 +1095,7 @@ export function renderStatsDoc(r: BenchReport): string {
     '',
     `Generated by \`scripts/benchmark-read-models.ts\` from the report of \`${r.generatedBy}\` (environment in [read_models.md](read_models.md)). Each user's statistics (limit 10) are computed uncached at asOf = ${r.frozenClock} through the production \`statsWithCache\` (a miss, which stores the body), then requested again 250 ms later: the exact cache may reuse the body only after its indexed EXISTS probes show that no row crossed either window bound (ADR 0004 §5.8). Every listen sits at a half-second, so the 250 ms shift is provably empty and the second request is a hit; the hit must equal a fresh uncached computation at the later asOf. Then the production \`bumpStatsVersion\` invalidates the body, and the next request must be a miss that again equals that computation. The miss is checked against an oracle computed in JavaScript from the generated records, not from SQL.`,
     '',
-    `Every uncached statement that reads scrobbles must SEARCH \`scrobbles_owner_time\` or \`scrobbles_stats\` by DID (never SCAN scrobbles) on SQLite ${r.plans.sqlite}; in a 7d, 30d or 365d window every scrobbles search must be bounded by \`did=? AND listened_at>? AND listened_at<?\`, so the rows read stay proportional to the window. Delete visibility naturally SEARCHes \`operations_scrobble_delete_target (did=? AND rkey=?)\`. Uncached over all scales and windows: p50 ${ms(t.stats.p50Ms)} ms, p95 ${ms(t.stats.p95Ms)} ms (${t.stats.runs} calls); cached hits: p50 ${ms(t.statsCached.p50Ms)} ms, p95 ${ms(t.statsCached.p95Ms)} ms (${t.statsCached.runs} calls).`,
+    `Every uncached statement that reads scrobbles must SEARCH \`scrobbles_owner_time\` or \`scrobbles_stats\` by DID (never SCAN scrobbles) on SQLite ${r.plans.sqlite}; in a 7d, 30d or 365d window every scrobbles search must be bounded by \`did=? AND listened_at>? AND listened_at<?\`, so the rows read stay proportional to the window. Delete visibility SEARCHes an indexed record target via \`operations_record_target\` or the partial \`operations_scrobble_delete_target\`. Uncached over all scales and windows: p50 ${ms(t.stats.p50Ms)} ms, p95 ${ms(t.stats.p95Ms)} ms (${t.stats.runs} calls); cached hits: p50 ${ms(t.statsCached.p50Ms)} ms, p95 ${ms(t.statsCached.p95Ms)} ms (${t.statsCached.runs} calls).`,
     '',
     '| Scale | Window | Window rows | Statements | Uncached cold / p50 / p95 ms | Plans indexed | Probes (budget) | Cached p50 / p95 ms | Hit equal | After version bump | Within |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
@@ -1203,7 +1262,12 @@ export function main(argv: readonly string[]): number {
     {
       cwd: join(REPO_ROOT, 'worker'),
       stdio: 'inherit',
-      env: { ...process.env, ATMUSIC_BENCH_OUT: args.out, ATMUSIC_BENCH_PACED: args.paced ? '1' : '0' },
+      env: {
+        ...process.env,
+        ATMUSIC_BENCH_OUT: args.out,
+        ATMUSIC_BENCH_PACED: args.paced ? '1' : '0',
+        ATMUSIC_BENCH_COMMAND: process.env.ATMUSIC_BENCH_COMMAND ?? process.argv.slice(1).join(' '),
+      },
     },
   );
   const vitestReport = existsSync(vitestJson) ? loadVitestJson(vitestJson) : null;
@@ -1224,7 +1288,7 @@ export function main(argv: readonly string[]): number {
     if (args.requireVisibleProfile) {
       if (profileErrors.length === 0) {
         console.log(
-          'benchmark: visible cgroup/request profile checks passed; host-level resource attestation is separate and not checked here; this is not full M6.2.3 acceptance',
+          'benchmark: visible process cgroup, affinity, and paced request profile checks passed; this is not full M6.2.3 acceptance',
         );
       } else {
         console.error(`benchmark: visible M6.2.3 process profile not met:\n${profileErrors.join('\n')}`);

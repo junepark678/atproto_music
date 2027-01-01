@@ -279,6 +279,76 @@ describe('federation acceptance', () => {
     );
   });
 
+  it('bad signature records its exact retry state and recovers to an indexed record', async () => {
+    const a = await seedAcceptance('signature-retry-recovery');
+    const put = await inSocket(a, () =>
+      a.kit.externalPut('Alice', SCROBBLE, 'x02', scrobble('Recovery', '2026-01-15T11:59:40Z', 'Björk')),
+    );
+    const uri = uriOf(ALICE, 'x02');
+    const car = await a.kit.repos.Alice.getRecordCar(SCROBBLE, 'x02');
+    const invalid = await corruptSignature(car);
+    a.kit.pds.Alice.fail({ nsid: GET_RECORD }, { kind: 'respond', respond: () => carResponse(invalid) });
+    const failedBefore = await a.inDo((db) => counter(db, 'verify_failed', 'bad_signature'));
+    await a.alarmsUntil((db) => counter(db, 'verify_failed', 'bad_signature') === failedBefore + 1, { max: 10 });
+    const retry = await a.inDo((db) =>
+      db.one<{ attempts: number; due_at: number; last_error: string }>(
+        'SELECT attempts,due_at,last_error FROM hints WHERE uri = ?',
+        uri,
+      ),
+    );
+    expect(retry).toMatchObject({ attempts: 1, last_error: 'verify:bad_signature' });
+    expect(retry!.due_at - a.kit.clock.nowMs()).toBe(1_000);
+    expect(await a.inDo((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri))).toBeNull();
+
+    a.kit.pds.Alice.faults.clear();
+    a.kit.clock.advance(retry!.due_at - a.kit.clock.nowMs());
+    await a.alarm();
+    await a.alarmsUntil((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri) !== null, { max: 10 });
+    const remote = await a.kit.repos.Alice.getRecord(SCROBBLE, 'x02');
+    expect(remote).not.toBeNull();
+    if (!remote) throw new Error('verified remote record disappeared');
+    const indexed = await a.inDo((db) =>
+      db.one<{ cid: string; artist: string; track: string; listened_at: string }>(
+        'SELECT cid, artist, track, listened_at FROM scrobbles WHERE uri = ?',
+        uri,
+      ),
+    );
+    expect(indexed).toEqual({
+      cid: remote.cid,
+      artist: (remote.value as { artist: string }).artist,
+      track: (remote.value as { track: string }).track,
+      listened_at: (remote.value as { listenedAt: string }).listenedAt.replace(/Z$/, '.000000000Z'),
+    });
+    expect(indexed?.cid).toBe(put.ops[0]?.cid);
+
+    // The bad signature has recovered before the other corruptions are run.
+    const changed = await inSocket(a, () =>
+      a.kit.externalPut('Alice', SCROBBLE, 'x03', scrobble('Changed block', '2026-01-15T11:59:41Z', 'Björk')),
+    );
+    const changedUri = uriOf(ALICE, 'x03');
+    const changedCar = await a.kit.repos.Alice.getRecordCar(SCROBBLE, 'x03');
+    a.kit.pds.Alice.fail(
+      { nsid: GET_RECORD },
+      { kind: 'respond', respond: () => carResponse(corruptBlockByte(changedCar, changed.ops[0]!.cid!)) },
+    );
+    const cidFailures = await a.inDo((db) => counter(db, 'verify_failed', 'cid_mismatch'));
+    await a.alarmsUntil((db) => counter(db, 'verify_failed', 'cid_mismatch') === cidFailures + 1, { max: 10 });
+    expect(await a.inDo((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', changedUri))).toBeNull();
+    a.kit.pds.Alice.faults.clear();
+
+    const wrongPathCommit = await inSocket(a, () =>
+      a.kit.externalPut('Alice', SCROBBLE, 'x04', scrobble('Wrong path', '2026-01-15T11:59:42Z', 'Björk')),
+    );
+    const wrongPathUri = uriOf(ALICE, 'x04');
+    const wrongPathCar = await a.kit.repos.Alice.getRecordCar(SCROBBLE, 'r07');
+    a.kit.pds.Alice.fail({ nsid: GET_RECORD }, { kind: 'respond', respond: () => carResponse(wrongPathCar) });
+    a.kit.pds.Alice.fail({ did: ALICE, nsid: GET_RECORD }, { kind: 'status', status: 503 }, Number.POSITIVE_INFINITY);
+    const pathFailures = await a.inDo((db) => counter(db, 'verify_failed', 'missing_block'));
+    await a.alarmsUntil((db) => counter(db, 'verify_failed', 'missing_block') === pathFailures + 1, { max: 10 });
+    expect(await a.inDo((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', wrongPathUri))).toBeNull();
+    expect(wrongPathCommit.ops[0]?.cid).toBeTruthy();
+  });
+
   it('a valid hint still applies after each rejected case', async () => {
     // TESTING.md "Rejection-matrix tables rule", ADR 0004 §10.4: each case
     // changes one invariant, leaves the projection and checkpoint tables

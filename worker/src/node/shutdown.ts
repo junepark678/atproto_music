@@ -76,6 +76,8 @@ export interface ShutdownDeps {
   notifier: Pick<Notifier, 'stopping' | 'flush'>;
   /** Default DEFAULT_DRAIN_MS. */
   drainMs?: number;
+  /** Persisted outbox operations that have not reached a terminal state. */
+  unfinishedWriteOperations(): number;
   timers?: HostTimers;
   log: Logger;
   exit: (code: 0) => void;
@@ -128,7 +130,17 @@ export function createShutdown(deps: ShutdownDeps): Shutdown {
     const outcome = await Promise.race([deps.tracker.idle().then(() => 'drained' as const), expired]);
     if (timer !== null) timers.clearTimeout(timer);
     if (outcome === 'expired') {
-      log.log('warn', 'shutdown.drain_expired', { inFlight: deps.tracker.active(), drainMs });
+      let unfinishedWriteOperations: number | null;
+      try {
+        unfinishedWriteOperations = deps.unfinishedWriteOperations();
+      } catch {
+        unfinishedWriteOperations = null;
+      }
+      log.log('warn', 'shutdown.drain_expired', {
+        inFlight: deps.tracker.active(),
+        unfinishedWriteOperations,
+        drainMs,
+      });
     }
     // Aborts whatever is still running and closes every connection.
     await step('close_server', () => deps.server.close());

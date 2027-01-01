@@ -58,10 +58,13 @@ export function createIdentityResolver(options: IdentityResolverOptions): Identi
   const handles = createHandleResolver({ transport, clock, timer, safeFetch });
   const cache = options.cache;
 
-  async function fetchIdentity(did: string): Promise<ResolvedIdentity> {
+  async function fetchIdentity(did: string, resolvedFrom?: string): Promise<ResolvedIdentity> {
     const { doc, json } = await documents.fetch(did);
     const parsed = parseIdentityDocument(doc, { fixture });
-    const handle = await handles.verifyHandle(did, doc);
+    const handle =
+      resolvedFrom !== undefined && parsed.claimedHandle === resolvedFrom
+        ? resolvedFrom
+        : await handles.verifyHandle(did, doc);
     const identity: ResolvedIdentity = {
       did,
       pds: parsed.pds,
@@ -80,7 +83,7 @@ export function createIdentityResolver(options: IdentityResolverOptions): Identi
         const hit = await cache.get(did);
         if (hit !== null && hit.did === did) return hit;
       }
-      return fetchIdentity(did);
+      return fetchIdentity(did, o?.resolvedFrom);
     },
     resolveHandle: (handle) => handles.resolveHandle(handle),
   };

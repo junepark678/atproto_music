@@ -10,6 +10,7 @@
 //
 // Type only: no runtime code, no barrel.
 
+import type { MusicBrainzMatch } from '@atmusic/core/api-types';
 import type { ScrobbleRow } from '../do/contracts';
 import type {
   BACKUP_KINDS,
@@ -249,6 +250,7 @@ export interface ListenKeyRow {
   operation_id: string | null;
   source: Origin;
   created_at_ms: number;
+  listen_second: number | null;
 }
 
 export interface PdsBudgetRow {
@@ -320,7 +322,20 @@ export interface NowPlayingRow {
   source: NowPlayingSource;
   started_at_ms: number;
   expires_at_ms: number;
+  updated_at_ms: number | null;
+  track_number: number | null;
+  release_mbid: string | null;
+  release_group_mbid: string | null;
+  artist_mbids: string | null;
+  isrc: string | null;
+  submission_client_version: string | null;
+  music_service: string | null;
+  media_player: string | null;
+  scrobbled_at_ms: number | null;
 }
+
+/** A database now-playing row with optional local MusicBrainz read enrichment. */
+export type EnrichedNowPlayingRow = NowPlayingRow & { musicbrainz?: MusicBrainzMatch };
 
 export interface LoveRow {
   uri: string;
@@ -336,6 +351,8 @@ export interface LoveRow {
   /** 30-character storage timestamp. */
   created_at: string;
   indexed_at: string;
+  /** Repository revision that verified this projected love (nullable for pre-50 rows). */
+  revision: string | null;
 }
 
 export interface LinkedAccountRow {
@@ -351,6 +368,29 @@ export interface LinkedAccountRow {
   last_error: string | null;
   created_at_ms: number;
   updated_at_ms: number;
+  /** Immutable for one remote account incarnation; rotates only when remote_user changes. */
+  generation: number;
+  /** Exclusive durable admission sequence boundary for this generation. */
+  generation_start_seq: number;
+  last_success_ms: number | null;
+  last_failure_ms: number | null;
+  consecutive_failures: number;
+  backfill_state: 'pending' | 'running' | 'done' | 'skipped';
+  backfill_cursor: string | null;
+  backfill_total: number;
+  backfill_done: number;
+  pull_enabled: Flag;
+  pull_watermark_ms: number | null;
+  last_pull_ms: number | null;
+  sync_remote_user: string | null;
+  backfill_failures: number;
+  backfill_next_attempt_ms: number | null;
+  /** Fences any async scan page from a reset/re-schedule of this generation. */
+  backfill_run_revision: number;
+  backfill_discovery_cursor: string | null;
+  backfill_discovery_done: 0 | 1;
+  backfill_last_serviced_seq: number;
+  backfill_last_error: string | null;
 }
 
 export interface LinkStateRow {
@@ -375,6 +415,17 @@ export interface ForwardOutboxRow {
   last_error: string | null;
   created_at_ms: number;
   updated_at_ms: number;
+  love_artist_key: string | null;
+  love_track_key: string | null;
+  /** 1 after the durable love lane has indexed this queued row. */
+  love_lane: number | null;
+  /** Destination generation captured when this forward was admitted. */
+  generation: number;
+  /** 0 live; 1 historical backfill. */
+  priority: number;
+  /** Immutable authorization for a live removal unlove, when present. */
+  authorization_uri?: string | null;
+  authorization_rev?: string | null;
 }
 
 export interface ImportJobRow {

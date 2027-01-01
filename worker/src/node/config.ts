@@ -54,6 +54,12 @@ export const DEFAULT_MIN_FREE_BYTES = 2_147_483_648; // 2 GiB
 export const DEFAULT_LASTFM_API_ROOT = 'https://ws.audioscrobbler.com/2.0/';
 export const DEFAULT_LASTFM_AUTH_URL = 'https://www.last.fm/api/auth/';
 export const DEFAULT_LISTENBRAINZ_API_ROOT = 'https://api.listenbrainz.org/';
+export const DEFAULT_COVER_ART_ARCHIVE_ROOT = 'https://coverartarchive.org/';
+export const DEFAULT_COVER_ART_CACHE_MB = 200;
+export const DEFAULT_MUSICBRAINZ_API_ROOT = 'https://musicbrainz.org/ws/2/';
+export const DEFAULT_LINKED_PULL_INTERVAL_MS = 600_000;
+export const MIN_LINKED_PULL_INTERVAL_MS = 60_000;
+export const MAX_LINKED_PULL_INTERVAL_MS = 3_600_000;
 export const DEFAULT_LASTFM_KNOWN_CLIENTS = 'panoScrobbler:panoScrobbler:Pano Scrobbler';
 
 /**
@@ -133,6 +139,11 @@ export interface NodeConfig {
   lastfmApiRoot: string;
   lastfmAuthUrl: string;
   listenbrainzApiRoot: string;
+  musicbrainzApiRoot: string;
+  musicbrainzEnabled: boolean;
+  linkedPullIntervalMs: number;
+  coverArtArchiveRoot: string;
+  coverArtCacheMb: number;
   lastfmKnownClients: readonly LastfmKnownClient[];
   oauthTransitionGeneric: boolean;
   /** SQLite busy timeout; production PRODUCTION_BUSY_TIMEOUT_MS. */
@@ -377,6 +388,24 @@ export function parseNodeConfig(env: NodeEnv, opts: ParseNodeConfigOptions = {})
   const lastfmApiRoot = upstream('LASTFM_API_ROOT', DEFAULT_LASTFM_API_ROOT);
   const lastfmAuthUrl = upstream('LASTFM_AUTH_URL', DEFAULT_LASTFM_AUTH_URL);
   const listenbrainzApiRoot = upstream('LISTENBRAINZ_API_ROOT', DEFAULT_LISTENBRAINZ_API_ROOT);
+  const musicbrainzApiRoot = upstream('MUSICBRAINZ_API_ROOT', DEFAULT_MUSICBRAINZ_API_ROOT);
+  const coverArtArchiveRoot = upstream('COVER_ART_ARCHIVE_ROOT', DEFAULT_COVER_ART_ARCHIVE_ROOT);
+  const coverArtCacheMb = Number(env.COVER_ART_CACHE_MB ?? DEFAULT_COVER_ART_CACHE_MB);
+  if (!Number.isSafeInteger(coverArtCacheMb) || coverArtCacheMb < 1 || coverArtCacheMb > 10_000) {
+    issue('COVER_ART_CACHE_MB', 'must be a safe integer from 1 through 10000');
+  }
+  const musicbrainzEnabledRaw = env.MUSICBRAINZ_ENABLED ?? 'true';
+  if (musicbrainzEnabledRaw !== 'true' && musicbrainzEnabledRaw !== 'false') {
+    issue('MUSICBRAINZ_ENABLED', 'must be true or false');
+  }
+  const linkedPullIntervalRaw = env.LINKED_PULL_INTERVAL_MS ?? String(DEFAULT_LINKED_PULL_INTERVAL_MS);
+  const linkedPullIntervalMs = POSITIVE_INT.test(linkedPullIntervalRaw) ? Number(linkedPullIntervalRaw) : Number.NaN;
+  if (
+    !Number.isSafeInteger(linkedPullIntervalMs) ||
+    linkedPullIntervalMs < MIN_LINKED_PULL_INTERVAL_MS ||
+    linkedPullIntervalMs > MAX_LINKED_PULL_INTERVAL_MS
+  )
+    issue('LINKED_PULL_INTERVAL_MS', 'must be a safe integer from 60000 through 3600000');
 
   // --- Last.fm known public clients (ADR §7.4) --------------------------------
   const lastfmKnownClients: LastfmKnownClient[] = [];
@@ -417,6 +446,11 @@ export function parseNodeConfig(env: NodeEnv, opts: ParseNodeConfigOptions = {})
     lastfmApiRoot,
     lastfmAuthUrl,
     listenbrainzApiRoot,
+    musicbrainzApiRoot,
+    musicbrainzEnabled: musicbrainzEnabledRaw === 'true',
+    linkedPullIntervalMs,
+    coverArtArchiveRoot,
+    coverArtCacheMb,
     lastfmKnownClients,
     oauthTransitionGeneric: genericRaw === '1',
     busyTimeoutMs: PRODUCTION_BUSY_TIMEOUT_MS,

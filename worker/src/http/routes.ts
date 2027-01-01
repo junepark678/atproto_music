@@ -60,6 +60,7 @@ import { routes as followsReadRoutes } from './follows-read';
 import { routes as healthRoutes } from './health';
 import { routes as metaRoutes } from './meta';
 import { routes as notifyRoutes } from './notify';
+import { routes as nowPlayingFeedRoutes } from './now-playing-feed';
 import { routes as profileRoutes } from './profile';
 import { routes as recordStatusRoutes } from './record-status';
 import { newRequestId } from './request-id';
@@ -77,6 +78,7 @@ export const ROUTES: readonly RouteDef[] = [
   ...resolveRoutes,
   ...scrobblesReadRoutes,
   ...feedRoutes,
+  ...nowPlayingFeedRoutes,
   ...profileRoutes,
   ...statsRoutes,
   ...followsReadRoutes,
@@ -385,4 +387,16 @@ export function noteLastfmMethod(request: Request, method: string): void {
 /** What `noteLastfmMethod` recorded for `request`, if anything. */
 export function notedLastfmMethod(request: Request): string | undefined {
   return notedLastfmMethods.get(request);
+}
+
+const LISTENBRAINZ_LOG_TYPES = new Set(['single', 'import', 'playing_now']);
+const notedListenbrainzTypes = new WeakMap<Request, string>();
+
+/** Records only a protocol-defined ListenBrainz listen_type for request logs. */
+export function noteListenbrainzType(request: Request, value: string): void {
+  if (LISTENBRAINZ_LOG_TYPES.has(value)) notedListenbrainzTypes.set(request, value);
+}
+
+export function notedListenbrainzType(request: Request): string | undefined {
+  return notedListenbrainzTypes.get(request);
 }

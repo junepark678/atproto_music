@@ -216,7 +216,18 @@ const GOLDEN_DDL: ReadonlyArray<{ type: 'table' | 'index'; name: string; sql: st
 
 // Index structure from SQLite's own catalog, independent of the DDL text:
 // [unique, partial, [[column, desc], ...]] for every key column.
-const EXPECTED_INDEX_SHAPE: Record<string, [number, number, Array<[string, number]>]> = {
+const EXPECTED_INDEX_SHAPE: Record<string, [number, number, Array<[string | null, number]>]> = {
+  love_import_bridges_source_class: [
+    0,
+    0,
+    [
+      ['did', 0],
+      ['uri', 0],
+      ['incarnation_key', 0],
+      ['state', 0],
+      [null, 0],
+    ],
+  ],
   follows_actor_subject: [
     0,
     0,
@@ -375,8 +386,8 @@ describe('migrate', () => {
     expect(await res.json()).toEqual({ status: 'ready' });
 
     // The open applied every migration, migration 1 first, and
-    // migration 1 seeded its three singleton rows; every other table starts
-    // empty (schema_compat holds migration 2's row, schema-v2.test.ts).
+    // migration 1 seeded its three singleton rows. Forward clocks and scan
+    // progress initialize lazily; schema_compat holds migration 2's row.
     {
       expect(lastMigration('migrate-fresh')).toEqual({ status: 'ready', version: SCHEMA_VERSION });
       const ledger = db.all('SELECT version, name FROM schema_migrations ORDER BY version');
@@ -387,8 +398,21 @@ describe('migrate', () => {
       expect(EXPECTED_TABLES.filter((t) => !names('table').includes(t))).toEqual([]);
       expect(EXPECTED_INDEXES.filter((i) => !names('index').includes(i))).toEqual([]);
       expectMigration1Seeds(db);
+      expect(db.all('SELECT singleton,next_seq FROM forward_admission_clock')).toEqual([]);
       for (const table of TABLES) {
-        if ([...SEEDED_BY_MIGRATION_1, 'schema_migrations', 'schema_compat'].includes(table)) continue;
+        if (
+          [
+            ...SEEDED_BY_MIGRATION_1,
+            'schema_migrations',
+            'schema_compat',
+            'mb_cover_art_usage',
+            'linked_pull_receipt_seed',
+            'linked_pull_projection_scan',
+            'live_record_evidence',
+            'live_acceptance_candidates',
+          ].includes(table)
+        )
+          continue;
         expect([table, db.one<{ n: number }>(`SELECT count(*) AS n FROM ${table}`)]).toEqual([table, { n: 0 }]);
       }
     }
@@ -692,9 +716,9 @@ describe('migrate', () => {
 
   // ADR 0005 §3.2, §6.4 (N1-10): migration 2 makes the code version 2, and a
   // database at that version is ready for that code, across restarts.
-  // Migration 3 is additive and keeps the v2 compatibility floor.
+  // Later additive migrations keep the v2 compatibility floor.
   it('SCHEMA_VERSION includes additive batch provenance and remains compatible with v2 code', async () => {
-    expect(SCHEMA_VERSION).toBe(14);
+    expect(SCHEMA_VERSION).toBe(58);
     expect(MIGRATIONS.map((m) => [m.version, m.name])).toEqual([
       [1, 'initial_workers_schema'],
       [2, 'node_schema'],
@@ -710,6 +734,50 @@ describe('migrate', () => {
       [12, 'removal_completion_boundary'],
       [13, 'removal_reached'],
       [14, 'removal_send_pin'],
+      [15, 'detailed_now_playing'],
+      [16, 'musicbrainz_track_matches'],
+      [17, 'musicbrainz_global_pacing'],
+      [18, 'musicbrainz_seed_cursor'],
+      [19, 'musicbrainz_love_revival_jobs'],
+      [20, 'bounded_love_revival_scan'],
+      [21, 'cover_art_cache_and_jobs'],
+      [22, 'forward_admissions_and_love_provenance'],
+      [23, 'forward_link_generations_and_health'],
+      [24, 'linked_account_backfill_and_pull_state'],
+      [25, 'forward_backfill_priority'],
+      [26, 'forward_backfill_retry_state'],
+      [27, 'linked_account_backfill_run_revision'],
+      [28, 'bounded_link_backfill_progress_and_fairness'],
+      [29, 'link_backfill_staged_membership'],
+      [30, 'linked_service_pull_foundation'],
+      [31, 'linked_pull_deletion_tombstones'],
+      [32, 'linked_love_pull_cursor'],
+      [33, 'linked_love_user_intent_fence'],
+      [34, 'linked_pull_legacy_listen_second_recovery'],
+      [35, 'linked_pull_persisted_poll_rounds'],
+      [36, 'linked_listenbrainz_pull_round_guards'],
+      [37, 'linked_pull_love_acceptance_admissions'],
+      [38, 'love_delete_bridge_commit_revision'],
+      [39, 'listenbrainz_delete_queue'],
+      [40, 'listenbrainz_delete_lookup_progress'],
+      [41, 'listenbrainz_delete_lookup_tie_fence'],
+      [42, 'listenbrainz_delete_lookup_page_boundary'],
+      [43, 'forward_love_key_heads'],
+      [44, 'forward_love_lanes'],
+      [45, 'forward_love_recording_history'],
+      [46, 'forward_love_recording_targets'],
+      [47, 'operations_record_target'],
+      [48, 'live_admission_evidence'],
+      [49, 'live_pending_removals'],
+      [50, 'live_pending_removal_repair'],
+      [51, 'live_pending_removal_bounds'],
+      [52, 'a2_authorization_binding'],
+      [53, 'a2_retention_epoch'],
+      [54, 'love_import_bridges_source_class'],
+      [55, 'link_coverage_receipts'],
+      [56, 'link_love_coverage'],
+      [57, 'api_love_recipient_proof'],
+      [58, 'operation_id_indexes'],
     ]);
 
     const name = 'migrate-v2-ready';
@@ -736,6 +804,50 @@ describe('migrate', () => {
         { version: 12, name: 'removal_completion_boundary' },
         { version: 13, name: 'removal_reached' },
         { version: 14, name: 'removal_send_pin' },
+        { version: 15, name: 'detailed_now_playing' },
+        { version: 16, name: 'musicbrainz_track_matches' },
+        { version: 17, name: 'musicbrainz_global_pacing' },
+        { version: 18, name: 'musicbrainz_seed_cursor' },
+        { version: 19, name: 'musicbrainz_love_revival_jobs' },
+        { version: 20, name: 'bounded_love_revival_scan' },
+        { version: 21, name: 'cover_art_cache_and_jobs' },
+        { version: 22, name: 'forward_admissions_and_love_provenance' },
+        { version: 23, name: 'forward_link_generations_and_health' },
+        { version: 24, name: 'linked_account_backfill_and_pull_state' },
+        { version: 25, name: 'forward_backfill_priority' },
+        { version: 26, name: 'forward_backfill_retry_state' },
+        { version: 27, name: 'linked_account_backfill_run_revision' },
+        { version: 28, name: 'bounded_link_backfill_progress_and_fairness' },
+        { version: 29, name: 'link_backfill_staged_membership' },
+        { version: 30, name: 'linked_service_pull_foundation' },
+        { version: 31, name: 'linked_pull_deletion_tombstones' },
+        { version: 32, name: 'linked_love_pull_cursor' },
+        { version: 33, name: 'linked_love_user_intent_fence' },
+        { version: 34, name: 'linked_pull_legacy_listen_second_recovery' },
+        { version: 35, name: 'linked_pull_persisted_poll_rounds' },
+        { version: 36, name: 'linked_listenbrainz_pull_round_guards' },
+        { version: 37, name: 'linked_pull_love_acceptance_admissions' },
+        { version: 38, name: 'love_delete_bridge_commit_revision' },
+        { version: 39, name: 'listenbrainz_delete_queue' },
+        { version: 40, name: 'listenbrainz_delete_lookup_progress' },
+        { version: 41, name: 'listenbrainz_delete_lookup_tie_fence' },
+        { version: 42, name: 'listenbrainz_delete_lookup_page_boundary' },
+        { version: 43, name: 'forward_love_key_heads' },
+        { version: 44, name: 'forward_love_lanes' },
+        { version: 45, name: 'forward_love_recording_history' },
+        { version: 46, name: 'forward_love_recording_targets' },
+        { version: 47, name: 'operations_record_target' },
+        { version: 48, name: 'live_admission_evidence' },
+        { version: 49, name: 'live_pending_removals' },
+        { version: 50, name: 'live_pending_removal_repair' },
+        { version: 51, name: 'live_pending_removal_bounds' },
+        { version: 52, name: 'a2_authorization_binding' },
+        { version: 53, name: 'a2_retention_epoch' },
+        { version: 54, name: 'love_import_bridges_source_class' },
+        { version: 55, name: 'link_coverage_receipts' },
+        { version: 56, name: 'link_love_coverage' },
+        { version: 57, name: 'api_love_recipient_proof' },
+        { version: 58, name: 'operation_id_indexes' },
       ]);
       expect(db.all('SELECT min_compatible_version FROM schema_compat')).toEqual([{ min_compatible_version: 2 }]);
       // A row in a migration-2 table survives reopening.

@@ -134,7 +134,7 @@ The Workers adapter is **retired** (wave 7, N7-01). Everything runs on Node 26. 
 - **Heartbeat:** a 30 s `setInterval` compares `min(timers.due_at)` with the wall clock and fires anything overdue. This covers libuv timers that stall during a machine suspend.
 - **Cron replacement:** a 5-minute `setInterval` calls `ensureRunning()`.
 - **Extension timers.** `TIMER_NAMES` stays the seven core names, so `worker/test/storage/timers.test.ts` (which schedules every entry of `TIMER_NAMES` and pins the run order, `:261-272`) is unchanged. A new `EXTENSION_TIMER_NAMES` lists `outbox`, `forward`, `import`, `oauth-keepalive`, `expiry-sweep` and `backup`, in that order. Their handlers come from `CoreExtension`s passed to `IndexCore` at composition. A name with no handler is never armed.
-- **Two lanes.** `runDue` holds a single-flight guard keyed on its `AlarmStorage` object and takes one snapshot of due rows per run, and `armAlarm` defers while a run is in flight. A DO has one alarm, so the core and extension timers shared that guard; on Node that would make a kicked outbox wait behind a five-minute snapshot slice. `runDue`, `armAlarm`, `nextDue`, `recoverOrphans` and the claim step therefore take a lane, `{names}`, which defaults to `TIMER_NAMES` (N1-02). `nextDue` today takes `min(due_at)` over every known name and its `~running:` row, and `recoverOrphans` force-reschedules every `~running:` row it finds and bumps `timer_failures`; unscoped, a core `runDue` started while the extension lane holds `~running:outbox` would treat the live claim as an orphan. With the lane scope, each function reads and writes only its lane's names and `~running:` rows. `IndexCore` drives two lanes from two `NodeAlarm` objects (`Host.alarm` and `Host.extensionAlarm`): the **core lane** (`TIMER_NAMES`: drain, snapshot, watchdog, discovery, gc, sweeps) and the **extension lane** (`EXTENSION_TIMER_NAMES`, in that fixed order). Each lane has its own guard, so neither waits for the other. Both run on the main thread; every await is outside a transaction.
+- **Two lanes.** `runDue` holds a single-flight guard keyed on its `AlarmStorage` object and takes one snapshot of due rows per run, and `armAlarm` defers while a run is in flight. A DO has one alarm, so the core and extension timers shared that guard; on Node that would make a kicked outbox wait behind a five-minute snapshot slice. `runDue`, `armAlarm`, `nextDue`, `recoverOrphans` and the claim step therefore take a lane, `{names}`, which defaults to `TIMER_NAMES` (N1-02). `nextDue` today takes `min(due_at)` over every known name and its `~running:` row, and `recoverOrphans` force-reschedules every `~running:` row it finds and bumps `timer_failures`; unscoped, a core `runDue` started while the extension lane holds `~running:outbox` would treat the live claim as an orphan. With the lane scope, each function reads and writes only its lane's names and `~running:` rows. `IndexCore` drives two lanes from two `NodeAlarm` objects (`Host.alarm` and `Host.extensionAlarm`): the **core lane** (`TIMER_NAMES`: drain, snapshot, watchdog, discovery, gc, sweeps, owner-resnapshot) and the **extension lane** (`EXTENSION_TIMER_NAMES`, in that fixed order). Each lane has its own guard, so neither waits for the other. Both run on the main thread; every await is outside a transaction.
 - `AlarmStorage` becomes the structural `{setAlarm(ms: number): void | Promise<void>; deleteAlarm(): void | Promise<void>}` (N1-02), so `timers.ts` no longer needs the Workers types.
 - `TIMER_RUN_TIMEOUT_MS` and `ALARM_SLICE_MS` stay as fairness slices within each lane.
 
@@ -148,6 +148,12 @@ The Workers adapter is **retired** (wave 7, N7-01). Everything runs on Node 26. 
 | `oauth-keepalive` | Hourly | 20 refreshes |
 | `expiry-sweep` | Every 10 min | Expired OAuth states, link states, Last.fm tokens, web sessions, now-playing rows |
 | `backup` | Daily at 03:30 UTC (wall clock) | 1 backup |
+
+The core `owner-resnapshot` timer runs hourly while the namespace and ingest mode are enabled. It selects only locally
+owned accounts and reuses the existing complete signed snapshot walk. This gives recent records hourly coverage and
+also walks old records hourly, intentionally over-scanning history to keep one bounded, signed mechanism instead of
+adding a second record-listing pipeline. Its per-owner accepted-request receipts share the existing `counters` table;
+capacity refusals retry after 60 seconds, and snapshots retain their normal lease, frontier, and execution budgets.
 
 ### 3.4 Jetstream on Node (`worker/src/node/jetstream-ws.ts`, N1-04)
 - Uses the `ws` package (pinned `8.22.0`, now a direct dependency). Node's `fetch` refuses `Upgrade`, and the global `WebSocket` hides the handshake status. `ws`'s `unexpected-response` event provides the status and body, so `JetstreamConnectError.cursorRejected` keeps working (for example a 400 with `{"error":"OutdatedCursor"}`).
@@ -167,6 +173,7 @@ The Workers adapter is **retired** (wave 7, N7-01). Everything runs on Node 26. 
 - **Two request paths share the pinned Agent.**
   - **`SafeFetch`** (`packages/atproto/src/net/safe-fetch.ts`) is **unchanged**: GET only, read kinds only, and it **keeps its DoH A/AAAA pre-check**. That check is redundant with pinning but costs one cached DoH query per host and is not worth a change to a verified module; this ADR does not touch `safe-fetch.ts`. Identity, record and block reads use it.
   - **`policyFetch(input, init)`** (`worker/src/node/policy-fetch.ts`, N1-05) is a fetch-shaped function for every other request, including POST: the OAuth client (PAR, token, revoke, metadata), `PdsWriter`, the forward clients and the import sources. It applies the same rules as SafeFetch: the URL policy (https only, default port, no IP literals, forbidden suffixes), `redirect: 'manual'` with every 3xx an error, a 10 s deadline, a request-body cap and a response-body cap per caller, and `TransportError` for every failure. It does no DoH pre-check; pinning is its address check.
+- **Cover Art Archive exception (M4).** Only the CAA client sets `allowManualRedirectResponse: true` on `policyFetch`; the default for every other consumer remains to reject all 3xx. Each CAA hop still passes through the policy URL check, pinned transport, deadline and 512 KiB response cap. The client permits at most two redirects total per release-plus-release-group attempt, to HTTPS `archive.org` or a subdomain only, with no credentials, fragments or non-default ports. It sends no user identity and uses the repository URL User-Agent.
 - Network failures reject with `TransportError {code}`, never a raw `TypeError`. `@atproto/oauth-client` deletes sessions on `TypeError` (`session-getter.js:60-68`), and a network blip must not sign anyone out.
 - Fixed upstreams (`ws.audioscrobbler.com`, `api.listenbrainz.org`) use the same path. Tests inject the router transport, which is test-support only.
 - **No unpinned fallback.** `createIdentityResolver` (`identity/resolver.ts:52`), `createHandleResolver` (`identity/handle.ts:96`), `createSafeFetch` and `IndexDO.buildDeps` (`index-do.ts:328`) fall back to `fetchTransport`, which is the global `fetch` (undici without pinning on Node). Three rules close this:
@@ -240,10 +247,16 @@ The Workers adapter is **retired** (wave 7, N7-01). Everything runs on Node 26. 
 | `LASTFM_API_ROOT` | `https://ws.audioscrobbler.com/2.0/` | https, DNS name, default port |
 | `LASTFM_AUTH_URL` | `https://www.last.fm/api/auth/` | https, DNS name, default port |
 | `LISTENBRAINZ_API_ROOT` | `https://api.listenbrainz.org/` | https, DNS name, default port |
+| `MUSICBRAINZ_API_ROOT` | `https://musicbrainz.org/ws/2/` | https, DNS name, default port, validated root ending in `/` |
+| `MUSICBRAINZ_ENABLED` | `true` | `true` or `false`; `false` disables MusicBrainz and Cover Art Archive timer egress and preserves local queued state |
+| `COVER_ART_ARCHIVE_ROOT` | `https://coverartarchive.org/` | HTTPS DNS root, default port, trailing slash; Cover Art Archive client only |
+| `COVER_ART_CACHE_MB` | `200` | Safe integer MiB from 1 through 10000; reserved budget for cover-art cache |
 | `ATMUSIC_LASTFM_KNOWN_CLIENTS` | `panoScrobbler:panoScrobbler:Pano Scrobbler` | Public key:secret:name triples (§7.4) |
 | `ATMUSIC_OAUTH_TRANSITION_GENERIC` | `0` | ADR 0004 Q5 flag, off |
 
 `parseNodeConfig(env, opts)` has no environment variable that relaxes any rule. Only the e2e entry (§3.9) passes the test-only option `{fixtureOrigins: true}`; `main.ts` never does.
+
+**MusicBrainz transport (draft B23).** `MUSICBRAINZ_API_ROOT` uses the same `upstream()` validation as the other HTTP roots: HTTPS, DNS hostname, default port and a trailing slash. The timer-only client is created over `bindPolicyFetch(createPolicyFetch({transport: outbound.transportFor('musicbrainz')}), MB_CAPS)`; `MB_CAPS` caps requests at zero body bytes and responses at 1 MiB. The pinned connection and `policyFetch` URL rules apply. The client sends the repository-only User-Agent `atmusic/<version> ( https://github.com/junepark678/atproto_music )`; it does not send a contact email or user identity. A persisted global lane allows at most one request per second, honors 503 `Retry-After`, and is re-armed by the timer without sleeping. `MUSICBRAINZ_ENABLED=false` suppresses resolver egress while leaving queued state available for a later restart.
 
 **Workers-era variables.** `parseNodeConfig` embeds `parseConfig` from `worker/src/config.ts`, which still requires `PLAN` (`paid` or `free`) and `DO_LOCATION_HINT` and builds its slice budget from `BUDGETS[plan]`. Until N7-01 removes them, `parseNodeConfig` passes `PLAN='paid'` and `DO_LOCATION_HINT=''` internally and rejects any operator-set `PLAN` or `DO_LOCATION_HINT` with a ConfigError citing ADR 0005 (N1-07).
 
@@ -296,7 +309,7 @@ The Workers adapter is **retired** (wave 7, N7-01). Everything runs on Node 26. 
 7. `listen`.
 8. `systemd-notify --ready`.
 
-**Exit codes:** 0 after SIGTERM, 78 for configuration (never restarted: `RestartPreventExitStatus=78 75`), 75 when the database is locked by another instance, 1 otherwise.
+**Exit codes:** 0 after SIGTERM, 78 for configuration (never restarted: `RestartPreventExitStatus=78`), 75 when the database is locked by another instance (restarted with backoff, so a replacement starts once a stuck predecessor releases the lock), 1 otherwise.
 
 **Request logs** record method, route pattern, status, duration and request id. They **never contain a query string or body on any route**; the only request parameter logged is the Last.fm `method` value on `/2.0`, from a fixed allowlist of method names.
 
@@ -451,7 +464,7 @@ unix socket $XDG_RUNTIME_DIR/atmusic/admin.sock  (admin only)
 ### 5.7 Routes restored or added under `/api/v1` (contract v1.2, §16)
 **Auth:**
 - `POST /api/v1/auth/start {handle}` → 200 `{authorizeUrl}` and the `__Host-atmusic_oauth` cookie (§5.6). Errors: 403 `csrf_failed` (Origin); 403 `signin_not_allowed` when the handle resolves to a DID the sign-in policy refuses; 422 `fields.handle`; 429 at 10/min per IP; 502 `oauth_upstream` when AS discovery or PAR fails (no state is kept), or the AS lacks PAR or S256 PKCE.
-- `GET /oauth/callback` → checks the login-CSRF cookie (§5.6), completes the code exchange, applies the sign-in policy to the session's `sub`, sets the session cookie, then 303 to `/` (or to `returnTo` when it is a known SPA path). An AS error such as `access_denied` → 303 `/signin?error=denied`. A refused DID → 403 `signin_not_allowed`: the OAuth session is revoked upstream and nothing is stored.
+- `GET /oauth/callback` → checks the login-CSRF cookie (§5.6), completes the code exchange, applies the sign-in policy to the session's `sub`, sets the session cookie, then 303 to `/` (or to `returnTo` when it is a known SPA path). An AS error → 303 `/signin?error=denied` (`access_denied`) or `/signin?error=provider` (any other). A refused DID → 403 `signin_not_allowed`: the OAuth session is revoked upstream and nothing is stored. A page navigation that accepts `text/html` gets every 403 and 502 of this route as 303 `/signin?error=` with `expired`, `mismatch`, `not_allowed` or `provider`, so a person never lands on the JSON body; the refusal and the cleared cookie are the same.
 - **Sign-in policy.** `ATMUSIC_SIGNIN_POLICY=allowlist` (default) admits only `ATMUSIC_SIGNIN_DIDS`; `open` admits any atproto account. Each signed-in account holds credentials, upload quota, import jobs and a share of the owner's bandwidth and Last.fm key quota on the owner's home machine, so open registration is opt-in.
 - **Admission at sign-in.** The callback calls `admit(db, did, 'notify', now)` so a signed-in DID with no records, or with records never hinted, still gets a `users` row and a snapshot that sets `indexing_state` (imports wait for it, §11.2). A `queue_full` answer is not an error: the DID is admitted later by the import timer or by the outbox's first write.
 - `GET /api/v1/auth/session` → `Session {did, handle, username, csrfToken, status:"active"|"reauth_required", expiresAt}`, or 401.
@@ -510,7 +523,7 @@ This is a port of `web/src/outbox/*`, which in turn ported the Rust `crates/serv
   - When a PDS sends `RateLimit-Limit`, `-Remaining`, `-Reset` and `-Policy`, those headers win over the ledger.
   - Live writes may use up to 90% of the limit.
   - Imports may use `importSharePercent` (default 50%) and pause when `RateLimit-Remaining < (1 − share) × limit`.
-  - A 429 honours `Retry-After` or `RateLimit-Reset`.
+  - A 429 honours `Retry-After` or `RateLimit-Reset`. `RateLimit-Limit` and `-Remaining`, when sent, win over `Retry-After`. The 300 s cap above bounds the operation's own retry delay only: an exhausted budget window can hold a due operation back for longer, and that wait uses no attempt.
   - The budget is shared with the user's own Bluesky activity, which is why imports default to half.
 - **Cancellation:** an operation that has not been sent can become `cancelled` (used by `library.removeScrobble`, §7.5; import cancel only stops new operations, §11.4). A cancelled create writes nothing and its listen key is deleted, so a deliberate re-scrobble is accepted again.
 - **Re-authentication:** a DID in `reauth_required` or `signed_out` has its operations set to `blocked`. They are not failed and attempts do not count. They resume after sign-in (`onSessionUpdated`, §5.2).
@@ -625,6 +638,7 @@ One migration creates everything this ADR needs, so later packages never edit th
 | `linked_accounts` | `id` PK, `did`, `service` (`lastfm`, `listenbrainz`), `remote_user`, `credential_ciphertext`, `key_id`, `forward_scrobbles`, `forward_now_playing`, `status` (`active`, `revoked`, `error`), `last_error`, `created_at_ms`, `updated_at_ms`; UNIQUE(`did`, `service`) | Linked accounts |
 | `link_states` | `state_hash` PK, `did`, `service`, `session_hash`, `expires_at_ms` | Last.fm link callback state |
 | `forward_outbox` | `id` PK, `link_id` → `linked_accounts` ON DELETE CASCADE, `did`, `kind` (`scrobble`, `nowplaying`, `love`, `unlove`), `dedupe_key`, `payload_json`, `state` (`queued`, `sent`, `ignored`, `failed`, `expired`, `held`), `attempts`, `due_at`, `last_error`, `created_at_ms`, `updated_at_ms`; UNIQUE(`link_id`, `kind`, `dedupe_key`); index `(state, due_at)` | Forwarding queue |
+| `listenbrainz_deletes` | identity/event, `link_id` + generation, listen timestamp/keys/display metadata, provenance, state, attempts/due/deadline, persisted lookup cursor/candidates and selected actual MSID/time | Local deletion queue; non-derived; 32 actual attempts maximum and seven-day deadline |
 | `import_jobs` | `id` PK, `did`, `source` (`lastfm_api`, `lastfm_json`, `listenbrainz_api`, `listenbrainz_zip`), `remote_user`, `state` (`waiting_index`, `fetching`, `writing`, `paused`, `done`, `failed`, `cancelled`), `cursor_json`, `upload_path`, `upload_bytes`, `fetched`, `staged`, `duplicates`, `invalid`, `invalid_reasons` (JSON counts by reason), `written`, `failed_items`, `attempts` (incomplete slice attempts, §11.4), `error`, `created_at_ms`, `updated_at_ms`, `finished_at_ms`; index `(did, state)` | Import jobs |
 | `import_items` | (`job_id`, `seq`) PK, `dedupe_key`, `listened_at`, `record_json`, `state` (`staged`, `queued`, `written`, `duplicate`, `invalid`, `failed`), `operation_id`; UNIQUE(`job_id`, `dedupe_key`); index `(job_id, state, seq)` | Import staging |
 | `ignored_listens` | `id` PK, `did`, `source` (`listenbrainz`), `reason` (`artist_invalid`, `track_invalid`), `listened_at`, `artist_preview`, `track_preview` (each the first 128 scalars), `created_at_ms`; index `(did, created_at_ms DESC)` | Listens that ListenBrainz would accept but our validator refuses (§8.3); kept 30 days |
@@ -1149,7 +1163,9 @@ The UI polls every 5 s.
 Last.fm has no revoke API, so the UI tells the user to revoke at last.fm/settings/applications. ListenBrainz tokens are revoked by resetting them at listenbrainz.org.
 
 ### 12.2 What is forwarded
-Forwarded: scrobbles, now-playing and love/unlove **received through our server**, meaning the Last.fm-compatible API, the ListenBrainz-compatible API and the web form. The forward rows are created **in the same transaction as acceptance**, so forwarding does not wait for the PDS write.
+Forwarded: scrobbles, now-playing and love/unlove **received through our server**, meaning the Last.fm-compatible API and the ListenBrainz-compatible API. There is no web form for now-playing. The forward rows are created **in the same transaction as acceptance**, so forwarding does not wait for the PDS write.
+
+Now-playing forwarding is controlled independently by each linked account's `forwardNowPlaying` setting. The account's `share_now_playing` setting controls visibility on this site only; a private now-playing may still be sent to a linked service when its forwarding setting is enabled.
 
 Not forwarded:
 - imports;
@@ -1230,7 +1246,7 @@ RuntimeDirectory=atmusic
 RuntimeDirectoryMode=0700
 LoadCredentialEncrypted=secrets:%E/atmusic/secrets.cred
 Restart=on-failure
-RestartPreventExitStatus=78 75
+RestartPreventExitStatus=78
 RestartSec=2s
 RestartSteps=5
 RestartMaxDelaySec=2min
@@ -1278,7 +1294,7 @@ WantedBy=default.target
 
 **Optional `atmusic.socket`** (`ListenStream=127.2.0.1:8888`, `Accept=no`) keeps the port open across restarts, so a tunnel sees queued connections instead of 502s. Because an inbound connection starts the service, every tool that must keep the service stopped (restore, §14.5) stops the socket unit first.
 
-**Exit codes and restarts:** 78 (configuration) and 75 (database locked by another instance) are never restarted; `TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC` covers a long pre-migration backup and migration (§3.10).
+**Exit codes and restarts:** 78 (configuration) is never restarted; 75 (database locked by another instance) is restarted with the normal backoff and start limit, so a replacement starts once a predecessor stuck after a watchdog kill releases the lock; `TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC` covers a long pre-migration backup and migration (§3.10).
 
 **Linger:** `loginctl enable-linger` is required. It is allowed for self without authentication on this host (polkit `set-self-linger`). With linger, the user manager starts at boot without the Plasma session environment, so the unit sets everything it needs and does not depend on `graphical-session.target`.
 
@@ -1321,7 +1337,7 @@ systemd-creds --user encrypt --name=secrets secrets.json ~/.config/atmusic/secre
 
 ### 14.4 Health and monitoring
 - `/health/live` and `/health/ready` (§3.10), plus the systemd watchdog. systemd has no HTTP health check, and none is needed.
-- `atmusic-admin status` shows backup age, Jetstream lag, outbox and forward depths, import progress, `reauth_required` count, sessions per `client_kid`, and Last.fm key health.
+- `atmusic-admin status` shows backup age, Jetstream lag, outbox and forward depths, import progress, `reauth_required` count, sessions per `client_kid`, and Last.fm key health. It also shows cached forwarding-marker and outbox row counts with a logical text-byte estimate, refreshed by the forwarding extension timer at most every five minutes. This estimate excludes SQLite row/index/page overhead and freed pages; database-file and free-space values remain the physical-storage indicators. It is admin-socket-only and does not impose a quota or delete state.
 - An optional external probe is documented, not installed.
 
 ### 14.5 Backups (`worker/src/node/backup.ts`, N3-07)
@@ -1472,6 +1488,8 @@ Each test file gets its own database file, through the shim and after it.
 ## 16. Amendments (B-series)
 N0-02 writes the issue-amendment texts in `docs/planning/AMENDMENTS-node.md`, in the style of AMENDMENTS-workers.md.
 
+**B23 is a draft, not an accepted ADR amendment and not published to an issue.** Its implementation evidence and final wording remain subject to review.
+
 | Id | Amends | Text |
 |---|---|---|
 | **B1** | A1 deployment | One Node 26 process (systemd user unit, `127.2.0.1:8888`), one SQLite file, secrets as a systemd credential, public origin unchanged, exposure owner-chosen. Single instance; multi-writer stays deferred. |
@@ -1494,6 +1512,25 @@ N0-02 writes the issue-amendment texts in `docs/planning/AMENDMENTS-node.md`, in
 | **B18** | A20 meta | `stage` reflects the Node composition, and the capabilities follow B14. |
 | **B19** | Case map (ADR 0004 §10.4) | A retirement citing an amendment superseded by this ADR (A1, A2, A3, A4, A5, A11, A12, A15, A16, A18, A19, or D where B16 restores the item) is invalid; `retired:B<n>` is allowed when B*n* names the case. |
 | **B20** | Sign-in (new) | Sign-in is restricted to `ATMUSIC_SIGNIN_DIDS` unless `ATMUSIC_SIGNIN_POLICY=open`, and the policy is reconciled at startup and every 10 minutes (a removed DID loses its OAuth session, web sessions and credentials). OAuth sessions are kept alive only while the DID is in use. Users can disconnect with `DELETE /api/v1/account/connection`. The OAuth callback is protected against login CSRF by the `__Host-atmusic_oauth` cookie. |
+| **B23 (draft)** | MusicBrainz enrichment | Optional MusicBrainz metadata on Scrobble and Love read DTOs and unambiguous MBIDs on statistics top lists; normalized-key joins use only stored matches and never replace submitted display values. A local-only queue and timer use a validated HTTPS root, pinned `policyFetch`, repository User-Agent, 1 request/second global pacing, persisted retry state and a kill switch. Enrichment and pacing/seed tables are non-derived and restore keeps live rows. `NowPlaying.musicbrainz` is deferred to M2 after N1 integration. |
+| **B22 (DRAFT; not published)** | Detailed now-playing reads (new) | Add the closed `NowPlaying` and `NowPlayingFeed` DTOs and GET `/api/v1/users/{did}/now-playing` plus signed-in GET `/api/v1/feed/now-playing`. The user route exposes only current shared playback to visitors and permits the owner to read a private current row with `shared:false`; the feed is capped at 50 followed, active, shared, unexpired rows with verified handles. Responses use ISO timestamps and `Cache-Control: no-store`. This amendment is a draft and is not published. |
+| **B21 (draft)** | §11.2.5 and §12.2 forwarding exclusions; §12.3 delivery | Replace blanket import/snapshot exclusion with first-admission provenance, source-aware cross-forwarding, love transition bridges and destination generations. Local enqueue is exactly once for an admitted identity; upstream delivery remains at least once. |
+
+### B21 draft — forwarding admission, provenance and destination generations
+
+**Status: DRAFT — owner publication required.** This proposed amendment explicitly amends §11.2.5's “Never forwarded” rule and §12.2's “Not forwarded” list; those base paragraphs remain unchanged until the owner publishes this draft.
+
+**S4 draft addition (owner publication required):** ListenBrainz delete work is admitted only for a local API deletion or an explicitly forwarded live removal with sent-delivery evidence for the same canonical listen identity and destination generation. It records `unsupported` for an eligible Last.fm destination without making an upstream call. ListenBrainz lookup uses the official exclusive `min_ts`/descending-page contract, no offset parameter, local inclusive ±1-second filtering, core music keys, and a bounded persisted cursor/candidate set. The response page maximum is the next exclusive cursor; a full page ending inside the target window is ignored as saturated because same-second ties cannot be advanced safely. A unique exact timestamp wins; otherwise only a unique near-time candidate is safe. Missing or invalid top-level `recording_msid`, incomplete lookup, malformed responses and network failures are distinct and never fall back to MBID. The selected actual upstream timestamp and MSID are committed before POST. HTTP 200 `{status:"ok"}` is accepted asynchronous deletion; the service does not poll for absence and S3 tombstones remain active. The closed forward timer yields to live sends, shares the ListenBrainz generation pacing bucket, and limits deletion work to one request per visit. Retries stop at 32 actual attempts or seven days. Same-account relink retains the queue; different-remote relink expires queued work for the old generation. Official source: [ListenBrainz Core API](https://listenbrainz.readthedocs.io/en/latest/users/api/core.html).
+
+**Replacement text for §11.2.5 and §12.2:** Forwarding suppression = the indexer's own resurrection suppression. A durable first-admission marker is retained for the lifetime of the matching listen key, accepted operation, indexed identity or tombstone. Its first path (`api`, `import`, `live` or `snapshot`) and trusted imported source service are immutable. The compatible API's `origin` field is not source-service evidence. API acceptance and live Jetstream projection use the same canonical listen identity, so API echoes and live replays enqueue no second local forward even after operation and outbox cleanup. Snapshot and repair projection records admission but does not forward; historical and pre-generation identities belong to the separate S2 backfill. Imported listens and loves cross-forward only when the per-item source is known, and only to another linked service; unknown-source imports are excluded and the source service is never a destination.
+
+Love forwarding is per transition, not per track: durable URI/incarnation and operation bridges correlate API create/delete intents with their Jetstream echoes, preserve import source, and distinguish a later delete/re-create. Live externally initiated creates and verified deletes enqueue in love-head order; snapshot absences do not invent live deletes.
+
+Each linked remote account incarnation has a generation and an explicit admission-sequence boundary. A relink to the same remote preserves the generation and resumes held rows. A different remote increments it and expires queued/held rows from the old generation. Forward rows include the destination generation in their dedupe identity, permitting the later S2 history fill. Delivery settlement, retries, revocation and link-health writes are conditional on the row and current link generation. An upstream request already sent cannot be recalled, so its late response is ignored locally.
+
+Forwarding health persists `last_success_ms`, `last_failure_ms` and consecutive failures. A transient link error appears after three consecutive failures; rejected credentials and permanent bad payloads appear immediately. A successful response clears the visible error. A row makes at most eight attempted retryable requests; an actual upstream 429 counts, while local pacing waits do not. The admission and replay contract has no age cutoff; the pre-existing queue expiry is unchanged, and Last.fm retains its 13-day send limit. Local enqueue is exactly once, while upstream delivery remains at least once because neither service supplies an idempotency key and acceptance can be ambiguous across a crash.
+
+Admin status reports counts and logical text-byte estimates for forward admissions, love incarnations, love delete/import bridges and forward-outbox rows. The forwarding extension timer advances persisted primary-key cursors by at most 100 rows per table per visit and publishes all five table totals together only after a complete scan cycle, no more often than every five minutes. Concurrent changes during a multi-visit cycle can make the estimate approximate; admin reads never scan source tables. The estimate is not SQLite physical file size and includes no row/index/page overhead; it creates no quota or cleanup policy. The discarded experimental permanent sent-ledger table was removed before deployment; Track S1 migrations follow the final stack's next-free version (currently reserved after M4's 21) and contain no `forward_sent` table or per-destination sent retention.
 
 ---
 
@@ -1623,12 +1660,12 @@ Every must-fix finding was checked before it was fixed. "Confirmed in code" mean
 |---|---|---|
 | `M1.1.4/required_auth` | `retired:D` | N3-02: `worker/test/node/http/writes.test.ts › no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled` |
 | `M1.2.1/sqlite_tls_features` | `retired:A4` | N0-01: `worker/test/node/scaffold.test.ts › process.versions.sqlite is 3.45 or newer with WAL, STRICT tables and JSON functions working, and process.versions.openssl is present for TLS` |
-| `M1.2.3/packaged_shutdown` | `retired:D` | N3-07: `scripts/test/build-server.test.ts › the bundled main.mjs started with --init on a temporary state directory answers /health/ready, then on SIGTERM sends STOPPING=1 and exits 0 within 30 s` |
+| `M1.2.3/packaged_shutdown` | `retired:D` | N3-07: `scripts/test/build-server.test.ts › packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM` |
 | `M1.3.1/idempotency_scope` | `retired:A11` | N3-02: `worker/test/node/http/writes.test.ts › the same Idempotency-Key from two DIDs creates two operations` |
 | `M1.3.3/owner_private_read` | `retired:A12` | N3-02: `worker/test/node/http/writes.test.ts › GET /api/v1/operations/{id} is 200 for its owner and 404 for any other session` |
 | `M1.3.4/locked_database` | `retired:A1` | N3-07: `scripts/test/build-server.test.ts › a second main.mjs on the same database exits 75 database_locked after the production busy timeout even with a different ATMUSIC_ADMIN_SOCKET, and a stale socket file is replaced` |
 | `M1.4.1/bind_precedence` | `retired:A1` | N3-07: `worker/test/node/run.test.ts › an inherited LISTEN_FDS socket wins over ATMUSIC_LISTEN, which wins over the 127.2.0.1:8888 default` |
-| `M1.4.3/drain_timeout` | `retired:D` | N3-07: `worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, the database is closed and exit(0) is called; the production drain window is 25 s` |
+| `M1.4.3/drain_timeout` | `retired:D` | N3-07: `worker/test/node/outbox/recovery.test.ts › drain_timeout_before_send closes the listener and restart completes one durable PDS write` |
 | `M2.1.3/issuer_mismatch` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › authorization start rejects AS metadata whose issuer differs from the advertised issuer before state or PAR` |
 | `M2.1.3/unsupported_server` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › authorize refuses an authorization server whose metadata lacks PAR or S256 PKCE and stores no state` |
 | `M2.2.2/par_pkce` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › authorize sends PAR with an S256 code_challenge and a private_key_jwt assertion; the verifier and DPoP key exist only sealed in oauth_states` |
@@ -1636,7 +1673,7 @@ Every must-fix finding was checked before it was fixed. "Confirmed in code" mean
 | `M2.2.2/wrong_origin` | `retired:D` | N3-01: `worker/test/node/http/auth.test.ts › POST /api/v1/auth/start with a foreign or duplicate Origin is 403 csrf_failed and stores no state; a valid start sets __Host-atmusic_oauth with HttpOnly, Secure, SameSite=Lax, Path=/ and Max-Age=600` |
 | `M2.2.3/issuer_subject` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › a token response whose iss differs from the authorize issuer or whose sub differs from the handle-resolved DID stores no session` |
 | `M2.2.3/nonce_retry` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › DPoP nonce retries use a new nonce and jti, and endless token challenges terminate safely` |
-| `M2.2.3/expired_and_replay` | `retired:D` | N2-03: `worker/test/node/bff/oauth-client.test.ts › a replay is refused, state remains valid for denial handling at 599999 ms and expires at 600000 ms` |
+| `M2.2.3/expired_and_replay` | `retired:D` | N2-03: `worker/test/node/bff/oauth-client.test.ts › a callback at 599999 ms succeeds once, replay is refused, and state expires at 600000 ms` |
 | `M2.3.1/refresh_race` | `retired:A3` | N2-03: `worker/test/node/bff/oauth-client.test.ts › ten concurrent restore() calls share one successful refresh rotation and all use the new token` |
 | `M2.3.1/encrypted_persistence` | `retired:D` | N2-03: `worker/test/node/bff/oauth-stores.test.ts › the raw database file contains no access token, refresh token or DPoP private key bytes after a sign-in` |
 | `M2.3.2/cookie_and_hash` | `retired:D` | N2-04: `worker/test/node/bff/sessions.test.ts › create() sets __Host-atmusic_session with HttpOnly, Secure, SameSite=Lax, Path=/ and Max-Age=2592000, and stores only SHA-256 of the token` |
@@ -1675,7 +1712,7 @@ Taken in this round, because each was cheap and touched a section already being 
 - `recording-feedback` resolving MSIDs through now playing and queued operations, and 200 for an unknown MSID (§8.6; N3-06).
 - Last.fm ignored code 5 re-queued at the next UTC day, and ListenBrainz rows with their own 30-day expiry (§12.3; N3-08).
 - `getMobileSession` limit keyed by (username, IP), so no targeted lockout (§7.3, §13; N3-03).
-- `RestartPreventExitStatus=78 75` and the distinct exit code 75 (§3.10, §14.1; N4-02).
+- `RestartPreventExitStatus=78` and the distinct exit code 75, which is restarted with backoff (§3.10, §14.1; N4-02).
 - AAD for linked credentials and issued app secrets (§3.8; N1-08). The admin **reseal** command stays deferred.
 - Same-UID exposure documented, dedicated-user option, `npm ci --ignore-scripts` (§13, §14.3; N4-02).
 - Approval page labels unverified client names and shows the request time (§7.3; N5-01).

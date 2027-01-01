@@ -1,6 +1,7 @@
 // TEST ONLY. Packaged recovery host: identical production run()/features,
 // fixture upstream transport over IPC, manual lanes, frozen clock. No public
 // test routes, env-controlled production bypass, or imports into main.ts.
+import { readFileSync } from 'node:fs';
 import { FakeJetstream, memoryLink } from '@atmusic/atproto/test-support/fake-jetstream';
 import type { CommitResult } from '@atmusic/atproto/test-support/signed-repo';
 import { fixedClock } from '@atmusic/core/test-support/clock';
@@ -23,9 +24,10 @@ const connectJetstream =
   testJetstreamOrigin === undefined
     ? memoryLink(jetstream, { connectError: (s, e, m) => new JetstreamConnectError(s, e, m) })
     : createLoopbackJetstreamConnector(testJetstreamOrigin, configuredJetstreamUrls);
+// A file, because one environment string holds at most 128 KiB.
 const initialCommits = process.env.ATMUSIC_TEST_JETSTREAM_COMMITS;
 if (initialCommits) {
-  const commits = JSON.parse(Buffer.from(initialCommits, 'base64').toString('utf8')) as CommitResult[];
+  const commits = JSON.parse(readFileSync(initialCommits, 'utf8')) as CommitResult[];
   for (const commit of commits) jetstream.appendCommit(commit);
 }
 let nextId = 0;
@@ -99,7 +101,11 @@ process.on('message', async (raw) => {
           'repo_jobs',
           'forward_outbox',
           'ignored_listens',
+          'accounts',
         ].map((table) => [table, server.db.all(`SELECT * FROM ${table} ORDER BY rowid`)]),
+      );
+      (result as Record<string, unknown>).oauth_sessions = server.db.all(
+        'SELECT did, key_id, hex(ciphertext) AS ciphertext_hex FROM oauth_sessions ORDER BY did',
       );
     } else throw new Error(`unknown action ${m.action}`);
     send({ type: 'answer', id: m.id, result });

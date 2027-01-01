@@ -9,7 +9,7 @@ atmusic runs as one Node 26 process, the systemd user service `atmusic.service`,
 | `GET /health/live` | the process answers (liveness only) |
 | `GET /health/ready` | 200 `{status: "ready"}` when the schema is current, the config parsed, the secrets loaded, the OAuth keyset is valid and the database answers a write probe (a rolled-back transaction); 503 otherwise (`too_new` when the database was written by a newer, incompatible release). The body also carries the warnings `low_disk` (free space below `ATMUSIC_MIN_FREE_BYTES`) and `oauth_store_degraded` (an OAuth session update is held in memory because the write failed); they do not change the status, so a tunnel keeps routing live scrobbles. |
 | `GET /api/v1/meta` | `stage`, `capabilities`, `lexiconPrefix` and the global `indexing` state (`recovering`, `current`, `stale`) |
-| systemd watchdog | `WATCHDOG=1` every `WatchdogSec/3` (20 s) only while an event-loop lag probe (< 5 s) and `SELECT 1` succeed; a hung process is killed (`WatchdogSignal=SIGKILL`) and restarted |
+| systemd watchdog | `WATCHDOG=1` every `WatchdogSec/3` (20 s) when the callback runs and `SELECT 1` succeeds. Late callbacks log `systemd.watchdog_late` and send a heartbeat after recovery. systemd kills (`WatchdogSignal=SIGKILL`) and restarts a hung process. |
 
 From this host: `curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready` (the server answers 421 to a `Host` that is neither the public host nor the listen address). systemd has no HTTP health check and none is needed. An external probe of `https://music.214510.xyz/health/ready` (any free uptime monitor) is optional and not installed.
 
@@ -31,11 +31,25 @@ A shell alias keeps it short: `alias atmusic-admin='node ~/.local/lib/atmusic/cu
 
 `status` combines the index's view (schema, global indexing, ingest checkpoint, hints, jobs, counters) with the host's: the last backup and its age (pre-migration and pre-restore copies listed), the outbox and forward queue depths by state, import jobs, link failures, OAuth sessions per `client_kid` and status (including `reauth_required`), upload-directory bytes, free space on the state filesystem, and the readiness warnings.
 
+The admin socket also reports forwarding storage: counts and a logical text-byte estimate for listen admissions, love incarnations, love delete/import bridges and forward-outbox rows. The forward extension refreshes this snapshot at most every five minutes; the response includes its refresh time. The estimate sums selected stored text fields and excludes SQLite record, index, page and free-list overhead, so use the database file size and `disk.freeBytes` for physical storage. The metrics are admin-only, contain no DID or credential labels, and do not impose a quota or automatic cleanup. Marker and terminal outbox state can grow over time; monitor the reported counts alongside disk and backup status.
+
 ## Logs
 
 `journalctl --user -u atmusic` (add `-f` to follow, `-o cat` for the bare JSON). Every application event is one JSON line `{…fields, "level", "event"}`. Request lines carry method, route pattern, status, duration and request id, and **never a query string or body on any route**: Last.fm and the OAuth callback carry credentials in query strings, so no route is exempt. The only request parameter logged is the Last.fm `method` name, from a fixed allowlist. The logger also drops every field whose name looks like a credential and replaces the configured secret values wherever they occur. Error responses carry a `requestId` that also appears in the matching log line.
 
 Events to watch: `run.config_error` (exit 78), `run.database_locked` (exit 75), `run.migrated`, `run.ready`, `backup.*`, `oauth_store_write_failed` / `oauth_store_write_recovered`, `oauth_session_deleted`, `forward.credential_unreadable`, `alarm.failed`, `jetstream_disconnected`, `verify_failed` counters.
+
+## MusicBrainz metadata sync (draft B23)
+
+Cover art requests use `COVER_ART_ARCHIVE_ROOT` (default `https://coverartarchive.org/`), validated as an HTTPS DNS root on the default port. The cache budget setting `COVER_ART_CACHE_MB` defaults to 200 MiB and accepts safe integer values from 1 through 10000. A dedicated background extension timer follows at most two redirects total per fetch operation, only to HTTPS `archive.org` or its subdomains, and accepts JPEG, PNG or WebP bodies up to 512 KiB. It sends the repository User-Agent and no user identity. Migration 21 stores image blobs, due jobs and transactional byte usage as non-derived state. Indexed LRU eviction deletes at most eight rows per write; if capacity still cannot fit an image, the job is deferred for a later run. Transient failures back off from 60 seconds exponentially to 24 hours, then wait 30 days after eight attempts. The existing MusicBrainz kill switch disables cover-art egress. `GET /api/v1/cover-art/{releaseMbid}` serves only local cached bytes, uses `nosniff` and one-day caching, and never enqueues or contacts the archive. The CSP remains `img-src 'self' data:`; the browser loads art only from our own origin.
+
+`MUSICBRAINZ_ENABLED` defaults to `true`; set it to `false` in the environment file and restart `atmusic` to stop MusicBrainz requests. The local enqueue and historical-seed state remain stored, and reenabling resumes the queue. `MUSICBRAINZ_API_ROOT` defaults to `https://musicbrainz.org/ws/2/` and is validated at startup as an HTTPS URL on a DNS name, default port, and trailing `/`. The client uses the configured pinned `policyFetch` transport, a 1 MiB response cap, and the repository User-Agent `atmusic/<version> ( https://github.com/junepark678/atproto_music )`; it sends no user DID, handle, token, IP, or contact email.
+
+The in-process `musicbrainz` timer seeds old scrobble keys in chunks of at most 100, then handles a few due rows per run. Each run shares one total budget of at most 100 legacy-love backfill rows, revival candidates and newly matched revival candidates. Revival uses a persisted link-generation keyset cursor and latest-row index, so ineligible rows count against the scan budget and a restart resumes without loading an unbounded love history. A match, its revival job and its first outbox slice commit together; remaining local work re-arms the timer without another MusicBrainz request. All MusicBrainz requests share a persisted global one-request-per-second lane; the timer re-arms for the lane's available time rather than sleeping. Matched rows refresh after 90 days at low priority, unmatched rows after 30 days, and transient 5xx/network failures back off from 60 seconds exponentially up to 24 hours. Eight failed attempts schedule a 30-day retry; a 503 `Retry-After` also holds the global lane. Read routes and projections never contact MusicBrainz, submitted names remain authoritative, and no PDS record is rewritten.
+
+ListenBrainz love/unlove forwards retain a submitted recording MBID or use the local matched recording MBID. Missing matches defer for at most 24 hours: unresolved or terminally failed tracks become `ignored` with `mbid_unresolved`; only resolved unmatched tracks use `no_recording_mbid`. A later match revives the latest love/unlove state per link generation in bounded slices.
+
+`mb_tracks`, its global pacing row, the historical seed cursor, the bounded love revival jobs and the legacy love-key backfill cursor are non-derived SQLite state. They cannot be rebuilt from PDS records, so online backups include them and disaster restore retains their live rows under the non-derived restore rule; a backup's older enrichment copy does not replace the live resolver queue or its pacing state. `mb_forward_love_current` is a derived index of the durable forward outbox and is rebuilt by a bounded rowid backfill. See [backup and restore](backup.md#restore-is-disaster-recovery-only).
 
 The `counters` table (shown by `status`) holds the monotonic operational counts of the index (admissions, exclusions, `verify_failed` by code, snapshot lifecycle, gap recoveries, `timer_failures` and `timer_failure_streak` per timer, ...). A growing `timer_failure_streak` for one timer, a rising `verify_failed`, or `snapshot_failed` without matching `snapshot_completed` are the signals to read the journal.
 
@@ -43,12 +57,17 @@ The `counters` table (shown by `status`) holds the monotonic operational counts 
 
 | Exit | Meaning | systemd |
 |---|---|---|
-| 0 | stopped by SIGTERM after the drain (≤ 25 s; `TimeoutStopSec=30s`) | — |
-| 78 | configuration: a missing or invalid variable, a forbidden runtime variable (`NODE_OPTIONS`, a proxy, `SSL_CERT_*`), unreadable secrets, a missing database without `--init`, or a pre-migration backup refused for lack of space (`ATMUSIC_MIN_FREE_BYTES`). The message names the variable. | never restarted (`RestartPreventExitStatus=78 75`) |
-| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses | never restarted |
-| 1 | anything else | `Restart=on-failure`, 2 s growing to 2 min, at most 10 starts in 10 min |
+| 0 | stopped by SIGTERM after the drain (≤ 25 s; `TimeoutStopSec=30s`), or `main.mjs --migrate-only` finished (or found nothing to migrate) | — |
+| 78 | configuration: a missing or invalid variable, a forbidden runtime variable (`NODE_OPTIONS`, a proxy, `SSL_CERT_*`), unreadable secrets, a missing database without `--init`, or a pre-migration backup refused for lack of space (`ATMUSIC_MIN_FREE_BYTES`). The message names the variable. | never restarted (`RestartPreventExitStatus=78`) |
+| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses; `--migrate-only` exits the same way | restarted with the same backoff: a predecessor stuck after a watchdog kill eventually releases the lock |
+| 1 | anything else, including a failed or incompatible migration | `Restart=on-failure`, 2 s growing to 2 min, at most 10 starts in 10 min |
 
-After fixing a 78 or 75: `systemctl --user reset-failed atmusic && systemctl --user start atmusic`.
+After fixing a 78, or when 75 exhausts the start limit: `systemctl --user reset-failed atmusic && systemctl --user start atmusic`. If you enabled `atmusic.socket`, the start limit fails it too, so recover both, socket first:
+
+```sh
+systemctl --user reset-failed atmusic.socket atmusic.service
+systemctl --user start atmusic.socket atmusic.service
+```
 
 ## Secrets
 
@@ -87,7 +106,7 @@ On **compromise**, remove the key at once (steps 5 only): every session bound to
 
 ## Upgrades and rollback
 
-Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. This is a generic local-host runbook, not deployment authorization: the current [M6 deployment safety plan](verification/milestones/m6-deployment-plan.md) is **NO-GO**, and its gates override these steps. A link-switch rollback is only appropriate after the exact prior release identity is retained and independently verified, compatibility with the migrated schema is demonstrated for that release, the operator approves, and restart/health checks are part of the approved procedure. The additive-migration policy alone does not prove compatibility for every prior release. If compatibility or recovery is uncertain, stop; never restore a backup as routine code rollback. Details: [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback).
+The deploy timer installs each passing `master` tip: it builds outside the sandboxed unit (`npm ci --ignore-scripts`), restarts atmusic and checks `/health/ready`. A pending migration runs at startup after a pre-migration backup. [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback) shows how to start an upgrade at once, and [releases.md](releases.md#rollback) has the rollback steps. Never restore a backup to roll back code.
 
 ## Restore is disaster recovery
 
@@ -95,7 +114,7 @@ Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scri
 
 ## Gentoo notes
 
-- Node uses the system SQLite (`dev-db/sqlite` 3.54.x) through `node:sqlite`. After `emerge -u` of `net-libs/nodejs` or `dev-db/sqlite`, restart the service (`systemctl --user restart atmusic`); a running process keeps the old libraries mapped.
+- Node uses the system SQLite (`dev-db/sqlite` 3.55.0) through `node:sqlite`. After `emerge -u` of `net-libs/nodejs` or `dev-db/sqlite`, restart the service (`systemctl --user restart atmusic`); a running process keeps the old libraries mapped.
 - Pin versions with `/etc/portage/package.mask` (for example `>=net-libs/nodejs-27`) until a release is tested against them. The build pins its own toolchain expectations (`.nvmrc`, `engines.node >=26.12.0`).
 - `ExecStart=` uses `/usr/bin/node`; an eselect'ed or slotted Node elsewhere needs a drop-in with its own `ExecStart=`.
 

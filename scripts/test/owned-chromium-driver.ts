@@ -1,3 +1,4 @@
+import { renameSync, writeFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { startOwnedChromium } from '../live/owned-chromium.ts';
@@ -16,7 +17,27 @@ const launched = startOwnedChromium({
   ...(scenario === 'reset' ? { executablePath: process.execPath, args: resetFixture } : {}),
 });
 
-if (scenario === 'immediate') {
+// The parent has registered this TMPDIR and inherited owner marker before
+// spawning the driver. Stop before IPC to exercise interrupted ownership handoff.
+if (scenario === 'handoff-stop') {
+  // Renamed into place: the parent polls for this file and must never read half of it.
+  const handoff = join(process.env.TMPDIR!, 'handoff.json');
+  writeFileSync(`${handoff}.tmp`, JSON.stringify({ pid: launched.pid, root: launched.root, driverPid: process.pid }));
+  renameSync(`${handoff}.tmp`, handoff);
+  process.kill(process.pid, 'SIGSTOP');
+}
+
+if (process.send !== undefined) {
+  await new Promise<void>((resolve, reject) => {
+    process.send?.({ type: 'owned-chromium', pid: launched.pid, root: launched.root }, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+  process.disconnect?.();
+}
+
+if (scenario === 'immediate' || scenario === 'handoff-stop') {
   void launched.terminate();
 } else if (scenario === 'microtask') {
   queueMicrotask(() => void launched.terminate());

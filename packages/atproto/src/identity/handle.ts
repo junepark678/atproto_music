@@ -19,7 +19,8 @@
 //   2. `https://<handle>/.well-known/atproto-did` through SafeFetch: URL policy,
 //      DoH pre-check, any 3xx refused (redirects are never followed), 10 s
 //      deadline, small body cap. The response must be `text/plain` and its
-//      trimmed body a resolvable DID.
+//      trimmed body a resolvable DID. 404/410, or a host without an address
+//      when the TXT lookup answered, is `handle_not_found`.
 //
 // The HTTPS lookup is made only when DNS gave no answer, so a handle that
 // publishes TXT costs one DoH request and no attacker-chosen fetch.
@@ -125,7 +126,7 @@ export function createHandleResolver(options: HandleResolverOptions): HandleReso
     return dids;
   }
 
-  async function wellKnownDid(handle: string): Promise<string> {
+  async function wellKnownDid(handle: string, txtAnswered: boolean): Promise<string> {
     let res: Awaited<ReturnType<SafeFetch>>;
     try {
       res = await safeFetch(`https://${handle}/.well-known/atproto-did`, {
@@ -134,7 +135,10 @@ export function createHandleResolver(options: HandleResolverOptions): HandleReso
         maxBytes: WELL_KNOWN_MAX_BYTES,
       });
     } catch (error) {
-      if (isSafeFetchError(error, 'http_status') && (error.status === 404 || error.status === 410)) {
+      const gone = isSafeFetchError(error, 'http_status') && (error.status === 404 || error.status === 410);
+      // After a failed TXT lookup, a host without an address may still be a DNS-only handle.
+      const noHost = txtAnswered && isSafeFetchError(error, 'blocked_destination') && error.reason === 'no_answers';
+      if (gone || noHost) {
         throw new IdentityError('handle_not_found', `no DID published for ${handle}`, { cause: error });
       }
       throw error;
@@ -164,7 +168,7 @@ export function createHandleResolver(options: HandleResolverOptions): HandleReso
       throw new IdentityError('ambiguous_handle', `${handle} publishes ${dids.size} different DIDs`);
     }
     if (dids !== null && dids.size === 1) return dids.values().next().value as string;
-    return wellKnownDid(handle);
+    return wellKnownDid(handle, dids !== null);
   }
 
   async function verifyHandle(did: string, doc: Pick<DidDocument, 'alsoKnownAs'>): Promise<string | null> {

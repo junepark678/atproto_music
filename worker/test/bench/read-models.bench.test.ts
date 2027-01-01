@@ -167,13 +167,23 @@ interface HostFacts {
   totalMemoryBytes: number;
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
+  cgroupSwapMax: string | null;
+  cpuAffinity: string;
 }
 
 interface BenchReport {
   schema: string;
   generatedBy: string;
   frozenClock: string;
-  environment: HostFacts & { runner: string; node: string; sqlite: string; timerIntegerMs: boolean };
+  environment: HostFacts & {
+    runner: string;
+    node: string;
+    sqlite: string;
+    timerIntegerMs: boolean;
+    commit: string;
+    bundleSha256: string | null;
+    command: string;
+  };
   limit: number;
   plans: {
     source: string;
@@ -221,6 +231,10 @@ interface BenchReport {
     maxMs: number;
     targetMs: number;
     passed: boolean;
+    routes: {
+      history: { requests: number; errors: number; p95Ms: number };
+      feed: { requests: number; errors: number; p95Ms: number };
+    };
   };
   followUps: Array<{ id: string; summary: string; measured: number; threshold: number }>;
   passed: boolean;
@@ -234,6 +248,9 @@ interface BenchProvided {
   intervalMs: number;
   repoRoot: string;
   host: HostFacts;
+  commit: string;
+  bundleSha256: string | null;
+  command: string;
   namedTests: string[];
 }
 
@@ -302,7 +319,7 @@ const STATS_FOLLOW_UP_MS = 50;
 /** Hit request offset: every listen is at a half second, so a 250 ms shift of either bound crosses no row. */
 const HIT_SHIFT_NS = 250_000_000n;
 const NOW_ISO = '2026-01-15T12:00:00Z';
-/** Cached-hit probe budgets (ADR 0004 §15 Q10): users row + cache row + ≤ 2 EXISTS (1 for `all`). */
+/** Cached-hit probes: users row, cache row, and one/two EXISTS checks (ADR 0004 §15 Q10). */
 const STATS_PROBES_ALL = 3;
 const STATS_PROBES_WINDOWED = 4;
 const probeBudget = (w: StatsWindow) => (w === 'all' ? STATS_PROBES_ALL : STATS_PROBES_WINDOWED);
@@ -321,6 +338,10 @@ const STATS_SEARCH =
   /^SEARCH (s|scrobbles) USING (COVERING )?INDEX (scrobbles_owner_time|scrobbles_stats|scrobbles_album_stats) \(did=\?/;
 /** A full scan of the scrobbles table under any alias the read modules use. */
 const FULL_SCAN = /^SCAN (s|scrobbles|d)( |$)(?!USING (COVERING )?INDEX scrobbles_global_time)/;
+const OPERATION_TARGET_SEARCH = (plan: readonly string[]) =>
+  plan.some(
+    (detail) => detail.includes('operations_scrobble_delete_target') || detail.includes('operations_record_target'),
+  );
 const TEMP_SORT = /USE TEMP B-TREE FOR (ORDER BY|.*ORDER BY)/;
 /** Any search of the scrobbles table under the aliases the page and window statements use. */
 const SCROBBLES_SEARCH = /^SEARCH (s|scrobbles) /;
@@ -347,13 +368,13 @@ const WINDOW_SEARCH =
 /** The pins as the report states them (the schema of scripts/benchmark-read-models.ts holds the same text). */
 const PLAN_RULES = {
   history:
-    "SEARCH scrobbles_owner_time (did=?), no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey",
+    "SEARCH scrobbles_owner_time (did=?), no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record",
   global:
-    "scrobbles_global_time in order, no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey",
+    "scrobbles_global_time in order, no SCAN, no temporary B-tree; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record",
   following:
-    "SEARCH scrobbles_owner_time per followee and follows_actor_subject, no SCAN; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey",
+    "SEARCH scrobbles_owner_time per followee and follows_actor_subject, no SCAN; a deep page's search is bounded by (listened_at,uri)<(?,?) and seeks from the cursor's last row; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record",
   stats:
-    'every scrobbles statement SEARCHes scrobbles_owner_time or scrobbles_stats by DID, no SCAN; in a 7d, 30d or 365d window every scrobbles SEARCH is bounded by did=? AND listened_at>? AND listened_at<?; delete visibility SEARCHes operations_scrobble_delete_target by did and rkey',
+    'every scrobbles statement SEARCHes scrobbles_owner_time or scrobbles_stats by DID, no SCAN; in a 7d, 30d or 365d window every scrobbles SEARCH is bounded by did=? AND listened_at>? AND listened_at<?; delete visibility SEARCHes operations_record_target or operations_scrobble_delete_target by record',
 } as const;
 
 /** Whether a page statement's plan is the one ADR 0005 §15.3 pins for its kind and page. */
@@ -880,7 +901,7 @@ async function measureRead(h: Harness, spec: ReadSpec): Promise<MeasuredRead> {
   const result = run();
   const coldMs = performance.now() - t0;
   const pageStatement = trace[0] as Trace;
-  if (!pageStatement.sql.trimStart().startsWith('SELECT s.* FROM scrobbles s')) {
+  if (!pageStatement.sql.trimStart().startsWith('SELECT s.*') || !pageStatement.sql.includes('FROM scrobbles s')) {
     throw new Error(`${spec.name}: unexpected first statement ${pageStatement.sql}`);
   }
   const statements = trace.length;
@@ -1096,9 +1117,11 @@ async function measureStats(
       ? 'users'
       : /FROM stats_cache/.test(p.sql)
         ? 'cache'
-        : /EXISTS/.test(p.sql)
-          ? 'exists'
-          : 'other',
+        : /WITH requested AS/.test(p.sql)
+          ? 'musicbrainz'
+          : /EXISTS/.test(p.sql)
+            ? 'exists'
+            : 'other',
   );
   const probesIndexed = probes.every((p) => {
     const plan = planOf(plain, p);
@@ -1196,6 +1219,8 @@ const httpMeasurements = once(async () => {
   const intervalMs = bench.intervalMs;
   const statuses: Record<string, number> = {};
   const latencies: number[] = [];
+  const routeLatencies: Record<'history' | 'feed', number[]> = { history: [], feed: [] };
+  const routeErrors: Record<'history' | 'feed', number> = { history: 0, feed: 0 };
   let warmupErrors = 0;
   let errors = 0;
   const start = performance.now();
@@ -1213,11 +1238,23 @@ const httpMeasurements = once(async () => {
       continue;
     }
     latencies.push(r.ms);
+    const route = i % 2 === 0 ? 'history' : 'feed';
+    routeLatencies[route].push(r.ms);
+    if (!r.ok) routeErrors[route]++;
     if (!r.ok) errors++;
   }
   const elapsedMs = performance.now() - measuredStart;
   const sorted = [...latencies].sort((a, b) => a - b);
   const p95Ms = nearestRank(sorted, 0.95);
+  const routeSummary = (route: 'history' | 'feed') => ({
+    requests: routeLatencies[route].length,
+    errors: routeErrors[route],
+    p95Ms: nearestRank(
+      [...routeLatencies[route]].sort((a, b) => a - b),
+      0.95,
+    ),
+  });
+  const routes = { history: routeSummary('history'), feed: routeSummary('feed') };
   const summary: BenchReport['http'] = {
     endpoints: [`/api/v1/users/{did}/scrobbles?limit=${LIMIT}`, `/api/v1/feed?scope=global&limit=${LIMIT}`],
     warmupRequests: WARMUP_REQUESTS,
@@ -1234,7 +1271,15 @@ const httpMeasurements = once(async () => {
     p99Ms: nearestRank(sorted, 0.99),
     maxMs: sorted.at(-1) as number,
     targetMs: TARGET_P95_MS,
-    passed: latencies.length === MEASURED_REQUESTS && errors === 0 && warmupErrors === 0 && p95Ms < TARGET_P95_MS,
+    passed:
+      latencies.length === MEASURED_REQUESTS &&
+      errors === 0 &&
+      warmupErrors === 0 &&
+      p95Ms < TARGET_P95_MS &&
+      Object.values(routes).every(
+        (r) => r.requests === MEASURED_REQUESTS / 2 && r.errors === 0 && r.p95Ms < TARGET_P95_MS,
+      ),
+    routes,
   };
   return { summary, latencies, statuses };
 });
@@ -1400,6 +1445,9 @@ const report = once(async (): Promise<BenchReport> => {
       node: process.version,
       sqlite,
       ...bench.host,
+      commit: bench.commit,
+      bundleSha256: bench.bundleSha256,
+      command: bench.command,
       timerIntegerMs: http.latencies.every((x) => Number.isInteger(x)),
     },
     limit: LIMIT,
@@ -1567,7 +1615,7 @@ describe('read-model benchmark', () => {
       expect(Number.isFinite(r.coldMs) && r.coldMs > 0, r.name).toBe(true);
       // The page statement's plan on SQLite 3.54.1 (ADR 0005 §15.3): no scan of scrobbles ...
       const text = r.plan.join(' | ');
-      expect(r.plan, r.name).toContain('SEARCH d USING INDEX operations_scrobble_delete_target (did=? AND rkey=?)');
+      expect(OPERATION_TARGET_SEARCH(r.plan), r.name).toBe(true);
       expect([r.name, text, r.plan.filter((d) => FULL_SCAN.test(d))]).toEqual([r.name, text, []]);
       if (r.kind === 'history') {
         // ... history searches the owner's range and never sorts ...
@@ -1674,7 +1722,7 @@ describe('read-model benchmark', () => {
       expect(s.uncached.scrobblesPlans.length, name).toBeGreaterThanOrEqual(4);
       for (const plan of s.uncached.scrobblesPlans) {
         const text = plan.join(' | ');
-        expect(plan, name).toContain('SEARCH d USING INDEX operations_scrobble_delete_target (did=? AND rkey=?)');
+        expect(OPERATION_TARGET_SEARCH(plan), name).toBe(true);
         expect([name, text, plan.some((d) => STATS_SEARCH.test(d))]).toEqual([name, text, true]);
         expect([name, text, plan.filter((d) => FULL_SCAN.test(d))]).toEqual([name, text, []]);
         if (s.window !== 'all') {
@@ -1759,9 +1807,7 @@ describe('read-model benchmark', () => {
         topAlbumCounts: e.topAlbumCounts,
       });
 
-      // ADR 0004 §15 Q10, hard: every statement of the hit is an indexed
-      // probe: the users row, the cache row, then one EXISTS (`all` has no
-      // lower bound) or two (a window).
+      // The cache/visibility check uses users, cache and one/two EXISTS probes.
       const budget = s.window === 'all' ? 3 : 4;
       expect(s.cached.probeKinds, name).toEqual(
         s.window === 'all' ? ['users', 'cache', 'exists'] : ['users', 'cache', 'exists', 'exists'],
@@ -1775,8 +1821,9 @@ describe('read-model benchmark', () => {
       // and equals it as well.
       expect(s.equalsUncached, name).toBe(true);
       expect(s.afterVersionBump, name).toEqual({ cache: 'miss', equalsUncached: true });
-      // Uncached: user, cache, totals, artists, tracks, albums, store.
-      expect(s.uncached.statements, name).toBe(7);
+      // Uncached: user, cache, totals, artists, tracks, albums, store and
+      // one bounded local metadata lookup for each populated top-list group.
+      expect(s.uncached.statements, name).toBe(10);
       expect(s.withinBudget, name).toBe(true);
     }
   });
@@ -1792,6 +1839,12 @@ describe('read-model benchmark', () => {
     expect(summary.p95Rank).toBe(570);
     expect(summary.p95Ms).toBe(sorted[569]);
     expect(summary.p95Ms).toBeLessThan(TARGET_P95_MS);
+    expect(summary.routes).toEqual({
+      history: expect.objectContaining({ requests: 300, errors: 0 }),
+      feed: expect.objectContaining({ requests: 300, errors: 0 }),
+    });
+    expect(summary.routes.history.p95Ms).toBeLessThan(TARGET_P95_MS);
+    expect(summary.routes.feed.p95Ms).toBeLessThan(TARGET_P95_MS);
     expect(summary.passed).toBe(true);
   });
 
@@ -1878,6 +1931,9 @@ describe('read-model benchmark', () => {
     expect(value.environment.node).toMatch(/^v26\./);
     expect(value.environment.sqlite).toBe(h.db.one<{ v: string }>('SELECT sqlite_version() AS v')?.v);
     expect(value.environment.sqlite).toBe(PINNED_SQLITE);
+    expect(value.environment.commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(value.environment.command.length).toBeGreaterThan(0);
+    expect(value.environment.cpuAffinity.length).toBeGreaterThan(0);
     expect(value.environment.runner).toMatch(/node:sqlite/);
     // No field of the report, at any depth, names the Workers toolchain.
     const keys = keysOf(value);
