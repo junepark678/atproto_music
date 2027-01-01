@@ -75,9 +75,14 @@ export function Shell() {
                 </li>
               </>
             ) : (
-              <li>
-                <NavLink href="/signin">Sign in</NavLink>
-              </li>
+              <>
+                <li>
+                  <NavLink href="/settings">Settings</NavLink>
+                </li>
+                <li>
+                  <NavLink href="/signin">Sign in</NavLink>
+                </li>
+              </>
             )}
           </ul>
         </nav>
