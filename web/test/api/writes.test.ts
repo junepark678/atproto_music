@@ -46,7 +46,7 @@ describe('server writes', () => {
     await expect(writes.scrobble(body, intent, session.did)).rejects.toMatchObject({
       status: 429,
       code: 'rate_limited',
-      retryAfter: '30',
+      retryAfterSeconds: 30,
     });
     await writes.scrobble(body, intent, session.did);
     expect(keys).toHaveLength(2);

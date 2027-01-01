@@ -1,5 +1,6 @@
 import type { Did, Link as LinkDto } from '@atmusic/core/api-types';
 import { sessionClient, sessionFetch } from '../session/client';
+import { refused } from './refused';
 
 export type Link = LinkDto;
 export type ImportJob = {
@@ -31,7 +32,7 @@ export type CreatedSecret =
 export type CreatedLastfmApp = { apiKey: string; sharedSecret: string; name: string; createdAt: string };
 async function get<T>(path: string, did: Did): Promise<T> {
   const r = await sessionFetch(path, { cache: 'no-store' }, did);
-  if (!r.ok) throw new Error(`${path} (${r.status})`);
+  if (!r.ok) throw await refused(path, r);
   return r.json() as Promise<T>;
 }
 async function mutate<T = void>(path: string, method: string, expectedDid: Did, body?: unknown): Promise<T> {
@@ -43,7 +44,7 @@ async function mutate<T = void>(path: string, method: string, expectedDid: Did, 
     },
     expectedDid,
   );
-  if (!r.ok) throw new Error(`${path} (${r.status})`);
+  if (!r.ok) throw await refused(path, r);
   return (r.status === 204 ? undefined : r.json()) as Promise<T>;
 }
 const segment = (s: string) => encodeURIComponent(s);
@@ -72,7 +73,7 @@ export async function uploadImport(
 ): Promise<ImportJob> {
   const path = `/api/v1/imports/upload?source=${encodeURIComponent(source)}`;
   const r = await sessionClient().mutate(path, { method: 'POST', body }, expectedDid);
-  if (!r.ok) throw new Error(`${path} (${r.status})`);
+  if (!r.ok) throw await refused(path, r);
   return r.json() as Promise<ImportJob>;
 }
 export const listCredentials = (did: Did) => get<Credentials>('/api/v1/account/credentials', did);

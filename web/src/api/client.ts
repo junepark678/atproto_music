@@ -50,6 +50,7 @@ import type {
 import { ApiError as CoreApiError, type ErrorCode, isErrorCode } from '@atmusic/core/errors';
 import type { Session } from '../session/client';
 import { sessionFetch } from '../session/client';
+import { parseRetryAfter } from './refused';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -82,6 +83,8 @@ export class ApiDecodeError extends Error {
     /** JSON path of the offending value, `$` for the whole body. */
     readonly path: string,
     readonly reason: string,
+    /** Parsed `Retry-After` of a refusal without a valid envelope, such as one from a proxy. */
+    readonly retryAfterSeconds: number | null = null,
   ) {
     super(`${endpoint} (${status}): ${path} ${reason}`);
     this.name = 'ApiDecodeError';
@@ -113,6 +116,8 @@ class DecodeIssue extends Error {
   constructor(
     readonly path: string,
     readonly reason: string,
+    /** Parsed `Retry-After` of a refusal without a valid envelope, such as one from a proxy. */
+    readonly retryAfterSeconds: number | null = null,
   ) {
     super(`${path} ${reason}`);
   }
@@ -686,12 +691,6 @@ function didSegment(value: Did): string {
   return encodeURIComponent(value).replace(/%3A/gi, ':');
 }
 
-function parseRetryAfter(value: string | null): number | null {
-  if (value === null || !/^[0-9]+$/.test(value.trim())) return null;
-  const seconds = Number(value.trim());
-  return Number.isSafeInteger(seconds) ? seconds : null;
-}
-
 export class ApiClient {
   readonly #base: string;
   readonly #fetch: FetchLike;
@@ -749,11 +748,12 @@ export class ApiClient {
       throw new ApiNetworkError(endpoint, error);
     }
     if (response.ok && call.emptyBody && response.status === call.expect) return undefined as T;
+    const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
     let body: unknown;
     try {
       body = JSON.parse(text);
     } catch {
-      throw new ApiDecodeError(endpoint, response.status, '$', 'is not JSON');
+      throw new ApiDecodeError(endpoint, response.status, '$', 'is not JSON', retryAfterSeconds);
     }
 
     if (!response.ok) {
@@ -761,19 +761,12 @@ export class ApiClient {
       try {
         envelope = errorEnvelope(body, '$');
       } catch (error) {
-        if (error instanceof DecodeIssue) throw new ApiDecodeError(endpoint, response.status, error.path, error.reason);
+        if (error instanceof DecodeIssue)
+          throw new ApiDecodeError(endpoint, response.status, error.path, error.reason, retryAfterSeconds);
         throw error;
       }
       const e: ErrorBody = envelope.error;
-      throw new ApiError(
-        e.code,
-        e.message,
-        e.fields,
-        response.status,
-        e.requestId,
-        parseRetryAfter(response.headers.get('retry-after')),
-        endpoint,
-      );
+      throw new ApiError(e.code, e.message, e.fields, response.status, e.requestId, retryAfterSeconds, endpoint);
     }
     if (response.status !== call.expect) {
       throw new ApiDecodeError(endpoint, response.status, '$', `status must be ${call.expect}`);
