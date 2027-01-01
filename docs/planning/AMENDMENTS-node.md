@@ -7,7 +7,7 @@ The format follows [AMENDMENTS-workers.md](AMENDMENTS-workers.md), which stays i
 - it rejects every case-map retirement that cites an id listed under [Superseded ADR 0004 amendments](#superseded-adr-0004-amendments), reporting the case and the superseding B id;
 - it accepts `retired:B<n>` only when the `### B<n>` section below names the case (as `` `<leaf>/<case>` ``).
 
-Amendment ids: B1–B20 are ADR 0005 §16. A1–A20, N1–N4 and D keep their ADR 0004 meaning in AMENDMENTS-workers.md.
+Amendment ids: B1–B22 are ADR 0005 §16. A1–A20, N1–N4 and D keep their ADR 0004 meaning in AMENDMENTS-workers.md.
 
 ## Superseded ADR 0004 amendments
 
@@ -169,6 +169,23 @@ Retired cases (true on Node):
 **Demonstrated gap:** every signed-in account holds credentials, upload quota and a share of the owner's home machine and Last.fm key; open registration would let anyone use them.
 
 **Amendment text:** Sign-in is restricted to `ATMUSIC_SIGNIN_DIDS` unless `ATMUSIC_SIGNIN_POLICY=open`, and the policy is reconciled at startup and on every 10-minute expiry sweep: a removed DID loses its OAuth session, web sessions and protocol credentials, its links are revoked and its operations blocked. OAuth sessions are kept alive only while the DID is in use (a live web session, a protocol credential used within 90 days, an active link, pending operations or an unfinished import). Users can disconnect with `DELETE /api/v1/account/connection`. The OAuth callback is protected against login CSRF by the `__Host-atmusic_oauth` cookie bound to the state.
+
+### B23 MusicBrainz enrichment (DRAFT; not published)
+
+**Status:** Draft only. This amendment has not been accepted into ADR 0005 and has not been published to a GitHub issue.
+
+**Demonstrated gap:** `/api/v1` read DTOs and statistics currently expose only submitted metadata. M1 now stores canonical MusicBrainz matches locally, but that enrichment and its restart-safe resolver policy need a stable contract and operator documentation. A returned arbitrary ID would be misleading when the stored matches conflict.
+
+**Amendment text:** Add the optional `musicbrainz` object to Scrobble and Love read DTOs with the exact fields `recordingMbid`, `title`, `artistCredit`, `artistMbids`, optional `releaseMbid`, `releaseTitle`, `releaseGroupMbid`, optional `durationSeconds`, `matchedBy` (`mbid` or `search`) and `syncedAt`. Statistics top artists, tracks and albums may carry `artistMbid`, `recordingMbid`, `releaseMbid` and `releaseGroupMbid` respectively, only when the matched local rows make each value unambiguous. All joins use normalized keys and matched `mb_tracks` rows; submitted names, counts, ranks, PDS records and read-path network behavior remain unchanged. `NowPlaying.musicbrainz` is explicitly deferred to M2 after the N1 now-playing branch is integrated.
+
+The background resolver is controlled by `MUSICBRAINZ_ENABLED` (default `true`) and `MUSICBRAINZ_API_ROOT` (default `https://musicbrainz.org/ws/2/`). Validate the root using the existing HTTPS/DNS/default-port/trailing-slash rule. Every request must use the pinned `policyFetch` transport with `MB_CAPS` (zero request body, 1 MiB response), and the User-Agent `atmusic/<version> ( https://github.com/junepark678/atproto_music )`; send no user identity or contact email. The persistent global lane permits one request per second, honors numeric or HTTP-date 503 `Retry-After`, never sleeps, and is resumed by the timer. Reads and projection writes enqueue only local work; historical seeding is bounded and chunked. Successful matches refresh after 90 days at lowest priority, unmatched rows retry after 30 days, transient 5xx/network failures back off from 60 seconds exponentially up to 24 hours, and eight failures schedule a 30-day retry.
+
+Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part of online backups, while disaster restore preserves their live rows because they cannot be reconstructed from PDS records. The kill switch stops egress without deleting this state. The MBID used later for forwarding must come from the stored matched recording or the submitted recording ID; this draft does not add the parallel M2 retry hook for fresh ListenBrainz love failures.
+### B22 Detailed now-playing reads (new, DRAFT — not published)
+
+**Demonstrated gap:** the fixed API contract has no way to read detailed current playback or the followed accounts' current playback, although the Node service persists these fields and enforces the owner sharing preference.
+
+**Amendment text (DRAFT):** Add `NowPlaying` and `NowPlayingFeed` as additive DTOs. `GET /api/v1/users/{did}/now-playing` returns `{nowPlaying,serverTime}` with ISO timestamps and `Cache-Control: no-store`; visitors see only an active, unexpired row when sharing is enabled, while the owner may read their own unexpired row with `shared:false` when sharing is disabled. `GET /api/v1/feed/now-playing` requires a valid session and returns at most 50 followed active accounts with verified handles and only shared, unexpired rows, ordered by latest refresh and DID. No DID is intended as UI display text. The OpenAPI 1.2 document adds these routes and closed schemas without changing existing payloads. This amendment remains a draft and is not published.
 
 ## Leaf amendments
 
@@ -420,7 +437,7 @@ Places where a package's tree differs from its `files` entry in [node-waves.json
 | `api/examples/response-cases.json` (v1.2 cases) | `api/examples/v1.2/response-cases.json` |
 | not declared | the other 37 `api/examples/v1.2/*.json` fixtures: `accepted`, the v1.2 `error-*` envelopes, the `*-input` request bodies, `client-metadata`, `jwks` and the remaining link, import, credential and account payloads |
 
-**Why:** `web/test/api-client.test.ts › every api/examples response decodes and a changed field type is rejected` (W1-10, case `M7.1.2/contract_drift`; not owned by N0-02) globs `api/examples/*.json` without recursing. It requires that the set of top-level response fixtures equals the set that `api/examples/response-cases.json` references, and that every route in that file has an `ApiClient` method. So any v1.2 payload at the top level, or any v1.2 case in the top-level inventory, fails that test until N5-01 gives the SPA its v1.2 client. N0-02 verified this: with `api/examples/operation.json` added at the top level, the test fails with `operation` missing from the referenced fixtures. `scripts/validate_contracts.py` (`example_inventory`) enforces the layout: an example lives directly in `api/examples` (v1.1) or in `api/examples/v1.2` (v1.2, with component example names prefixed `v1.2-`), and every file in either directory is a declared, validated component example.
+**Why:** `web/test/api-client.test.ts › every typed JSON api/examples response decodes and a changed field type is rejected` (W1-10, case `M7.1.2/contract_drift`; not owned by N0-02) globs `api/examples/*.json` without recursing. It requires that the set of top-level JSON response fixtures equals the set that `api/examples/response-cases.json` references, and that every JSON route in that file has an `ApiClient` method. The binary M4 cover-art route is excluded from this typed client inventory and is covered by route tests and the contract validator. So any v1.2 payload at the top level, or any v1.2 case in the top-level inventory, fails that test until N5-01 gives the SPA its v1.2 client. N0-02 verified this: with `api/examples/operation.json` added at the top level, the test fails with `operation` missing from the referenced fixtures. `scripts/validate_contracts.py` (`example_inventory`) enforces the layout: an example lives directly in `api/examples` (v1.1) or in `api/examples/v1.2` (v1.2, with component example names prefixed `v1.2-`), and every file in either directory is a declared, validated component example.
 
 **Requested owner amendment:** in the N0-02 `files` entry, replace the six `api/examples/{operation,session,account,link,import-job,credentials}.json` paths with `api/examples/v1.2/`, and leave `api/examples/response-cases.json` declared, since it stays the v1.1 inventory. Any later package that reads N0-02's fixtures should cite `api/examples/v1.2/<name>.json`.
 
@@ -521,3 +538,150 @@ bench passed both tests. The final renderer suites passed 10 tests and
 serialized feed, following-feed, history and lookup response bodies plus
 statistics across queued, running, blocked, failed, cancelled and succeeded
 matching/stale/NULL-CID deletes. Production read SQL and API code are unchanged.
+## Batch import foundation (ADR 0006)
+
+The Node implementation plan adds package **N9-01** in `node-waves.json` for the
+first, contract-only slice of batched imports. Its named tests are declared in
+that package and mapped to the existing namespace/scrobble cases in
+`ts-case-map.json`. This is a current Node acceptance addition; it does not
+reuse historical Workers evidence. Later implementation slices own ingest,
+projection, import outbox/rebatching, and removal. N9-01's four-schema
+publication evidence remains unchanged; the batch candidate has no publication
+receipt and no live batch gate.
+
+## B21 draft — linked-account forwarding admission and operations
+
+**Status: DRAFT. Owner publication is required.** Explicitly amends the blanket
+“Never forwarded” clause in ADR 0005 §11.2.5 and the “Not forwarded” list in
+§12.2. The base ADR paragraphs remain unchanged until this draft is published.
+
+**Track S3 operational addition (draft).** Linked pulls run only on the closed
+`linked-pull` extension timer through the pinned Last.fm and ListenBrainz
+transports. They persist per-generation listen/love page rounds, continuation
+and next-due time, use a configurable ten-minute interval with jitter, share
+each service's per-key pacing with its forward lane, and stop requesting at
+durable staging caps. Last.fm recent tracks overlap the watermark by one hour.
+ListenBrainz listens use exclusive `min_ts`, advancing from the maximum second
+in the descending response; an unpageable 1,000-item same-second tie is held
+with `listenbrainz_page_saturated` and does not advance the watermark. Positive
+feedback uses bounded offset pages and restarts at offset zero if the head or
+total changes during a scan. Relink, account, credential and pause state are
+rechecked before accepting a response. A staged item is accepted by the
+existing origin=`import` writer and outbox; cursor progress does not pass an
+unstaged page. Operational holds distinguish a missing session, required
+reauthentication, publication disabled, insufficient scope, temporary session
+restore, legacy dedupe coverage, staging capacity, credential availability,
+unpageable ListenBrainz ties, upstream retry and permanent upstream errors.
+`needsReauth` is true only when the actual stored OAuth session is missing or
+expired. The S3 acceptance gate remains pending the full current-Node checks
+and review.
+
+> Forwarding suppression = the indexer's own resurrection suppression.
+
+The proposed rule gives each canonical listen identity and love transition a
+durable first-admission marker for exactly the lifetime of its retained
+acceptance/index identity or tombstone. The first path (`api`, `import`, `live`
+or `snapshot`) and trusted import source are preserved. API acceptance and a
+live Jetstream echo share the canonical identity; replay after arbitrary delay,
+operation cleanup, outbox pruning or restart does not create another local
+forward. Snapshot/repair/discovery projection records identity state but does
+not forward; S2 backfill owns historical and pre-generation identities. Import
+source comes only from trusted `import_jobs.source`, not compatibility API
+`origin`: a known-source listen or love can cross-forward to another linked
+service, never its source, and unknown-source items remain excluded.
+
+Love transitions use durable URI/incarnation and API-operation bridges. They
+pair API create/delete acceptance with its Jetstream echo, retain source
+provenance, and distinguish a later delete/re-create. Live verified deletes
+enqueue `unlove` in love-head order; snapshot absence cannot invent one.
+
+Each linked remote account has an immutable generation and explicit admission
+sequence boundary. Same-remote relink preserves it and resumes held rows;
+different-remote relink rotates it, expires queued/held old-generation rows,
+and prevents old asynchronous settlement, retry, revocation or health writes
+from changing the new generation. The legacy `UNIQUE(link_id,kind,dedupe_key)`
+remains unchanged: generation 1 stores its canonical key unchanged, while
+later generations store `g<n>:` followed by that key. One checked encoder and
+decoder preserve canonical keys that themselves begin with `g<n>:`. This lets
+S2 backfill deliver an older identity to a replacement remote.
+Requests already sent upstream before relinking are best-effort and cannot be
+recalled. Local enqueue is exactly once; upstream delivery remains at least
+once because neither service supports idempotency keys across ambiguous
+crashes.
+
+Per-link `last_success_ms`, `last_failure_ms` and consecutive failures persist
+across restart. Transient errors surface after three consecutive failures;
+rejected credentials and permanent bad payloads surface immediately, and a
+successful response clears the error. Retryable rows stop after eight actual
+attempts; an upstream 429 counts, while local pacing waits do not. Admission
+and replay have no age cutoff; Last.fm retains its 13-day send limit, and the
+existing queue-expiry behavior is otherwise unchanged.
+
+**S4 draft addition — ListenBrainz delete propagation (owner publication required).**
+An indexed local/API delete or explicitly forwarded live Jetstream removal queues
+a destination-generation-scoped delete only when that listen has a durable sent
+forward receipt for the same canonical identity and generation. ListenBrainz
+lookup uses `GET /1/user/{name}/listens?min_ts=t-2&count=1000`; `min_ts` is
+exclusive, results descend by timestamp, and the response has no offset paging
+contract. The implementation locally filters `[t-1,t+1]`, advances a persisted
+exclusive timestamp cursor from the response page's maximum timestamp, and
+ignores a full page ending inside the target window because same-second ties
+cannot be advanced safely without offset paging. It uses core normalized music keys, requires a valid top-level
+`recording_msid`, and persists the selected actual timestamp/MSID before POST.
+`POST /1/delete-listen` HTTP 200 with `status:ok` is accepted asynchronous work,
+not confirmation of absence; S3 pull tombstones remain the resurrection fence.
+The delete lane shares the live ListenBrainz per-link generation bucket, makes
+at most one request per timer visit, gives live work priority on that same
+account, and continues eligible work for other accounts. It rotates through a
+bounded candidate set so a paced account cannot block available accounts.
+Rate observations from every current-credential HTTP response update the shared
+bucket; a 429 retry is persisted no earlier than the advertised reset time.
+Transient failures use persisted jittered backoff, a 32 actual-attempt ceiling,
+and a seven-day deadline. Expiration is independent of retry due time. Link
+health records transient errors after three failures and clears on a later
+successful response; permanent 400 and current-credential 401 outcomes surface
+immediately. Last.fm deliveries are recorded as unsupported without egress.
+Same-remote relink resumes a queue; different-remote relink expires
+old-generation queued rows. Current terminal forward receipts remain retained
+because they prove past delivery for later local deletion eligibility. Any
+future receipt cleanup must preserve equivalent durable evidence before
+removing them. Primary API
+references: [ListenBrainz Core API](https://listenbrainz.readthedocs.io/en/latest/users/api/core.html).
+The additive S4 schema currently advances the post-S3 version 38 through
+version 42; the delete queue is registered as non-derived restore state.
+
+Operator metrics and the Unix admin socket expose marker and forward-outbox
+counts plus a five-minute cached logical text-byte estimate. The extension
+timer advances persisted primary-key cursors by at most 100 rows per table per
+visit and publishes the five table totals together only after a complete scan
+cycle. Concurrent writes or deletes during that multi-visit cycle can make the
+estimate approximate; admin reads never scan source tables. The estimate is
+not SQLite physical size. There is no hard quota or automatic marker cleanup;
+database/free-space reporting and the existing backup disk floor remain the
+operator's storage safeguards. The previously drafted `forward_sent` table
+was discarded before deployment. S1 migrations take the next free versions
+after final N/M/M4: currently planned as 22–23 because M4 reserves 21; if M4
+is deferred, S1 uses 21–22. There is no sent ledger or per-destination sent
+retention.
+
+### ADR 0005 §12.3 outbox retry policy (DRAFT; owner publication required)
+
+**Demonstrated gap:** the eight-attempt ceiling can make an otherwise retryable
+forward terminal while the upstream is still unavailable, before its
+destination-specific retention window ends.
+
+**Amendment text:** Transient ListenBrainz failures (network errors and
+timeouts, HTTP 5xx and 429) and Last.fm failures (network errors and timeouts,
+HTTP 5xx and 429, and Last.fm codes 8, 11, 16 and 29) remain queued for retry
+until the row reaches its existing age limit: 13 days for Last.fm and 30 days
+for ListenBrainz. Retry delay remains `30 s · 2^n + U[0, 25%]` with a one-hour
+cap; the attempt count is diagnostic and does not exhaust the row. Permanent
+upstream refusals remain terminal and contribute to the failed count exposed
+in each linked account's sync status. Last.fm code 5 continues to wait until
+the next UTC midnight without consuming an attempt. Revocation, global Last.fm
+key rejection and now-playing's single-send 60-second lifetime keep their
+existing behavior. A malformed Last.fm answer (an unparseable body or an
+incomplete scrobble envelope) is not a payload refusal, so it is retried with
+the same backoff, but it is not proven transient either, so it keeps the former
+ceiling: the row fails as `retry_exhausted` at its eighth attempt. No migration
+is required.

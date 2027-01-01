@@ -13,6 +13,7 @@ import type {
   Export,
   FeedScope,
   Indexing,
+  ListenUri,
   NotifyInput,
   Profile,
   RecordStatus,
@@ -76,6 +77,9 @@ export interface UserRow {
 
 export interface ScrobbleRow {
   uri: string;
+  /** Fragment-free repository container for batch listens; NULL for singles. */
+  record_uri?: string | null;
+  listen_id?: string | null;
   cid: string;
   did: string;
   rkey: string;
@@ -92,6 +96,16 @@ export interface ScrobbleRow {
   artist_key: string;
   track_key: string;
   album_key: string | null;
+  mb_recording_mbid?: string | null;
+  mb_title?: string | null;
+  mb_artist_credit?: string | null;
+  mb_artist_mbids?: string | null;
+  mb_release_mbid?: string | null;
+  mb_release_title?: string | null;
+  mb_release_group_mbid?: string | null;
+  mb_duration_ms?: number | null;
+  mb_matched_by?: string | null;
+  mb_synced_at_ms?: number | null;
 }
 
 export interface FollowRow {
@@ -220,11 +234,19 @@ export interface IndexRpc {
   feed(q: FeedQuery): Promise<RowsResult<ScrobbleRow>>;
   /** Null for unknown, inactive, excluded or absent records (404). */
   lookup(uri: AtUri): Promise<ScrobbleRow | null>;
-  recordStatus(uri: AtUri): Promise<RecordStatus>;
+  recordStatus(uri: ListenUri): Promise<RecordStatus>;
   /** Null for unknown or inactive users (404). */
   stats(q: StatsQuery): Promise<Statistics | null>;
+  coverArt(releaseMbid: string, nowMs: number): Promise<{ mimeType: string; bytes: Uint8Array } | null>;
   /** Null for unknown, inactive or suppressed users (404, before any identity request). */
   profile(did: Did): Promise<Profile | null>;
+  nowPlaying(did: Did, owner: boolean): Promise<import('../app/rows').EnrichedNowPlayingRow | null>;
+  followedNowPlaying(did: Did): Promise<Array<{ did: Did; row: import('../app/rows').EnrichedNowPlayingRow }>>;
+  /**
+   * Verified handles for a page's actors: one cached identity lookup per
+   * distinct DID, null when not verified in both directions.
+   */
+  verifiedHandles(dids: readonly Did[]): Promise<Record<string, string | null>>;
   following(q: FollowListQuery): Promise<RowsResult<FollowRow>>;
   followers(q: FollowListQuery): Promise<RowsResult<FollowRow>>;
   /** Null for unknown or inactive users (404). */

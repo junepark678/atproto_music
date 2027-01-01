@@ -46,7 +46,7 @@ export type MessageOutcome =
  */
 export function configuredCollections(m: Pick<ModuleDeps, 'config'>): string[] {
   const c = m.config.collections;
-  return c === null ? [] : [c.scrobble, c.follow, c.settings, c.love];
+  return c === null ? [] : [c.scrobble, c.follow, c.settings, c.love, `${m.config.prefix}.scrobbleBatch`];
 }
 
 export function onMessage(m: ModuleDeps, text: string, receiptMs: number): MessageOutcome {
@@ -67,6 +67,11 @@ export function onMessage(m: ModuleDeps, text: string, receiptMs: number): Messa
               rkey: parsed.rkey,
               source: 'jetstream',
               hintRev: parsed.rev,
+              ...(parsed.collection === m.config.collections?.scrobble ||
+              parsed.collection === m.config.collections?.love ||
+              parsed.collection === `${m.config.prefix}.scrobbleBatch`
+                ? { live: { operation: parsed.operation, ...(parsed.cid ? { cid: parsed.cid } : {}) } }
+                : {}),
               receiptMs,
             },
           ],

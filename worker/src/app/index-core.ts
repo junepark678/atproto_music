@@ -99,18 +99,21 @@ import { deleteHint, nextHintDue } from '../do/ingest/hints';
 import { cachedIdentityResolver, pruneIdentityCache } from '../do/ingest/identity-cache';
 import { type IngestDeps, jetstreamWatchdog } from '../do/ingest/ingest-mode';
 import type { ConnectJetstream } from '../do/ingest/jetstream-socket';
+import { nextPendingRemovalDue } from '../do/ingest/live-pending-removals';
 import { notify, recordStatus } from '../do/ingest/notify';
+import { ensureOwnerResnapshotTimer, runOwnerResnapshot } from '../do/ingest/owner-resnapshot';
 import { clearExpiredHostPauses } from '../do/ingest/pds-budget';
 import { maybeClearGap, SNAPSHOT_MIN_INTERVAL_MS, scheduleGapRecovery, snapshotStep } from '../do/ingest/snapshot-job';
 import { identitySweep, statusSweep } from '../do/ingest/sweeps';
-import { DRAIN_MIN_INTERVAL_MS, drain } from '../do/ingest/verify-drain';
+import { DRAIN_MIN_INTERVAL_MS, discoverOrphanRecovery, drain, orphanRecoveryPending } from '../do/ingest/verify-drain';
 import type { MigrateResult } from '../do/migrate';
 import { exportUser } from '../do/read/export';
 import { feed } from '../do/read/feed';
 import { followers, following } from '../do/read/follows';
 import { history } from '../do/read/history';
 import { lookup } from '../do/read/lookup';
-import { profile, resolveHandle } from '../do/read/profile';
+import { apiFollowedNowPlaying, apiNowPlaying } from '../do/read/now-playing';
+import { profile, resolveHandle, verifiedHandles } from '../do/read/profile';
 import { stats } from '../do/read/stats';
 import { indexing, internalStatus } from '../do/status';
 import {
@@ -411,6 +414,7 @@ export class IndexCore implements IndexRpc, AdminRpc {
     noteRestart(db, now);
     reclaimSnapshotLeases(db, now, { all: true });
     reclaimStatusLeases(db, now, { all: true });
+    discoverOrphanRecovery(db, now);
     this.ensureTimers(now, { startup: true });
     armAlarm(this.host.alarm, db, CORE_LANE);
     for (const extension of this.extensions) extension.start?.(this.extensionTimers, now);
@@ -441,6 +445,7 @@ export class IndexCore implements IndexRpc, AdminRpc {
       if (watchdogWanted && (o.startup === true || !timerRowExists(db, 'jetstream-watchdog'))) {
         schedule(db, 'jetstream-watchdog', now);
       }
+      ensureOwnerResnapshotTimer(db, now, config.prefix !== null && config.ingestMode === 'socket');
     });
     ensureDiscoveryTimer(db, now);
     this.reconcileTimers(now);
@@ -460,8 +465,15 @@ export class IndexCore implements IndexRpc, AdminRpc {
     const { db } = this.deps;
     db.tx(() => {
       const hint = nextHintDue(db);
-      if (hint !== null) {
-        const target = this.lastDrainMs === null ? hint : Math.max(hint, this.lastDrainMs + DRAIN_MIN_INTERVAL_MS);
+      const pending = nextPendingRemovalDue(db, now);
+      const orphanRecovery = orphanRecoveryPending(db) ? now : null;
+      const nextWork = [hint, pending, orphanRecovery].reduce<number | null>(
+        (earliest, due) => (due === null ? earliest : earliest === null ? due : Math.min(earliest, due)),
+        null,
+      );
+      if (nextWork !== null) {
+        const target =
+          this.lastDrainMs === null ? nextWork : Math.max(nextWork, this.lastDrainMs + DRAIN_MIN_INTERVAL_MS);
         if (dueAt(db, 'drain') !== target) schedule(db, 'drain', target, { force: true });
       }
       const job =
@@ -515,6 +527,11 @@ export class IndexCore implements IndexRpc, AdminRpc {
         const report = runGc(m.db, now);
         schedule(m.db, 'gc', now + GC_INTERVAL_MS, { force: true });
         m.log.log('info', 'gc.done', { ...report });
+      },
+      'owner-resnapshot': async (now) => {
+        if (m.config.prefix === null || m.config.ingestMode !== 'socket') return;
+        const report = runOwnerResnapshot(m.db, now);
+        m.log.log('info', 'owner_resnapshot.done', report);
       },
     };
   }
@@ -638,8 +655,32 @@ export class IndexCore implements IndexRpc, AdminRpc {
     return this.#rpc('stats', () => stats(this.live(), q));
   }
 
+  async coverArt(releaseMbid: string, nowMs: number) {
+    return this.#rpc('coverArt', () => {
+      const row = this.live().db.one<{ mime_type: string; image_bytes: ArrayBuffer }>(
+        'SELECT mime_type,image_bytes FROM mb_cover_art WHERE release_mbid=?',
+        releaseMbid,
+      );
+      if (!row) return null;
+      this.live().db.run('UPDATE mb_cover_art SET last_access_ms=? WHERE release_mbid=?', nowMs, releaseMbid);
+      return { mimeType: row.mime_type, bytes: new Uint8Array(row.image_bytes) };
+    });
+  }
+
   async profile(did: Did): Promise<Profile | null> {
     return this.#rpc('profile', () => profile(this.live(), did));
+  }
+
+  async nowPlaying(did: Did, owner: boolean) {
+    return this.#rpc('nowPlaying', () => apiNowPlaying(this.live(), did, owner));
+  }
+
+  async followedNowPlaying(did: Did) {
+    return this.#rpc('followedNowPlaying', () => apiFollowedNowPlaying(this.live(), did));
+  }
+
+  async verifiedHandles(dids: readonly Did[]): Promise<Record<string, string | null>> {
+    return this.#rpc('verifiedHandles', () => verifiedHandles(this.live(), dids));
   }
 
   async following(q: FollowListQuery): Promise<RowsResult<FollowRow>> {

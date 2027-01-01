@@ -34,9 +34,8 @@
 //                    adds (http/meta.ts, B14, B18)
 //   backup           the daily backup timer (node/backup.ts), when given
 //
-// The six extension timers therefore all have a handler, and IndexCore runs
-// them in EXTENSION_TIMER_NAMES order (outbox, forward, import,
-// oauth-keepalive, expiry-sweep, backup).
+// The linked-pull extension runs on the pinned upstream transport and shares
+// Last.fm pacing with forward/import; its timer follows forward in priority.
 //
 // **The startup reconcile comes first (ADR §5.5, B20).** compose starts
 // IndexCore, and so arms the extension lane (the outbox, forward and import
@@ -96,13 +95,14 @@ import { sweepExpiredLinkStates } from '../forward/links';
 import { UpstreamPacing } from '../forward/upstream-pacing';
 import { IGNORED_LISTEN_RETENTION_MS } from '../http/account';
 import { authFeature } from '../http/auth';
+import { routes as coverArtRoutes } from '../http/cover-art';
 import { credentialsFeature } from '../http/credentials';
 import { importsFeature } from '../http/imports';
 import { lastfmAuthFeature } from '../http/lastfm-authorize';
 import { linksFeature } from '../http/links';
 import type { MetaService } from '../http/meta';
 import { defaultAccountCapabilities, writesFeature } from '../http/writes';
-import { intervalPacer, type Pacer } from '../imports/jobs';
+import { IMPORT_FETCH_CAPS, intervalPacer, type Pacer } from '../imports/jobs';
 import { routes as as12Routes } from '../lastfm/as12';
 import { authMethods, handleLastfmMethod } from '../lastfm/auth-methods';
 import { lastfmRoutes } from '../lastfm/routes';
@@ -110,14 +110,20 @@ import { writeMethods } from '../lastfm/write-methods';
 import { listenBrainzRoutes } from '../listenbrainz/routes';
 import { createSubmitRoutes } from '../listenbrainz/submit';
 import { createTokenRoutes, listenBrainzLimiterFor } from '../listenbrainz/token-routes';
+import { createMusicBrainzClient, MB_CAPS } from '../musicbrainz/client';
+import { runCoverArtJobs } from '../musicbrainz/cover-art-runner';
+import { createMusicBrainzResolver } from '../musicbrainz/resolver';
 import { type PdsWriter, type PdsWriterSource, ReauthRequiredError, sessionWriter } from '../outbox/pds-writer';
 import { outboxExtension } from '../outbox/runner';
+import { runLinkedLastfmPull } from '../sync/pull-poller';
 import { backupExtension } from './backup';
 import type { Feature, FeatureContext } from './compose';
 import type { NodeConfig } from './config';
+import { createCoverArtClient } from './cover-art-client';
 import { createJetstreamWsConnector, jetstreamWsTarget, type WsClientCtor } from './jetstream-ws';
 import { type PinnedLookup, TransportError } from './pinned-transport';
-import { createPolicyFetch } from './policy-fetch';
+import { bindPolicyFetch, createPolicyFetch } from './policy-fetch';
+import { pullWriterAvailability as resolvePullWriterAvailability } from './pull-writer-availability';
 import type { Secrets } from './secrets';
 
 // ---------------------------------------------------------------------------
@@ -133,8 +139,12 @@ export const OUTBOUND_CONSUMERS = [
   'lastfm-forward',
   'listenbrainz-forward',
   'lastfm-import',
+  'lastfm-pull',
+  'listenbrainz-pull',
   'listenbrainz-import',
   'jetstream',
+  'musicbrainz',
+  'cover-art',
 ] as const;
 export type OutboundConsumer = (typeof OUTBOUND_CONSUMERS)[number];
 
@@ -145,7 +155,10 @@ export const OUTBOUND_WIRES = Object.freeze({
   oauth: ['oauth-client', 'pds-writer'],
   forward: ['lastfm-forward', 'listenbrainz-forward'],
   imports: ['lastfm-import', 'listenbrainz-import'],
+  'linked-pull': ['lastfm-pull', 'listenbrainz-pull'],
   jetstream: ['jetstream'],
+  musicbrainz: ['musicbrainz'],
+  'cover-art': ['cover-art'],
 } as const satisfies Record<string, readonly OutboundConsumer[]>);
 export type OutboundWire = keyof typeof OUTBOUND_WIRES;
 
@@ -381,6 +394,89 @@ const REAUTH_ERRORS = new Set(['TokenRefreshError', 'TokenRevokedError', 'TokenI
 export async function productionFeatures(options: ProductionFeatureOptions): Promise<ProductionFeatures> {
   const { config, secrets, revocations, outbound } = options;
   const pacing = new UpstreamPacing(options.clock);
+  let musicBrainzResolver: ReturnType<typeof createMusicBrainzResolver> | null = null;
+  let coverArtRun: (() => Promise<{ processed: number; nextDueAt: number | null; cleanupPending: boolean }>) | null =
+    null;
+  const musicBrainzClient = createMusicBrainzClient({
+    fetch: bindPolicyFetch(
+      createPolicyFetch({
+        transport: outbound.transportFor('musicbrainz'),
+        ...(options.timer === undefined ? {} : { timer: options.timer }),
+      }),
+      MB_CAPS,
+    ),
+    apiRoot: config.musicbrainzApiRoot,
+    version: '0.0.0',
+    nowMs: () => options.clock.nowMs(),
+  });
+  const musicbrainzFeature: Feature = {
+    name: 'musicbrainz',
+    extensions: [
+      {
+        name: 'musicbrainz',
+        start(ctx, now) {
+          ctx.schedule('musicbrainz', now);
+        },
+        timers: {
+          musicbrainz: async (now, ctx) => {
+            const resolver = musicBrainzResolver;
+            if (resolver) {
+              const result = await resolver.run();
+              ctx.schedule('musicbrainz', result.availableAt > now ? result.availableAt : now + 300_000);
+            } else ctx.schedule('musicbrainz', now + 300_000);
+          },
+        },
+      },
+    ],
+    services(ctx) {
+      musicBrainzResolver = createMusicBrainzResolver({
+        db: ctx.deps.db,
+        client: musicBrainzClient,
+        clock: ctx.deps.clock,
+        enabled: config.musicbrainzEnabled,
+      });
+      return {};
+    },
+  };
+  const coverArtPolicy = createPolicyFetch({
+    transport: outbound.transportFor('cover-art'),
+    ...(options.timer === undefined ? {} : { timer: options.timer }),
+  });
+  const coverArtClient = createCoverArtClient({ policyFetch: coverArtPolicy, root: config.coverArtArchiveRoot });
+  const coverArtFeature: Feature = {
+    name: 'cover-art',
+    routes: coverArtRoutes,
+    extensions: [
+      {
+        name: 'cover-art',
+        start(ctx, now) {
+          ctx.schedule('cover-art', now);
+        },
+        timers: {
+          'cover-art': async (now, ctx) => {
+            const result = await coverArtRun?.();
+            const due = result?.nextDueAt;
+            const nextRun = due === null || due === undefined ? now + 3_600_000 : due <= now ? now + 1_000 : due;
+            const cleanupDue = result?.cleanupPending ? now + 60_000 : Number.POSITIVE_INFINITY;
+            ctx.schedule('cover-art', Math.min(nextRun, cleanupDue));
+          },
+        },
+      },
+    ],
+    services(ctx) {
+      coverArtRun = () =>
+        runCoverArtJobs({
+          db: ctx.deps.db,
+          clock: ctx.deps.clock,
+          client: async (release, group) => {
+            return coverArtClient(release, group);
+          },
+          cacheBudgetBytes: config.coverArtCacheMb * 1024 * 1024,
+          enabled: config.musicbrainzEnabled,
+        });
+      return {};
+    },
+  };
 
   let context: FeatureContext | null = null;
   let sessions: WebSessions | null = null;
@@ -463,8 +559,21 @@ export async function productionFeatures(options: ProductionFeatureOptions): Pro
     }),
   };
 
+  const pullWriterAvailability = (did: string) => {
+    const service = oauthService();
+    return resolvePullWriterAvailability({
+      did,
+      publicationEnabled: config.app.publication,
+      batchPublicationEnabled: config.app.batchPublication,
+      signInAllowed: signInAllowed(config, did),
+      prefix: config.app.prefix,
+      sessionStore: service.sessionStore,
+      restore: (accountDid) => service.restore(accountDid),
+    });
+  };
+
   const links = onWire(
-    linksFeature({ revocations, pacing, sessions: sharedSessions }),
+    linksFeature({ revocations, pacing, sessions: sharedSessions, pullWriterAvailability }),
     outbound.transportFor('forward'),
   );
 
@@ -477,6 +586,61 @@ export async function productionFeatures(options: ProductionFeatureOptions): Pro
     outbound.transportFor('imports'),
   );
 
+  const linkedPullFetch = bindPolicyFetch(
+    createPolicyFetch({
+      transport: outbound.transportFor('linked-pull'),
+      ...(options.timer === undefined ? {} : { timer: options.timer }),
+    }),
+    IMPORT_FETCH_CAPS,
+  );
+  const linkedPullFeature: Feature = {
+    name: 'linked-pull',
+    extensions: [
+      {
+        name: 'linked-pull',
+        start(ctx, now) {
+          ctx.schedule('linked-pull', now);
+        },
+        timers: {
+          'linked-pull': async (now, ctx) => {
+            const report = await runLinkedLastfmPull(
+              {
+                moduleDeps: ctx.deps,
+                db: ctx.deps.db,
+                clock: ctx.deps.clock,
+                random: ctx.deps.random,
+                box: createBox(secrets.encryptionKeys, ctx.deps.random),
+                fetch: linkedPullFetch,
+                apiRoot: config.lastfmApiRoot,
+                apiKey: secrets.lastfm?.apiKey ?? null,
+                sharedSecret: secrets.lastfm?.sharedSecret ?? null,
+                listenbrainzApiRoot: config.listenbrainzApiRoot,
+                intervalMs: config.linkedPullIntervalMs,
+                pacer: lastfmImportPacer(pacing),
+                listenbrainzPacer: (linkId, generation) => {
+                  const key = `link:${linkId}:generation:${generation}`;
+                  return {
+                    take(nowMs) {
+                      return pacing.tryListenbrainz(key, nowMs)
+                        ? null
+                        : Math.max(nowMs + 1, pacing.listenbrainzAvailableAt(key));
+                    },
+                    holdUntil(untilMs) {
+                      pacing.deferListenbrainz(key, untilMs);
+                    },
+                  };
+                },
+                writerAvailability: pullWriterAvailability,
+              },
+              now,
+            );
+            ctx.schedule('linked-pull', report.nextDueMs ?? now + config.linkedPullIntervalMs);
+          },
+        },
+      },
+    ],
+  };
+
   const credentials = credentialsFeature({ revocations, sessions: sharedSessions });
 
   const writers: PdsWriterSource = {
@@ -487,7 +651,9 @@ export async function productionFeatures(options: ProductionFeatureOptions): Pro
       if (!config.app.publication || !signInAllowed(config, did)) return null;
       if (!service.sessionStore.has(did)) return null;
       try {
-        return sessionWriter(await service.restore(did));
+        const session = await service.restore(did);
+        const { scope } = await session.getTokenInfo();
+        return { ...sessionWriter(session), scope };
       } catch (error) {
         if (error instanceof ReauthRequiredError || REAUTH_ERRORS.has(errorName(error))) return null;
         throw error;
@@ -612,10 +778,13 @@ export async function productionFeatures(options: ProductionFeatureOptions): Pro
     listenbrainz,
     links,
     imports,
+    linkedPullFeature,
     credentials,
     outbox,
     keepalive,
     expiry,
+    musicbrainzFeature,
+    coverArtFeature,
     meta,
   ];
   if (options.backups !== undefined) features.push({ name: 'backup', extensions: [backupExtension(options.backups)] });

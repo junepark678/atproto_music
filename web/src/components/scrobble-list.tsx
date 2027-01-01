@@ -7,7 +7,8 @@
 import type { Scrobble } from '@atmusic/core/api-types';
 import { useState } from 'preact/hooks';
 import type { LocalState } from '../outbox/overlay';
-import { describeFailure, formatUtc } from './format';
+import { describeFailure, formatLocalTime } from './format';
+import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
 import { OperationStatus } from './operation-status';
 
 export interface ListItem {
@@ -28,7 +29,7 @@ export interface ScrobbleListProps {
 
 export function ScrobbleList({ items, label, showActor = false, canDelete, onDelete }: ScrobbleListProps) {
   return (
-    <ol class="scrobble-list" aria-label={label}>
+    <ol class="scrobble-list listening-timeline" aria-label={label}>
       {items.map(({ scrobble, local }) => (
         <li key={scrobble.uri} data-uri={scrobble.uri}>
           <ScrobbleText scrobble={scrobble} showActor={showActor} />
@@ -48,34 +49,80 @@ export function ScrobbleText({
   scrobble,
   showActor = false,
 }: {
-  scrobble: Pick<Scrobble, 'artist' | 'track' | 'listenedAt' | 'did'> & { album?: string };
+  scrobble: Pick<Scrobble, 'artist' | 'track' | 'listenedAt' | 'did'> &
+    Partial<
+      Pick<Scrobble, 'album' | 'durationSeconds' | 'recordingMbid' | 'artistMbids' | 'releaseMbid' | 'musicbrainz'>
+    > & {
+      handle?: string | null;
+    };
   showActor?: boolean;
 }) {
+  const durationSeconds = scrobble.durationSeconds ?? scrobble.musicbrainz?.durationSeconds;
   return (
-    <>
-      <span class="track">{scrobble.track}</span>
+    <div class="scrobble-copy">
+      <span class="track">
+        <MusicBrainzLink
+          kind="recording"
+          mbid={isMbid(scrobble.recordingMbid) ? scrobble.recordingMbid : scrobble.musicbrainz?.recordingMbid}
+        >
+          {scrobble.track}
+        </MusicBrainzLink>
+      </span>
       {' by '}
-      <span class="artist">{scrobble.artist}</span>
-      {scrobble.album !== undefined ? (
+      <span class="artist">
+        <MusicBrainzLink
+          kind="artist"
+          mbid={unambiguousMbid(scrobble.artistMbids) ?? unambiguousMbid(scrobble.musicbrainz?.artistMbids)}
+        >
+          {scrobble.artist}
+        </MusicBrainzLink>
+      </span>
+      {scrobble.album !== undefined || scrobble.musicbrainz?.releaseTitle !== undefined ? (
         <>
           {' from '}
-          <span class="album">{scrobble.album}</span>
+          {scrobble.album !== undefined ? (
+            <span class="album">
+              <MusicBrainzLink
+                kind="release"
+                mbid={isMbid(scrobble.releaseMbid) ? scrobble.releaseMbid : scrobble.musicbrainz?.releaseMbid}
+              >
+                {scrobble.album}
+              </MusicBrainzLink>
+            </span>
+          ) : (
+            <span class="album album-muted" title="From MusicBrainz">
+              <MusicBrainzLink kind="release" mbid={scrobble.musicbrainz?.releaseMbid}>
+                {scrobble.musicbrainz?.releaseTitle}
+              </MusicBrainzLink>
+            </span>
+          )}
         </>
-      ) : null}
+      ) : null}{' '}
       <span class="scrobble-meta">
-        {' · '}
-        <time dateTime={scrobble.listenedAt}>{formatUtc(scrobble.listenedAt)}</time>
+        <time dateTime={scrobble.listenedAt}>{formatLocalTime(scrobble.listenedAt)}</time>
+        {durationSeconds !== undefined ? (
+          <>
+            {' · '}
+            {formatDuration(durationSeconds)}
+          </>
+        ) : null}
         {showActor ? (
           <>
             {' · '}
             <a href={`/u/${scrobble.did}`} class="actor">
-              {scrobble.did}
+              {scrobble.handle ? `@${scrobble.handle}` : 'Unknown account'}
             </a>
           </>
         ) : null}
       </span>
-    </>
+    </div>
   );
+}
+
+function formatDuration(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return `${minutes}:${String(remainder).padStart(2, '0')}`;
 }
 
 function DeleteControl({ scrobble, onDelete }: { scrobble: Scrobble; onDelete: (s: Scrobble) => Promise<void> }) {

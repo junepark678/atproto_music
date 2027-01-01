@@ -30,7 +30,9 @@ import hostSource from '../../src/app/host.ts?raw';
 import * as coreModule from '../../src/app/index-core';
 import { IndexCore } from '../../src/app/index-core';
 import indexCoreSource from '../../src/app/index-core.ts?raw';
+import { MemoryRevocations } from '../../src/app/revocations';
 import servicesSource from '../../src/app/services.ts?raw';
+import { createWebSessions, SESSION_COOKIE } from '../../src/bff/sessions';
 import type { IndexRpc, LogLevel, ScrobbleRow } from '../../src/do/contracts';
 import type { Db, SqlParam } from '../../src/do/db';
 import { migrate } from '../../src/do/migrate';
@@ -39,6 +41,7 @@ import { markConnected } from '../../src/do/status';
 import { type AlarmStorage, nextDue, TIMER_NAMES } from '../../src/do/timers';
 import { SOCKET_STATUS_PATH, socketAdminHandler } from '../../src/http/admin';
 import { scrobbleDto } from '../../src/http/scrobbles-read';
+import { writesFeature } from '../../src/http/writes';
 import {
   ALICE,
   BOB,
@@ -67,11 +70,15 @@ const KIND: Record<keyof IndexRpc, 'read' | 'write'> = {
   lookup: 'read',
   recordStatus: 'read',
   stats: 'read',
+  coverArt: 'write',
   profile: 'read',
+  nowPlaying: 'read',
+  followedNowPlaying: 'read',
   following: 'read',
   followers: 'read',
   exportUser: 'read',
   resolveHandle: 'read',
+  verifiedHandles: 'read',
   adminStatus: 'read',
   notify: 'write',
   ensureRunning: 'write',
@@ -154,7 +161,20 @@ function dumpAll(db: Db): Record<string, unknown[]> {
 
 it('every IndexRpc read method returns the same body through its HTTP or admin-socket route as through a direct IndexCore call over the same database', async () => {
   const kit = await kitControl();
-  const h = await harness('core-reads');
+  let sessions: ReturnType<typeof createWebSessions> | null = null;
+  const h = await harness('core-reads', {
+    features: [
+      writesFeature({
+        sessions: (c) =>
+          (sessions = createWebSessions({
+            db: c.deps.db,
+            clock: c.deps.clock,
+            random: c.deps.random,
+            revocations: new MemoryRevocations(c.deps.clock),
+          })),
+      }),
+    ],
+  });
   await ingestFixture(h, kit);
   const asOfNs = fromMs(control.clock.nowMs());
   const r01 = uriOf(ALICE, 'r01');
@@ -217,6 +237,14 @@ it('every IndexRpc read method returns the same body through its HTTP or admin-s
     expected: (direct: unknown) => Seen;
   }
   const get = (target: string) => () => h.request(target);
+  // Scrobble DTOs carry each actor's verified handle (the same lookup the profile uses).
+  const handles = await h.core.verifiedHandles([
+    ALICE,
+    BOB,
+    DAVE,
+    ...(await h.core.feed({ scope: 'global', limit: 100 })).rows.map((row) => row.did),
+  ]);
+  const dto = (row: never) => scrobbleDto(row as ScrobbleRow, handles);
   const cases: Case[] = [
     {
       method: 'ready',
@@ -238,36 +266,35 @@ it('every IndexRpc read method returns the same body through its HTTP or admin-s
       args: [{ did: ALICE, limit: 3 }],
       route: get(`/api/v1/users/${ALICE}/scrobbles?limit=3`),
       seen: listView,
-      expected: rowsView(scrobbleDto as (row: never) => unknown, 3),
+      expected: rowsView(dto, 3),
     },
     {
       method: 'history',
       args: [{ did: BOB, limit: 50 }],
       route: get(`/api/v1/users/${BOB}/scrobbles?limit=50`),
       seen: listView,
-      expected: rowsView(scrobbleDto as (row: never) => unknown, 50),
+      expected: rowsView(dto, 50),
     },
     {
       method: 'feed',
       args: [{ scope: 'global', limit: 5 }],
       route: get('/api/v1/feed?scope=global&limit=5'),
       seen: listView,
-      expected: rowsView(scrobbleDto as (row: never) => unknown, 5),
+      expected: rowsView(dto, 5),
     },
     {
       method: 'feed',
       args: [{ scope: 'following', viewer: ALICE, limit: 5 }],
       route: get(`/api/v1/feed?scope=following&viewer=${enc(ALICE)}&limit=5`),
       seen: listView,
-      expected: rowsView(scrobbleDto as (row: never) => unknown, 5),
+      expected: rowsView(dto, 5),
     },
     {
       method: 'lookup',
       args: [r01],
       route: get(`/api/v1/scrobbles/${enc(r01)}`),
       seen: whole,
-      expected: (v) =>
-        nullIs404(v, (row) => ({ status: 200, body: json({ scrobble: scrobbleDto(row as ScrobbleRow) }) })),
+      expected: (v) => nullIs404(v, (row) => ({ status: 200, body: json({ scrobble: dto(row as never) }) })),
     },
     {
       method: 'lookup',
@@ -319,6 +346,23 @@ it('every IndexRpc read method returns the same body through its HTTP or admin-s
       expected: (v) => nullIs404(v, () => ({ status: 200 })),
     },
     {
+      method: 'nowPlaying',
+      args: [ALICE, false],
+      route: get(`/api/v1/users/${ALICE}/now-playing`),
+      seen: (r) => ({ status: r.status, body: { nowPlaying: (r.body as { nowPlaying: unknown }).nowPlaying } }),
+      expected: (v) => ({ status: 200, body: { nowPlaying: v === null ? null : json(v) } }),
+    },
+    {
+      method: 'followedNowPlaying',
+      args: [ALICE],
+      route: () =>
+        h.request('/api/v1/feed/now-playing', {
+          headers: { cookie: `${SESSION_COOKIE}=${sessions!.create(ALICE).token}` },
+        }),
+      seen: (r) => ({ status: r.status, body: { items: (r.body as { items: unknown[] }).items } }),
+      expected: (v) => ({ status: 200, body: { items: json(v) } }),
+    },
+    {
       method: 'following',
       args: [{ did: ALICE, limit: 10 }],
       route: get(`/api/v1/users/${ALICE}/following?limit=10`),
@@ -359,6 +403,16 @@ it('every IndexRpc read method returns the same body through its HTTP or admin-s
       },
     },
     {
+      method: 'verifiedHandles',
+      args: [[ALICE]],
+      route: get(`/api/v1/users/${ALICE}/scrobbles?limit=1`),
+      seen: (r) => ({
+        status: r.status,
+        body: { [ALICE]: (r.body as { items: { handle: unknown }[] }).items[0]?.handle },
+      }),
+      expected: (v) => ({ status: 200, body: json(v) }),
+    },
+    {
       method: 'adminStatus',
       args: [],
       route: () => viaSocket(SOCKET_STATUS_PATH),
@@ -396,7 +450,7 @@ it('every IndexRpc read method returns the same body through its HTTP or admin-s
   ).toBeGreaterThan(0);
   expect(byName('profile(["did:plc:dddd').route).toEqual({ status: 404, code: 'not_found' });
   expect((byName('following').route.body as { items: unknown[] }).items.length).toBeGreaterThan(0);
-  const bobPage = rowsView(scrobbleDto as (row: never) => unknown, 50)(await h.core.history({ did: BOB, limit: 50 }));
+  const bobPage = rowsView(dto, 50)(await h.core.history({ did: BOB, limit: 50 }));
   expect((bobPage.body.items as unknown[]).length).toBeGreaterThan(0);
   expect(listView(await h.request(`/api/v1/users/${ALICE}/scrobbles?limit=50`))).not.toEqual(bobPage);
 

@@ -26,9 +26,14 @@ import type {
   HealthLive,
   HealthReady,
   Indexing,
+  ListenUri,
+  Love,
   Meta,
+  MusicBrainzMatch,
   NotifyAccepted,
   NotifyInput,
+  NowPlaying,
+  NowPlayingFeed,
   OAuthClientMetadata,
   Profile,
   RecordStatus,
@@ -267,11 +272,39 @@ function isMusicText(value: string): boolean {
 const timestamp = refine(str, isTimestamp, 'must be a UTC RFC 3339 timestamp at or after 1970');
 const did = refine(str, isDid, 'must be a DID');
 const atUri = refine(str, isRecordUri, 'must be a record AT URI');
+const TID_RE = /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/;
+/** A scrobble's identity: a record URI, or a scrobbleBatch record URI with its `#<listen TID>` fragment. */
+export function isListenUri(value: string): boolean {
+  const hash = value.indexOf('#');
+  if (hash === -1) return isRecordUri(value);
+  const base = value.slice(0, hash);
+  return (
+    isRecordUri(base) && base.split('/')[3]?.endsWith('.scrobbleBatch') === true && TID_RE.test(value.slice(hash + 1))
+  );
+}
+const listenUri = refine(str, isListenUri, 'must be a record AT URI or a batch listen URI');
+const listenId = refine(str, (v) => TID_RE.test(v), 'must be a TID');
 const cid = refine(str, (v) => CID_RE.test(v), 'must be a CIDv1 dag-cbor sha2-256 string');
 const handle = refine(str, isHandle, 'must be a handle');
 const uuid = refine(str, (v) => UUID_RE.test(v), 'must be a UUID');
 const musicText = refine(str, isMusicText, 'must be 1–256 scalars, ≤1,024 UTF-8 bytes and not blank');
 const nonEmpty = refine(str, (v) => v.length > 0, 'must not be empty');
+const isrc = refine(str, (v) => /^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$/.test(v), 'must be an uppercase ISRC');
+const musicService = refine(
+  str,
+  (v) => /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(v),
+  'must be a lowercase DNS name',
+);
+const submissionClient = refine(
+  str,
+  (v) => [...v].length <= 64 && UTF8.encode(v).length <= 256 && v.replace(WHITE_SPACE_EDGES_RE, '') !== '',
+  'must be 1–64 scalars, at most 256 UTF-8 bytes and not blank',
+);
+const artistMbids = refine(
+  array(uuid),
+  (values) => values.length >= 1 && values.length <= 10 && new Set(values).size === values.length,
+  'must contain 1–10 distinct UUIDs',
+);
 
 const indexing: Decoder<Indexing> = object({
   state: oneOf(['current', 'recovering', 'stale', 'suppressed'] as const),
@@ -280,9 +313,26 @@ const indexing: Decoder<Indexing> = object({
   lagSeconds: nullable(nonNegativeNumber),
 });
 
+const musicBrainzMatch: Decoder<MusicBrainzMatch> = object(
+  {
+    recordingMbid: uuid,
+    title: musicText,
+    artistCredit: musicText,
+    artistMbids: array(uuid),
+    matchedBy: oneOf(['mbid', 'search'] as const),
+    syncedAt: timestamp,
+  },
+  {
+    releaseMbid: uuid,
+    releaseTitle: musicText,
+    releaseGroupMbid: uuid,
+    durationSeconds: int(1, 86_400),
+  },
+);
+
 const scrobble: Decoder<Scrobble> = object(
   {
-    uri: atUri,
+    uri: listenUri,
     cid,
     did,
     revision: str,
@@ -292,7 +342,36 @@ const scrobble: Decoder<Scrobble> = object(
     createdAt: timestamp,
     indexedAt: timestamp,
   },
-  { album: musicText, durationSeconds: int(1, 86_400), recordingMbid: uuid },
+  {
+    album: musicText,
+    durationSeconds: int(1, 86_400),
+    recordingMbid: uuid,
+    handle: nullable(handle),
+    recordUri: atUri,
+    listenId,
+    albumArtist: musicText,
+    trackNumber: int(1, 9_999),
+    artistMbids,
+    releaseMbid: uuid,
+    releaseGroupMbid: uuid,
+    isrc,
+    submissionClient,
+    musicService,
+    musicbrainz: musicBrainzMatch,
+  },
+);
+
+const love: Decoder<Love> = object(
+  {
+    uri: atUri,
+    cid,
+    did,
+    artist: musicText,
+    track: musicText,
+    createdAt: timestamp,
+    indexedAt: timestamp,
+  },
+  { album: musicText, recordingMbid: uuid, musicbrainz: musicBrainzMatch },
 );
 
 const follow: Decoder<Follow> = object({ uri: atUri, cid, actor: did, subject: did, createdAt: timestamp });
@@ -318,9 +397,48 @@ const profile: Decoder<Profile> = object({
   indexing,
 });
 
-const topArtist: Decoder<TopArtist> = object({ artist: musicText, scrobbleCount: count });
-const topTrack: Decoder<TopTrack> = object({ artist: musicText, track: musicText, scrobbleCount: count });
-const topAlbum: Decoder<TopAlbum> = object({ artist: musicText, album: musicText, scrobbleCount: count });
+const nowPlaying: Decoder<NowPlaying> = object(
+  {
+    artist: musicText,
+    track: musicText,
+    startedAt: timestamp,
+    updatedAt: timestamp,
+    expiresAt: timestamp,
+    source: oneOf(['lastfm', 'listenbrainz', 'web'] as const),
+  },
+  {
+    album: musicText,
+    albumArtist: musicText,
+    trackNumber: int(1),
+    durationSeconds: int(1, 86_400),
+    recordingMbid: uuid,
+    releaseMbid: uuid,
+    releaseGroupMbid: uuid,
+    artistMbids: array(uuid),
+    isrc: str,
+    scrobbledAt: timestamp,
+    client: object({ name: str }, { version: str }),
+    musicService: str,
+    mediaPlayer: str,
+    shared: bool,
+    musicbrainz: musicBrainzMatch,
+  },
+);
+const nowPlayingResult = object({ nowPlaying: nullable(nowPlaying), serverTime: timestamp });
+const nowPlayingFeed: Decoder<NowPlayingFeed> = object({
+  items: array(object({ did, handle: nullable(handle), nowPlaying })),
+  serverTime: timestamp,
+});
+
+const topArtist: Decoder<TopArtist> = object({ artist: musicText, scrobbleCount: count }, { artistMbid: uuid });
+const topTrack: Decoder<TopTrack> = object(
+  { artist: musicText, track: musicText, scrobbleCount: count },
+  { recordingMbid: uuid },
+);
+const topAlbum: Decoder<TopAlbum> = object(
+  { artist: musicText, album: musicText, scrobbleCount: count },
+  { releaseMbid: uuid, releaseGroupMbid: uuid },
+);
 
 const statistics: Decoder<Statistics> = object({
   did,
@@ -477,6 +595,9 @@ export const decoders = {
   OAuthClientMetadata: oauthClientMetadata,
   ResolvedIdentity: resolve,
   ScrobbleResult: scrobbleResult,
+  Love: love,
+  MusicBrainzMatch: musicBrainzMatch,
+  NowPlaying: nowPlaying,
   ScrobblePage: scrobblePage,
   Profile: profile,
   Statistics: statistics,
@@ -740,6 +861,26 @@ export class ApiClient {
     );
   }
 
+  nowPlaying(user: Did, o?: CallOptions): Promise<{ nowPlaying: NowPlaying | null; serverTime: string }> {
+    return this.#call(
+      {
+        method: 'GET',
+        path: `/api/v1/users/${didSegment(user)}/now-playing`,
+        expect: 200,
+        decode: nowPlayingResult,
+        noStore: true,
+      },
+      o,
+    );
+  }
+
+  nowPlayingFeed(o?: CallOptions): Promise<NowPlayingFeed> {
+    return this.#call(
+      { method: 'GET', path: '/api/v1/feed/now-playing', expect: 200, decode: nowPlayingFeed, noStore: true },
+      o,
+    );
+  }
+
   stats(user: Did, q: StatsQuery = {}, o?: CallOptions): Promise<Statistics> {
     return this.#call(
       {
@@ -971,7 +1112,7 @@ export class ApiClient {
   }
 
   /** N2: indexing state of one record (no-store; the outbox polls it). */
-  recordStatus(uri: AtUri, o?: CallOptions): Promise<RecordStatus> {
+  recordStatus(uri: ListenUri, o?: CallOptions): Promise<RecordStatus> {
     return this.#call(
       {
         method: 'GET',

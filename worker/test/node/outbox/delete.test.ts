@@ -3,17 +3,21 @@
 // web/test/outbox/delete.test.ts, cases M3.3.1/pending_create_delete and
 // M3.3.2/create_in_flight).
 
+import { trackKey } from '@atmusic/core/music-key';
 import { fromMs, toStorage } from '@atmusic/core/timestamp';
 import { expect, it } from 'vitest';
 import type { Db } from '../../../src/do/db';
+import { projectionListenKey } from '../../../src/forward/projection';
 import { enqueueScrobbleDelete, removeScrobbleCreate } from '../../../src/outbox/delete-ops';
 import { acceptListens } from '../../../src/outbox/ingress';
 import { cancelUnsent, predecessorRows } from '../../../src/outbox/operations';
+import { isListenTombstoned } from '../../../src/sync/tombstones';
 import {
   CREATE,
   DELETE,
   GET,
   type Harness,
+  HEAD,
   listenInput,
   remoteRecord,
   SCROBBLE,
@@ -45,6 +49,131 @@ function scrobble(listenedAt: string, track = 'Hyperballad') {
   return { $type: SCROBBLE, artist: 'Björk', track, listenedAt, createdAt: '2026-01-15T11:00:00Z' };
 }
 
+it('queues a ListenBrainz delete in the indexed API deletion transaction only after a sent forward', async () => {
+  await withHarness(async (h) => {
+    h.seedUser(h.alice);
+    const linkId = h.link(h.alice, 'listenbrainz');
+    const uri = indexRecordState(h, '3kdeletemusic001', 'bafydeletecid');
+    const listenedAt = toStorage(fromMs(Date.parse('2026-01-15T10:00:00Z')));
+    const [artistKey, trackKeyValue] = trackKey('Björk', 'Hyperballad');
+    h.db.run(
+      `INSERT INTO scrobbles(uri,cid,did,rkey,revision,artist,track,album,listened_at,created_at,indexed_at,artist_key,track_key,album_key)
+      VALUES(?,?,?,?,?,'Björk','Hyperballad',NULL,?,?,? ,?,?,NULL)`,
+      uri,
+      'bafydeletecid',
+      h.alice,
+      '3kdeletemusic001',
+      '3lbkzzzzzzz22',
+      listenedAt,
+      listenedAt,
+      listenedAt,
+      artistKey,
+      trackKeyValue,
+    );
+    const identityKey = projectionListenKey(h.alice, listenedAt, artistKey, trackKeyValue);
+    h.db.run(
+      `INSERT INTO forward_outbox(id,link_id,did,kind,dedupe_key,payload_json,state,attempts,due_at,created_at_ms,updated_at_ms,generation)
+      VALUES('sent-row',?,?, 'scrobble', ?, '{}','sent',1,?,?,?,1)`,
+      linkId,
+      h.alice,
+      identityKey,
+      T0,
+      T0,
+      T0,
+    );
+
+    const first = enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
+    expect(h.op(first.id).kind).toBe('scrobble.delete');
+    expect(isListenTombstoned(h.db, h.alice, Math.floor(Date.parse(listenedAt) / 1000), artistKey, trackKeyValue)).toBe(
+      true,
+    );
+    expect(
+      h.db.all(`SELECT link_id,generation,did,identity_key,listened_at,artist_key,track_key,artist,track,state
+      FROM listenbrainz_deletes`),
+    ).toEqual([
+      {
+        link_id: linkId,
+        generation: 1,
+        did: h.alice,
+        identity_key: identityKey,
+        listened_at: Math.floor(Date.parse(listenedAt) / 1000),
+        artist_key: artistKey,
+        track_key: trackKeyValue,
+        artist: 'Björk',
+        track: 'Hyperballad',
+        state: 'queued',
+      },
+    ]);
+    enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
+    expect(count(h.db, 'listenbrainz_deletes')).toBe(1);
+    // A later indexed incarnation with the same canonical listen identity is
+    // a distinct remote deletion event. The API/Jetstream echo for the first
+    // CID remains deduped, while a recreated row must be eligible again.
+    h.db.run('UPDATE scrobbles SET cid=? WHERE uri=?', 'bafydeletecid2', uri);
+    enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
+    expect(
+      h.db.all<{ event_key: string }>('SELECT event_key FROM listenbrainz_deletes ORDER BY event_key'),
+    ).toHaveLength(2);
+    const unsentUri = indexRecordState(h, '3kunsentmusic01', 'bafyunsentcid');
+    h.db.run(
+      `INSERT INTO scrobbles(uri,cid,did,rkey,revision,artist,track,album,listened_at,created_at,indexed_at,artist_key,track_key,album_key)
+      VALUES(?,?,?,?,?,'Björk','Unsent song',NULL,?,?,? ,?,?,NULL)`,
+      unsentUri,
+      'bafyunsentcid',
+      h.alice,
+      '3kunsentmusic01',
+      '3lbkzzzzzzz22',
+      listenedAt,
+      listenedAt,
+      listenedAt,
+      ...trackKey('Björk', 'Unsent song'),
+    );
+    enqueueScrobbleDelete(h.m, { did: h.alice, uri: unsentUri, origin: 'web' });
+    expect(count(h.db, 'listenbrainz_deletes')).toBe(2);
+  });
+});
+
+it('records an eligible Last.fm delivery as unsupported without creating egress work', async () => {
+  await withHarness(async (h) => {
+    h.seedUser(h.alice);
+    const linkId = h.link(h.alice, 'lastfm');
+    const uri = indexRecordState(h, '3klastfmdel001', 'bafylastfmdelcid');
+    const listenedAt = toStorage(fromMs(Date.parse('2026-01-15T10:00:00Z')));
+    const [artistKey, trackKeyValue] = trackKey('Björk', 'Hyperballad');
+    h.db.run(
+      `INSERT INTO scrobbles(uri,cid,did,rkey,revision,artist,track,album,listened_at,created_at,indexed_at,artist_key,track_key,album_key)
+      VALUES(?,?,?,?,?,'Björk','Hyperballad',NULL,?,?,? ,?,?,NULL)`,
+      uri,
+      'bafylastfmdelcid',
+      h.alice,
+      '3klastfmdel001',
+      '3lbkzzzzzzz22',
+      listenedAt,
+      listenedAt,
+      listenedAt,
+      artistKey,
+      trackKeyValue,
+    );
+    const identityKey = projectionListenKey(h.alice, listenedAt, artistKey, trackKeyValue);
+    h.db.run(
+      `INSERT INTO forward_outbox(id,link_id,did,kind,dedupe_key,payload_json,state,attempts,due_at,created_at_ms,updated_at_ms,generation)
+      VALUES('sent-lastfm-row',?,?, 'scrobble', ?, '{}','sent',1,?,?,?,1)`,
+      linkId,
+      h.alice,
+      identityKey,
+      T0,
+      T0,
+      T0,
+    );
+
+    enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
+
+    expect(h.db.all('SELECT state,source_path FROM listenbrainz_deletes')).toEqual([
+      { state: 'unsupported', source_path: 'api' },
+    ]);
+  });
+});
+
 async function accept(h: Harness, i: number) {
   const r = await acceptListens(h.m, {
     did: h.alice,
@@ -73,11 +202,16 @@ it('delete uses swapRecord from record_state; InvalidSwap re-fetches and reconci
         versionBeforeDelete + 1,
       );
       await h.runUntilIdle();
-      expect(h.writers.sent.map((s) => [s.nsid, s.status])).toEqual([[DELETE, 200]]);
-      expect(h.writers.sent[0]!.body).toEqual({
+      // The repository head first, then the delete fenced by it (swapCommit).
+      expect(h.writers.sent.map((s) => [s.nsid, s.status])).toEqual([
+        [HEAD, 200],
+        [DELETE, 200],
+      ]);
+      expect(h.writers.sent[1]!.body).toEqual({
         repo: h.alice,
         collection: SCROBBLE,
         rkey: '3kaaaaaaaaa22',
+        swapCommit: put1.cid,
         swapRecord: put1.ops[0]!.cid,
       });
       expect(h.op(d1.id)).toMatchObject({
@@ -104,7 +238,10 @@ it('delete uses swapRecord from record_state; InvalidSwap re-fetches and reconci
       const mark = h.writers.sent.length;
       await h.run();
       expect(h.writers.sent.slice(mark).map((s) => [s.nsid, s.status, s.body?.swapRecord])).toEqual([
+        [HEAD, 200, undefined],
         [DELETE, 400, putOld.ops[0]!.cid],
+        // The read after InvalidSwap is ordered by a head read before it.
+        [HEAD, 200, undefined],
         [GET, 200, undefined],
       ]);
       expect(h.op(d2.id)).toMatchObject({
@@ -116,7 +253,8 @@ it('delete uses swapRecord from record_state; InvalidSwap re-fetches and reconci
       });
       h.kit.clock.advance(1_000);
       await h.runUntilIdle();
-      expect(h.writers.sent.slice(mark + 2).map((s) => [s.nsid, s.status, s.body?.swapRecord])).toEqual([
+      expect(h.writers.sent.slice(mark + 4).map((s) => [s.nsid, s.status, s.body?.swapRecord])).toEqual([
+        [HEAD, 200, undefined],
         [DELETE, 200, putNew.ops[0]!.cid],
       ]);
       expect(h.op(d2.id)).toMatchObject({ state: 'succeeded', attempts: 2 });
@@ -143,6 +281,7 @@ it('delete uses swapRecord from record_state; InvalidSwap re-fetches and reconci
       expect(h.writers.sent.slice(mark3).map((s) => [s.nsid, s.status])).toEqual([
         [CREATE, 503],
         [CREATE, 200],
+        [HEAD, 200],
         [DELETE, 200],
       ]);
       // swapRecord is the CID our create published (nothing indexed yet).
@@ -181,10 +320,16 @@ it('a still-queued create cancelled at removal sends nothing to the PDS and dele
 
     // A queued create, never sent: cancelled.
     const queued = await accept(h, 0);
+    const pendingRecord = JSON.parse(queued.record_json!) as { artist: string; track: string; listenedAt: string };
+    const [artistKey, trackKeyValue] = trackKey(pendingRecord.artist, pendingRecord.track);
+    const listenSecond = Math.floor(Date.parse(pendingRecord.listenedAt) / 1000);
     const key = h.db.one<{ k: string }>('SELECT dedupe_key AS k FROM listen_keys WHERE operation_id = ?', queued.id)!.k;
     expect(count(h.db, 'forward_outbox', 'dedupe_key = ?', key)).toBe(2);
     const removed = removeScrobbleCreate(h.m, { did: h.alice, operationId: queued.id, origin: 'lastfm', kick });
     expect(removed).toMatchObject({ status: 'cancelled', operation: { id: queued.id, state: 'cancelled' } });
+    expect(isListenTombstoned(h.db, h.alice, listenSecond, artistKey, trackKeyValue)).toBe(true);
+    h.db.run('DELETE FROM operations WHERE id=?', queued.id);
+    expect(isListenTombstoned(h.db, h.alice, listenSecond, artistKey, trackKeyValue)).toBe(true);
     expect(count(h.db, 'listen_keys', 'did = ?', h.alice)).toBe(0);
     expect(count(h.db, 'forward_outbox')).toBe(0);
     expect(await h.run()).toMatchObject({ attempted: 0, nextDueMs: null });
@@ -214,7 +359,7 @@ it('a still-queued create cancelled at removal sends nothing to the PDS and dele
     await h.runUntilIdle();
     const created = h.op(again.id);
     expect(created.state).toBe('succeeded');
-    expect(h.writers.order()).toEqual([CREATE, DELETE]);
+    expect(h.writers.order()).toEqual([CREATE, HEAD, DELETE]);
     expect(h.writers.sent.at(-1)!.body).toMatchObject({ rkey: again.rkey, swapRecord: created.result_cid });
     expect(h.op(chained.delete.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
     expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, again.rkey!)).toBeNull();
@@ -231,7 +376,7 @@ it('delete behind an unsent or in-flight create runs after it and leaves no reco
       origin: 'web',
     });
     await h.runUntilIdle();
-    expect(h.writers.order()).toEqual([CREATE, DELETE]);
+    expect(h.writers.order()).toEqual([CREATE, HEAD, DELETE]);
     expect([h.op(create.id).state, h.op(del.id).state]).toEqual(['succeeded', 'succeeded']);
     expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, create.rkey!)).toBeNull();
   });

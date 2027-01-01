@@ -1,10 +1,14 @@
 # Fixed API v1 payload contract
 
+`GET /api/v1/cover-art/{releaseMbid}` returns locally cached JPEG, PNG or WebP bytes with `X-Content-Type-Options: nosniff` and `Cache-Control: public, max-age=86400`. Missing art is 404; malformed release UUIDs are 422. Reads only touch the local cache and never fetch or enqueue upstream work.
+
 This is the fixed API contract encoded in `api/openapi.yaml`. The backend implements these routes with deterministic integration coverage. Owned-namespace production writes and backfills use exact current-head verification; production relay progress and full packaged/live acceptance remain unresolved. See [validation evidence](../VALIDATION.md) for actual checks and limitations. Changes require an explicit issue amendment.
 
 **Amended by [ADR 0004 §9](../adr/0004-cloudflare-workers.md#9-amended-mvp--api--adr-rules) (contract v1.1, `info.version: 1.1.0`).** The Workers AppView is read-only and every route is public. The browser SPA is the OAuth client and writes to the user's own PDS (A2, A3). The server auth routes, the server scrobble and follow write routes, operation lookup, and the two account routes are dropped (§9.3), together with the `Accepted` and `Operation` schemas. Notify, record status and the public export are added (N1–N3). The following feed takes `viewer` (A8), export moves (A9), and disconnect is a signed settings record (A10). The feed loses its 401 (A8), and client metadata loses its 429 because a static asset never reaches the Worker's rate limiter (A3). Every other shape and status is unchanged. Issue amendment texts: [AMENDMENTS-workers.md](AMENDMENTS-workers.md).
 
-**Amended by [ADR 0005](../adr/0005-local-node-host-and-compat-apis.md) B14 (contract v1.2, `info.version: 1.2.0`).** The server becomes one confidential atproto OAuth client (BFF) that writes for signed-in users (B2, B3). Every v1.1 route, status matrix and payload below is unchanged, except that `Scrobble` and `ScrobbleInput` gain the optional §6.2 fields, and `GET /oauth/client-metadata.json` becomes the dynamic confidential-client document beside the new `GET /oauth/jwks.json` (§5.3). v1.2 adds, additively: sign-in (`POST /api/v1/auth/start`, `GET /oauth/callback`), the cookie session (`GET /api/v1/auth/session`, `POST /api/v1/auth/logout`, `DELETE /api/v1/account/connection`), server writes that answer 202 `Accepted` with an `Operation` (state `queued`, `running`, `succeeded`, `failed`, `blocked` or `cancelled`), operation lookup, the account routes (including `GET /api/v1/account/ignored-listens`), protocol credentials, linked accounts and imports, listed in [v1.2 endpoints](#v12-endpoints-adr-0005-b14). Cookie routes read `__Host-atmusic_session`; every unsafe one also needs exactly one `Origin` equal to the public origin and the `X-CSRF-Token` from the session (401 `unauthenticated`, 403 `csrf_failed`). `meta.capabilities` may add `writes`, `lastfm`, `listenbrainz`, `imports` and `forwarding`. The Last.fm 2.0 API (`/2.0/`) and the ListenBrainz API (`/1/`) are specified in ADR 0005 §7 and §8 and in [docs/compat/lastfm.md](../compat/lastfm.md) and [docs/compat/listenbrainz.md](../compat/listenbrainz.md), not here. v1.0's account export and local-data deletion routes are not restored (A9 and A10 stay). Issue amendment texts: [AMENDMENTS-node.md](AMENDMENTS-node.md).
+**Amended by [ADR 0005](../adr/0005-local-node-host-and-compat-apis.md) B14 (contract v1.2, `info.version: 1.2.0`).** The server becomes one confidential atproto OAuth client (BFF) that writes for signed-in users (B2, B3). Every v1.1 route, status matrix and payload below is unchanged, except that `Scrobble` and `ScrobbleInput` gain the optional §6.2 fields, and `GET /oauth/client-metadata.json` becomes the dynamic confidential-client document beside the new `GET /oauth/jwks.json` (§5.3). v1.2 adds, additively: sign-in (`POST /api/v1/auth/start`, `GET /oauth/callback`), the cookie session (`GET /api/v1/auth/session`, `POST /api/v1/auth/logout`, `DELETE /api/v1/account/connection`), server writes that answer 202 `Accepted` with an `Operation` (state `queued`, `running`, `succeeded`, `failed`, `blocked` or `cancelled`), operation lookup, the account routes (including `GET /api/v1/account/ignored-listens`), protocol credentials, linked accounts and imports, listed in [v1.2 endpoints](#v12-endpoints-adr-0005-b14). Cookie routes read `__Host-atmusic_session`; every unsafe one also needs exactly one `Origin` equal to the public origin and the `X-CSRF-Token` from the session (401 `unauthenticated`, 403 `csrf_failed`). `meta.capabilities` may add `writes`, `lastfm`, `listenbrainz`, `imports` and `forwarding`; ADR 0006 adds `batchPublication` only with a distinct, separately reviewed five-schema manifest receipt. The OAuth scope includes `repo:<prefix>.scrobbleBatch` only while that second publication gate is open. The Last.fm 2.0 API (`/2.0/`) and the ListenBrainz API (`/1/`) are specified in ADR 0005 §7 and §8 and in [docs/compat/lastfm.md](../compat/lastfm.md) and [docs/compat/listenbrainz.md](../compat/listenbrainz.md), not here. v1.0's account export and local-data deletion routes are not restored (A9 and A10 stay). Issue amendment texts: [AMENDMENTS-node.md](AMENDMENTS-node.md).
+
+**Draft additive amendment B23 (not published):** M1 appends optional MusicBrainz metadata to Scrobble and Love read DTOs and optional unambiguous MBIDs to statistics top lists. M2 also adds optional `NowPlaying.musicbrainz`, attached from the local matched tuple after visibility filtering. These additions do not change primary submitted display values, counts, ordering, or existing required fields.
 
 ## Shared shapes
 
@@ -20,16 +24,22 @@ Scrobble = {uri: AT_URI, cid: CID, did: DID, revision: string,
             durationSeconds?: integer, recordingMbid?: UUID, indexedAt: timestamp,
             albumArtist?: string, trackNumber?: 1..9999, artistMbids?: UUID[] (<=10, distinct),
             releaseMbid?: UUID, releaseGroupMbid?: UUID, isrc?: string, submissionClient?: string,
-            musicService?: string}   (the last eight are the optional v1.2 fields, ADR 0005 §6.2)
+            musicService?: string, musicbrainz?: MusicBrainzMatch}   (the last eight are the optional v1.2 fields, ADR 0005 §6.2)
+MusicBrainzMatch = {recordingMbid: UUID, title: string, artistCredit: string, artistMbids: UUID[],
+                    releaseMbid?: UUID, releaseTitle?: string, releaseGroupMbid?: UUID,
+                    durationSeconds?: integer, matchedBy: "mbid"|"search", syncedAt: timestamp}
+Love = {uri: AT_URI, cid: CID, did: DID, artist: string, track: string, album?: string,
+        recordingMbid?: UUID, createdAt: timestamp, indexedAt: timestamp, musicbrainz?: MusicBrainzMatch}
 Follow = {uri: AT_URI, cid: CID, actor: DID, subject: DID, createdAt: timestamp}
 Page<T> = {items: T[], nextCursor: string|null, asOf: timestamp, indexing: Indexing}
-NotifyInput = {uri: AT_URI} | {did: DID}
+ListenUri = AT_URI | (at://<did>/<prefix>.scrobbleBatch/<containerTid>#<listenTid>)
+NotifyInput = {uri: ListenUri} | {did: DID}
 NotifyAccepted = {state: "queued"}
-RecordStatus = {uri: AT_URI, state: "indexed"|"pending"|"absent"|"excluded"|"unknown",
+RecordStatus = {uri: ListenUri, state: "indexed"|"pending"|"absent"|"excluded"|"unknown",
                 cid?: CID, revision?: string, reason?: string, indexing: Indexing}
 ```
 
-`RecordStatus`: `indexed` is a visible row and carries its verified `cid` and `revision`. `pending` means a hint or job exists. `absent` is verified absence. `excluded` is a verified record that failed validation, and carries `reason`; `reason` appears only for `excluded`. `unknown` carries no `cid`, `revision` or `reason`.
+`RecordStatus`: `indexed` is a visible row and carries its verified `cid` and `revision`. `pending` means a hint or job exists. `absent` is verified absence; for a batch listen URI, a missing item in a present verified container is absent at that container revision. `excluded` is a verified record that failed validation, and carries `reason`; `reason` appears only for `excluded`. `unknown` carries no `cid`, `revision` or `reason`.
 
 Lists use default `limit=20`, maximum 100 and `cursor`. Statistics top lists use default `limit=10`, maximum 100, without cursor. `limit=0`, negative, noninteger or above maximum returns 422; do not silently clamp.
 
@@ -48,6 +58,9 @@ No v1.1 read route reads a session, cookie, CSRF token or Origin header, so no v
 | GET `/api/v1/users/{did}/scrobbles` | `limit`, `cursor` | 200 Page<Scrobble> |
 | GET `/api/v1/feed` | `scope=global\|following`, `viewer`, `limit`, `cursor` | 200 Page<Scrobble>; following requires `viewer=<did>`: 422 `fields.viewer` if missing or invalid, the following cursor binds the viewer (the global binding keeps `viewer` null), an unknown viewer gets an empty page (A8) |
 | GET `/api/v1/users/{did}/profile` | DID | 200 Profile below; unknown/inactive 404 |
+| GET `/api/v1/users/{did}/now-playing` | DID; optional owner session | 200 `{nowPlaying:NowPlaying|null,serverTime}`; public callers see only shared, current rows; owner sees a private current row with `shared:false`; 422 invalid DID; `Cache-Control: no-store` |
+| GET `/api/v1/feed/now-playing` | session | 200 `{items:[{did,handle,nowPlaying}],serverTime}`; followed active accounts only, shared and current entries, at most 50, newest refresh first then DID; 401 without a valid session; `Cache-Control: no-store` |
+| GET `/api/v1/cover-art/{releaseMbid}` | release UUID | Cached image bytes (JPEG, PNG or WebP); missing art 404; malformed UUID 422; local read only, `Cache-Control: public, max-age=86400`, `X-Content-Type-Options: nosniff` |
 | GET `/api/v1/users/{did}/stats` | `window=all\|7d\|30d\|365d`, `limit` | 200 Statistics below; default window all |
 | GET `/api/v1/users/{did}/following` | `limit`, `cursor` | 200 Page<Follow> |
 | GET `/api/v1/users/{did}/followers` | `limit`, `cursor` | 200 Page<Follow> |
@@ -71,16 +84,23 @@ The scrobble form (A2, A12) accepts only `artist`, `track`, `listenedAt`, option
 Profile = {did:DID, handle:string|null, joinedAt:timestamp, indexedAt:timestamp|null,
            totalScrobbles:integer, followerCount:integer, followingCount:integer,
            indexing:Indexing}
+NowPlaying = {artist, track, album?, albumArtist?, trackNumber?, durationSeconds?, recordingMbid?,
+             releaseMbid?, releaseGroupMbid?, artistMbids?, isrc?, startedAt, updatedAt, expiresAt,
+             scrobbledAt?, client?:{name,version?}, musicService?, mediaPlayer?, musicbrainz?:MusicBrainzMatch,
+             source:"lastfm"|"listenbrainz"|"web", shared?}
+NowPlayingFeed = {items:[{did:DID,handle:string|null,nowPlaying:NowPlaying}],serverTime:timestamp}
 Statistics = {did:DID, window:"all"|"7d"|"30d"|"365d", asOf:timestamp,
               totalScrobbles:integer, distinctArtists:integer, distinctTracks:integer,
-              topArtists:[{artist:string,scrobbleCount:integer}],
-              topTracks:[{artist:string,track:string,scrobbleCount:integer}],
-              topAlbums:[{artist:string,album:string,scrobbleCount:integer}]}
+              topArtists:[{artist:string,scrobbleCount:integer,artistMbid?:UUID}],
+              topTracks:[{artist:string,track:string,scrobbleCount:integer,recordingMbid?:UUID}],
+              topAlbums:[{artist:string,album:string,scrobbleCount:integer,releaseMbid?:UUID,releaseGroupMbid?:UUID}]}
 ```
 
-Rank arrays order by count descending, then normalized group tuple ascending. Display values use the newest record in each group with AT URI tie-break. Profile counts and follower edges use confirmed active state. For duplicate external follow records representing one edge, serialize the lexicographically smallest active AT URI as its representative; do not double-count it.
+Rank arrays order by count descending, then normalized group tuple ascending. Display values use the newest record in each group with AT URI tie-break. B23 metadata joins only stored `matched` MusicBrainz rows by normalized keys and is attached after cached statistics are read. A missing or conflicting ID is omitted; artist MBIDs require a single credited artist, recording IDs must be unique across matched recordings for the track key, and release IDs must be unique for the exact artist/album tuple. MusicBrainz never replaces submitted display names, changes counts/order, makes a read call, or rewrites a PDS record. M2 adds optional `NowPlaying.musicbrainz` from the exact locally stored matched tuple after visibility filtering; feed matches are fetched in one bounded local join. Profile counts and follower edges use confirmed active state. For duplicate external follow records representing one edge, serialize the lexicographically smallest active AT URI as its representative; do not double-count it.
 
-Deletion clarification (A12, A13): deletes run in the SPA outbox against the owner's own PDS. A pending deletion hides the record in the owner's view immediately; public views change only once signed absence is verified, typically within seconds through notify. A failed delete stays visible to the owner as failed rather than claiming removal. Scrobble local absence alone cannot prove PDS absence. Deletes use the CID from `GET /api/v1/records/status` as `swapRecord`; `InvalidSwap` re-fetches and reconciles before retry. A delete queued behind a pending create waits for it. Unfollow lists the owner's own follow records from their PDS and deletes every record whose subject matches, each with `swapRecord`; an unrelated follow subject is retained. Alternating follow and unfollow intents retain separate operation identities and execute in order after their persisted predecessors. A follow whose deterministic record already exists with the same subject is success and keeps its original `createdAt` without overwriting it.
+M2 compatibility reads also add Last.fm MBID/duration leaves only when submitted values are empty and the local match is unambiguous. ListenBrainz listens may include `mbid_mapping` from the matched local tuple while preserving submitted `additional_info`. ListenBrainz love/unlove forwards prefer a submitted recording MBID; otherwise they use the local matched recording MBID, defer pending rows for up to 24 hours, and distinguish `mbid_unresolved` from `no_recording_mbid`. A later match revives only the current love/unlove state, in bounded transactional slices. No compatibility read or forwarder performs MusicBrainz egress.
+
+Deletion clarification (A12, A13, ADR 0006): deletes run in the outbox against the owner's own PDS. A single-record delete URI cannot have a fragment; a batch URI may include one exact listen TID to remove only that item, while the unfragmented batch URI deletes its full container. A pending item deletion hides only that item in the owner's view immediately; public views change only once signed proof is applied. A failed delete stays visible as failed rather than claiming removal. Deletes use the container's current CID as `swapRecord`; `InvalidSwap` re-fetches and reconciles before retry. A delete queued behind a pending create waits for it. Unfollow lists the owner's own follow records from their PDS and deletes every record whose subject matches, each with `swapRecord`; an unrelated follow subject is retained. Alternating follow and unfollow intents retain separate operation identities and execute in order after their persisted predecessors. A follow whose deterministic record already exists with the same subject is success and keeps its original `createdAt` without overwriting it.
 
 Idempotency (A11, as written for v1.1; B6 amends it for v1.2 below): there is no server `Idempotency-Key`. The SPA allocates each record key (a TID, or the deterministic follow rkey) once, before the first attempt, and persists it with the canonical payload digest. An ambiguous create is resolved with `getRecord` and a digest comparison: equal is success; a different payload at that key is the client-side terminal `remote_record_conflict`, and the remote record is never overwritten.
 
@@ -100,7 +120,10 @@ Session   = {did, handle: string|null, username, csrfToken: 64 hex, status: "act
 Account   = {did, handle: string|null, username, oauthStatus: "active"|"reauth_required"|"signed_out",
              shareNowPlaying: boolean, importSharePercent: 10..90, capabilities: string[]}
 Link      = {id, service: "lastfm"|"listenbrainz", remoteUser, forwardScrobbles, forwardNowPlaying,
-             status: "active"|"revoked"|"error", lastError: code|null, createdAt, updatedAt}
+             status: "active"|"revoked"|"error", lastError: code|null, createdAt, updatedAt,
+             sync?: {backfill:{state:"pending"|"running"|"done"|"skipped",done,total,lastError?:"retry_exhausted"}, pullEnabled,
+             holdReason?:"session_missing"|"reauth_required"|"publication_disabled"|"scope_insufficient"|"session_restore_transient"|"legacy_dedupe_coverage"|"staging_capacity"|"credential_unavailable"|"lastfm_not_configured"|"listenbrainz_not_configured"|"listenbrainz_page_saturated"|"upstream_unauthorized"|"upstream_retry"|"retry_exhausted"|"remote_user_not_found"|"lastfm_key_rejected"|"lastfm_error",
+                     needsReauth?:boolean, lastSuccessAt?, lastFailureAt?, lastError?, lastPulledAt?, queued, failed}}
 ImportJob = {id, source: "lastfm_api"|"lastfm_json"|"listenbrainz_api"|"listenbrainz_zip", remoteUser: string|null,
              state: "waiting_index"|"fetching"|"writing"|"paused"|"done"|"failed"|"cancelled",
              fetched, staged, duplicates, invalid, written, failed, etaSeconds: integer|null, error: code|null,
@@ -108,6 +131,12 @@ ImportJob = {id, source: "lastfm_api"|"lastfm_json"|"listenbrainz_api"|"listenbr
 Credentials = {appPasswords: [{id, label, createdAt, lastUsedAt}], listenbrainzTokens: [{id, label, createdAt, lastUsedAt}],
                lastfmApps: [{apiKey, name, createdAt}], lastfmSessions: [{id, apiKey, clientName, createdAt, lastUsedAt}]}
 ```
+
+`Link.sync.backfill.done` counts eligible indexed-history items settled by enqueue or skip; `total` counts eligible candidate work discovered so far (including duplicate skips) and can grow while the state is `running`. These describe queue work considered, not confirmed upstream deliveries.
+
+`Link.sync.queued` and `failed` remain the counts for the current link generation. They include durable ListenBrainz delete work alongside forward submissions: queued deletes count as `queued`, and terminal delete errors count as `failed`. A delete marked sent means ListenBrainz accepted the asynchronous delete request; it does not confirm remote absence. S3 pull tombstones continue to prevent a deleted listen from being recreated while upstream deletion settles. Existing terminal forward receipts are retained because later local deletion eligibility depends on delivery evidence; any future receipt cleanup must first preserve equivalent evidence.
+
+The existing [`link.json`](../../api/examples/v1.2/link.json) fixture shows a current-generation link with one queued delete.
 
 | Route | Auth | Request | Success payload / status |
 | --- | --- | --- | --- |
@@ -141,7 +170,7 @@ Credentials = {appPasswords: [{id, label, createdAt, lastUsedAt}], listenbrainzT
 | POST `/api/v1/links/lastfm/start` | session + CSRF | none | 200 `{authorizeUrl}`; 503 `lastfm_not_configured` |
 | GET `/api/v1/links/lastfm/callback` | session | `state`, `token` | 303 to `/settings/links`; a state not bound to this session 403 `csrf_failed`; a malformed query or an unknown, used or expired state 400 `bad_request`; 503 `lastfm_not_configured`; nothing stored on any refusal |
 | POST `/api/v1/links/listenbrainz` | session + CSRF | `{token}` | 201 Link; an invalid token 422 `fields.token` |
-| PATCH `/api/v1/links/{id}` | session + CSRF | `{forwardScrobbles?, forwardNowPlaying?}` | 200 Link |
+| PATCH `/api/v1/links/{id}` | session + CSRF | `{forwardScrobbles?, forwardNowPlaying?, pullEnabled?}` | 200 Link |
 | DELETE `/api/v1/links/{id}` | session + CSRF | id | 204 (credential and queued forward rows deleted) |
 | GET `/api/v1/imports` | session | none | 200 `{items: ImportJob[]}` |
 | POST `/api/v1/imports` | session + CSRF | `{source: "lastfm" or "listenbrainz", username}` | 202 ImportJob; 409 `import_active`; 503 `lastfm_not_configured` or `publication_disabled` |

@@ -10,6 +10,7 @@
 //
 // Type only: no runtime code, no barrel.
 
+import type { MusicBrainzMatch } from '@atmusic/core/api-types';
 import type { ScrobbleRow } from '../do/contracts';
 import type {
   BACKUP_KINDS,
@@ -53,6 +54,10 @@ export type BackupKind = (typeof BACKUP_KINDS)[number];
 
 /** The `scrobbles` columns migration 2 adds (ADR 0005 §6.2, §8.4); NULL until projected (N3-11). */
 export interface ScrobbleV2Columns {
+  /** Fragment-free batch container URI; NULL for single-record listens. */
+  record_uri?: string | null;
+  /** Batch-entry TID; NULL for single-record listens. */
+  listen_id?: string | null;
   album_artist: string | null;
   album_artist_key: string | null;
   /** 1–9999, bounded by the §6.2 validator and the N3-11 projection (no column CHECK). */
@@ -69,6 +74,26 @@ export interface ScrobbleV2Columns {
 
 /** A `scrobbles` row at schema version 2. */
 export interface ScrobbleRowV2 extends ScrobbleRow, ScrobbleV2Columns {}
+
+/** Persisted per-listen suppression intent consumed by the next deletion slice. */
+export interface ListenRemovalRow {
+  did: string;
+  record_uri: string;
+  listen_id: string;
+  created_at_ms: number;
+}
+
+/** Migration 10: verified membership of a batch entry (or `listen_id='*'`, the record itself). */
+export interface VerifiedMembershipRow {
+  record_uri: string;
+  listen_id: string;
+  did: string;
+  state: 'present' | 'excluded' | 'absent';
+  revision: string;
+  cid: string | null;
+  reason: string | null;
+  last_absent_revision: string | null;
+}
 
 export interface AccountRow {
   did: string;
@@ -133,6 +158,74 @@ export interface OperationRow {
   state: OperationState;
   /** 0–10. */
   attempts: number;
+  /** Set conservatively before a send attempt; never cleared when attempt accounting is rolled back. */
+  send_started_at_ms: number | null;
+  /**
+   * `unsent` is the explicit insertion receipt of every operation written by
+   * current code; the first attempt makes it `unknown` and nothing ever sets it
+   * back. Migrated operations remain unknown.
+   */
+  send_state: 'unknown' | 'unsent';
+  /**
+   * Migration 9, no longer written or read as a certainty transition. A row
+   * that carries it (written by the unreleased two-read absence rule) is never
+   * treated as explicitly unsent.
+   */
+  legacy_absent_at_ms: number | null;
+  /**
+   * Migration 10, `scrobble.delete` only: the verified record_state revision of
+   * the target when admitted. It decides only receipts settled without a
+   * server-checked head (`removal_head_rev` NULL, i.e. before migration 11): a
+   * verified absence newer than it ends their suppression (read/visibility).
+   */
+  removal_fence_rev: string | null;
+  /**
+   * Migration 11, `scrobble.delete` only: the newest repository head revision
+   * (com.atproto.sync.getLatestCommit) that a send of this removal was checked
+   * against with `swapCommit`, persisted before the send (for a removal that
+   * never sent, the head of the ordered absence that settled it). Never moves
+   * backwards.
+   * Owner-PDS metadata, not verified proof.
+   */
+  removal_head_rev: string | null;
+  /** Migration 11: the commit revision the PDS reported for the removal write (newer than the checked head). */
+  removal_commit_rev: string | null;
+  /**
+   * Migration 12, `scrobble.delete` only: the completion boundary, a revision
+   * at or after which every target was proven absent (outbox/removal-fence.ts).
+   * Once set the removal never writes again; it suppresses its targets at or
+   * below it. Never moves backwards. Owner-PDS metadata, not verified proof.
+   */
+  removal_done_rev: string | null;
+  /**
+   * Migration 12: how `removal_done_rev` was established. `after` (migration
+   * 13): the first head read after the requested state was reached, a strict
+   * bound (projections below it hidden, at or above it visible). `absent_after`
+   * is only on receipts left by the unreleased migration 12 rule.
+   */
+  removal_done_basis: 'commit' | 'absent' | 'after' | 'absent_after' | 'verified' | null;
+  /**
+   * Migration 13, `scrobble.delete` only: durable no-replay knowledge, why
+   * the requested state is known to have been reached (an enforced commit, a
+   * received successful answer, an observed absence, a verified absence). Once
+   * set the removal never writes again, whether or not `removal_done_rev`
+   * orders it yet. Owner-PDS metadata, not verified proof.
+   */
+  removal_reached: 'commit' | 'success' | 'absent' | 'verified' | null;
+  /** Migration 13: when `removal_reached` was first recorded (local time; the read-only hold's backoff). */
+  removal_reached_at_ms: number | null;
+  /**
+   * Migration 14, `scrobble.delete` only: `pending` while a sent write's
+   * outcome is unknown (persisted with the exact request before it is
+   * awaited), `rejected` once that send was definitely refused.
+   */
+  removal_send_state: 'pending' | 'rejected' | null;
+  /** Migration 14: the pinned request {method, body, head:{cid,rev}} of a `pending` send. */
+  removal_send_json: string | null;
+  /** Migration 14: when the pending send was pinned (local time; the uncertain hold's backoff). */
+  removal_send_at_ms: number | null;
+  /** Migration 14: the later explicit removal that superseded this unresolved one. */
+  removal_superseded_by: string | null;
   due_at: number;
   last_error: string | null;
   result_uri: string | null;
@@ -157,6 +250,7 @@ export interface ListenKeyRow {
   operation_id: string | null;
   source: Origin;
   created_at_ms: number;
+  listen_second: number | null;
 }
 
 export interface PdsBudgetRow {
@@ -228,7 +322,20 @@ export interface NowPlayingRow {
   source: NowPlayingSource;
   started_at_ms: number;
   expires_at_ms: number;
+  updated_at_ms: number | null;
+  track_number: number | null;
+  release_mbid: string | null;
+  release_group_mbid: string | null;
+  artist_mbids: string | null;
+  isrc: string | null;
+  submission_client_version: string | null;
+  music_service: string | null;
+  media_player: string | null;
+  scrobbled_at_ms: number | null;
 }
+
+/** A database now-playing row with optional local MusicBrainz read enrichment. */
+export type EnrichedNowPlayingRow = NowPlayingRow & { musicbrainz?: MusicBrainzMatch };
 
 export interface LoveRow {
   uri: string;
@@ -244,6 +351,8 @@ export interface LoveRow {
   /** 30-character storage timestamp. */
   created_at: string;
   indexed_at: string;
+  /** Repository revision that verified this projected love (nullable for pre-50 rows). */
+  revision: string | null;
 }
 
 export interface LinkedAccountRow {
@@ -259,6 +368,29 @@ export interface LinkedAccountRow {
   last_error: string | null;
   created_at_ms: number;
   updated_at_ms: number;
+  /** Immutable for one remote account incarnation; rotates only when remote_user changes. */
+  generation: number;
+  /** Exclusive durable admission sequence boundary for this generation. */
+  generation_start_seq: number;
+  last_success_ms: number | null;
+  last_failure_ms: number | null;
+  consecutive_failures: number;
+  backfill_state: 'pending' | 'running' | 'done' | 'skipped';
+  backfill_cursor: string | null;
+  backfill_total: number;
+  backfill_done: number;
+  pull_enabled: Flag;
+  pull_watermark_ms: number | null;
+  last_pull_ms: number | null;
+  sync_remote_user: string | null;
+  backfill_failures: number;
+  backfill_next_attempt_ms: number | null;
+  /** Fences any async scan page from a reset/re-schedule of this generation. */
+  backfill_run_revision: number;
+  backfill_discovery_cursor: string | null;
+  backfill_discovery_done: 0 | 1;
+  backfill_last_serviced_seq: number;
+  backfill_last_error: string | null;
 }
 
 export interface LinkStateRow {
@@ -283,6 +415,17 @@ export interface ForwardOutboxRow {
   last_error: string | null;
   created_at_ms: number;
   updated_at_ms: number;
+  love_artist_key: string | null;
+  love_track_key: string | null;
+  /** 1 after the durable love lane has indexed this queued row. */
+  love_lane: number | null;
+  /** Destination generation captured when this forward was admitted. */
+  generation: number;
+  /** 0 live; 1 historical backfill. */
+  priority: number;
+  /** Immutable authorization for a live removal unlove, when present. */
+  authorization_uri?: string | null;
+  authorization_rev?: string | null;
 }
 
 export interface ImportJobRow {
@@ -319,6 +462,9 @@ export interface ImportItemRow {
   record_json: string;
   state: ImportItemState;
   operation_id: string | null;
+  /** Batch removal receipt; import outcome remains the original write result. */
+  removal_operation_id: string | null;
+  removed_at_ms: number | null;
 }
 
 export interface IgnoredListenRow {

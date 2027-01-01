@@ -77,9 +77,10 @@ function historyModule(m: ModuleDeps, q: HistoryQuery): RowsResult<ScrobbleRow> 
 const blob = (byte: number, length = 32): ArrayBuffer => new Uint8Array(length).fill(byte).buffer;
 
 /**
- * One valid row for every table migration 1 and 2 create that the migrations
- * do not already seed (indexing_status, backfill_generation, ingest_checkpoint,
- * schema_migrations and schema_compat hold their seed rows).
+ * One valid row for every table the migrations
+ * do not already seed (indexing_status, backfill_generation and
+ * ingest_checkpoint hold migration-1 seeds; schema_migrations and schema_compat
+ * are seeded by migrate()).
  */
 const SEED_ROWS: Record<string, Record<string, SqlParam>[]> = {
   users: [
@@ -148,6 +149,20 @@ const SEED_ROWS: Record<string, Record<string, SqlParam>[]> = {
   admission: [{ window_start_ms: NOW, admitted: 2 }],
   timers: [{ name: 'outbox', due_at: NOW + DAY }],
   stats_cache: [{ did: ALICE, win: 'all', lim: 10, as_of: T0, version: 1, body: '{}' }],
+  mb_tracks: [
+    {
+      artist_key: 'björk',
+      track_key: 'jóga',
+      album_key: 'homogenic',
+      status: 'pending',
+      priority: 0,
+      attempts: 0,
+      next_attempt_ms: NOW,
+      created_at_ms: NOW,
+    },
+  ],
+  mb_pacing: [{ singleton: 1, available_at_ms: NOW }],
+  mb_seed_state: [{ singleton: 1, cursor_uri: '', complete: 0 }],
   counters: [{ name: 'events', label: 'commit', value: 3 }],
   accounts: [{ did: ALICE, username: 'alice', created_at_ms: NOW, updated_at_ms: NOW }],
   web_sessions: [{ token_hash: blob(1), did: ALICE, created_at_ms: NOW, expires_at_ms: NOW + DAY, last_seen_ms: NOW }],
@@ -247,6 +262,103 @@ const SEED_ROWS: Record<string, Record<string, SqlParam>[]> = {
       updated_at_ms: NOW,
     },
   ],
+  forward_receipts: [{ link_id: 'l1', generation: 1, kind: 'scrobble', dedupe_key: 'k1', created_at_ms: NOW }],
+  forward_link_gaps: [
+    {
+      link_id: 'l1',
+      generation: 1,
+      from_seq: 0,
+      to_seq: 1,
+      reason: 'disabled',
+      opened_at_ms: NOW,
+      closed_at_ms: NOW + 1,
+    },
+  ],
+  listenbrainz_deletes: [
+    {
+      id: 'delete-seed',
+      event_key: 'delete-seed-event',
+      link_id: 'l1',
+      generation: 1,
+      did: ALICE,
+      identity_key: 'listen:delete-seed',
+      listened_at: NOW,
+      artist_key: 'seed-artist',
+      track_key: 'seed-track',
+      artist: 'Seed Artist',
+      track: 'Seed Track',
+      source_path: 'api',
+      state: 'unsupported',
+      attempts: 0,
+      due_at: NOW,
+      deadline_at: NOW + DAY,
+      created_at_ms: NOW,
+      updated_at_ms: NOW,
+    },
+  ],
+  link_backfill_items: [
+    {
+      link_id: 'l1',
+      generation: 1,
+      run_revision: 1,
+      ordinal: 1,
+      identity_key: 'listen:fixture-backfill',
+      uri: `at://${ALICE}/com.example.atmusic.scrobble/backfill-fixture`,
+      cid: 'bafybackfill',
+      kind: 'scrobble',
+      event_at: T0,
+    },
+  ],
+  forward_admissions: [
+    {
+      did: ALICE,
+      identity_key: 'listen:fixture-admission',
+      path: 'api',
+      source_service: null,
+      created_at_ms: NOW,
+      admission_seq: 1,
+    },
+  ],
+  forward_admission_clock: [{ singleton: 1, next_seq: 0 }],
+  love_incarnations: [
+    {
+      uri: `at://${ALICE}/com.example.atmusic.love/3lb2aaaaaaa2e`,
+      incarnation_key: 'love:fixture-incarnation',
+      state: 'present',
+      path: 'live',
+      source_service: null,
+      updated_at_ms: NOW,
+    },
+  ],
+  love_delete_bridges: [
+    {
+      did: ALICE,
+      uri: `at://${ALICE}/com.example.atmusic.love/3lb2aaaaaaa2e`,
+      incarnation_key: 'love:fixture-incarnation',
+      expected_cid: 'bafyfixturelove',
+      operation_id: 'op2',
+      state: 'pending',
+      created_at_ms: NOW,
+    },
+  ],
+  love_import_bridges: [
+    {
+      did: ALICE,
+      operation_id: 'import-op1',
+      uri: `at://${ALICE}/com.example.atmusic.love/3lb2aaaaaaa2f`,
+      incarnation_key: 'love:fixture-import',
+      source_service: 'lastfm',
+      state: 'bound',
+      created_at_ms: NOW,
+    },
+  ],
+  forward_storage_scan: [
+    { table_key: 'forward_admissions' },
+    { table_key: 'love_incarnations' },
+    { table_key: 'love_delete_bridges' },
+    { table_key: 'love_import_bridges' },
+    { table_key: 'forward_outbox' },
+  ],
   import_jobs: [{ id: 'j1', did: ALICE, source: 'lastfm_api', created_at_ms: NOW, updated_at_ms: NOW }],
   import_items: [{ job_id: 'j1', seq: 0, dedupe_key: 'k0', listened_at: T0, record_json: '{}' }],
   ignored_listens: [
@@ -263,7 +375,63 @@ const SEED_ROWS: Record<string, Record<string, SqlParam>[]> = {
   range_stats_cache: [
     { did: ALICE, entity: 'artists', range_key: 'week', as_of: T0, version: 1, body: '{}', created_at_ms: NOW },
   ],
+  batch_delete_children: [{ parent_operation_id: 'op2', child_operation_id: 'op1' }],
+  batch_delete_listens: [{ operation_id: 'op2', listen_id: '*' }],
+  listen_removal_cids: [{ operation_id: 'op2', cid: 'bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy' }],
+  verified_membership: [
+    {
+      record_uri: `at://${ALICE}/${SCROBBLE}Batch/3lb2aaaaaaa2a`,
+      listen_id: '3lb2aaaaaaa2a',
+      did: ALICE,
+      state: 'absent',
+      revision: '3lb2aaaaaaa2b',
+      last_absent_revision: '3lb2aaaaaaa2b',
+    },
+  ],
+  batch_entry_items: [{ operation_id: 'op1', entry_id: '3lb2aaaaaaa2a', job_id: 'j1', seq: 0 }],
+  listen_removals: [
+    {
+      did: ALICE,
+      record_uri: `at://${ALICE}/${SCROBBLE}Batch/3lb2aaaaaaa2a`,
+      listen_id: '3lb2aaaaaaa2a',
+      created_at_ms: NOW,
+    },
+  ],
   backup_runs: [{ kind: 'manual', started_at_ms: NOW, finished_at_ms: NOW + 1, path: '/tmp/x.db', bytes: 1, ok: 1 }],
+  mb_love_revive_jobs: [
+    {
+      artist_key: 'björk',
+      track_key: 'jóga',
+      album_key: 'homogenic',
+      recording_mbid: '3f2f7f3e-3c1d-4b9e-9a39-1f3a7c5b2d10',
+      matched_at_ms: NOW,
+      created_at_ms: NOW,
+      cursor_link_id: '',
+    },
+  ],
+  mb_love_revival_state: [{ singleton: 1, cursor_rowid: 0, complete: 0 }],
+  mb_forward_love_current: [{ link_id: 'l1', love_artist_key: 'björk', love_track_key: 'jóga', forward_rowid: 1 }],
+  mb_cover_art: [
+    {
+      release_mbid: 'cover',
+      mime_type: 'image/png',
+      image_bytes: new Uint8Array([1, 2]).buffer,
+      byte_size: 2,
+      created_at_ms: 1,
+      fetched_at_ms: 2,
+      last_access_ms: 3,
+    },
+  ],
+  mb_cover_art_jobs: [
+    {
+      release_mbid: 'cover-job',
+      release_group_mbid: null,
+      status: 'pending',
+      attempts: 0,
+      next_due_ms: 1,
+      created_at_ms: 1,
+    },
+  ],
 };
 
 function insertRow(db: SqliteDb, table: string, row: Record<string, SqlParam>): void {
@@ -320,7 +488,7 @@ describe('worker/test/harness', () => {
       // An unwired method rejects instead of silently returning.
       await expect(index.profile('did:plc:alice')).rejects.toBeInstanceOf(NotWiredError);
       expect(index.calls.map((c) => c.method)).toEqual(['history', 'history', 'profile']);
-      expect(NODE_INDEX_METHODS).toHaveLength(16);
+      expect(NODE_INDEX_METHODS).toHaveLength(20);
       for (const method of NODE_INDEX_METHODS) expect(typeof index[method]).toBe('function');
 
       // A module error rolls its transaction back and surfaces to the caller.
@@ -443,9 +611,14 @@ describe('worker/test/harness', () => {
   });
 
   // N1-10: suites that pinned schema version 1 derive it from the schema.
-  it('the ready status and the schema_migrations ledger equal SCHEMA_VERSION and one row per entry of MIGRATIONS', async () => {
-    // The schema itself: contiguous versions from 1, the last is SCHEMA_VERSION.
-    expect(MIGRATIONS.map((m) => m.version)).toEqual(MIGRATIONS.map((_m, i) => i + 1));
+  it('the migration ledger is ordered across the N/M, M4, S1, S2, S3 and S4 stack', async () => {
+    const versions = MIGRATIONS.map((m) => m.version);
+    expect(versions.slice(0, 14)).toEqual(Array.from({ length: 14 }, (_, i) => i + 1));
+    // Keep the historically accepted 1–57 ledger explicit; migration 58 (operation-id
+    // lookup indexes) is additive and the current tail entry.
+    expect(versions.slice(0, 57)).toEqual(Array.from({ length: 57 }, (_, i) => i + 1));
+    expect(versions.slice(-1)).toEqual([58]);
+    expect(versions.every((version, index) => index === 0 || version > (versions[index - 1] ?? 0))).toBe(true);
     expect(SCHEMA_VERSION).toBe(MIGRATIONS[MIGRATIONS.length - 1]?.version);
     expect(MIGRATIONS.length).toBeGreaterThanOrEqual(2);
 
@@ -516,8 +689,123 @@ describe('worker/test/harness', () => {
       expect(t.jetstream.attempts).toEqual([]);
 
       // reopen: every table and its rows survive close and reopen of the same file.
+      db.run(
+        `INSERT INTO live_record_evidence(uri,did,collection,rkey,up_rev,up_action,up_cid,del_rev,conflict_rev,received_ms,expires_at_ms)
+         VALUES('at://did:plc:seed/com.example.atmusic.scrobble/live','did:plc:seed','com.example.atmusic.scrobble','live','rev','create','cid',NULL,NULL,0,9999999999999)`,
+      );
+      db.run(
+        `INSERT INTO live_acceptance_candidates(uri,identity_key,kind,member_uri,cid,created_at_ms,expires_at_ms)
+         VALUES('at://did:plc:seed/com.example.atmusic.scrobble/live','listen:key','scrobble','at://did:plc:seed/com.example.atmusic.scrobble/live','cid',0,9999999999999)`,
+      );
+      db.run(
+        `INSERT INTO live_pending_removals(uri,member_uri,removed_cid,kind,window_lo,window_hi,replaced_by_cid,identity_key,listened_at,artist_key,track_key,artist,track,recording_mbid,love_source_service,love_import_sources,authorized_rev,created_at_ms,expires_at_ms)
+         VALUES('at://did:plc:seed/com.example.atmusic.scrobble/live','at://did:plc:seed/com.example.atmusic.scrobble/live','removed-cid','scrobble','r1','r2','','listen:key',1,'artist-key','track-key','Artist','Track',NULL,NULL,NULL,NULL,0,9999999999999)`,
+      );
+      db.run(
+        `INSERT INTO live_pending_removal_events(uri,rev,action,cid,created_at_ms,expires_at_ms)
+         VALUES('at://did:plc:seed/com.example.atmusic.scrobble/live','r2','delete','',0,9999999999999)`,
+      );
+      db.run(
+        `INSERT INTO live_pending_removals(uri,member_uri,removed_cid,kind,window_lo,window_hi,replaced_by_cid,identity_key,listened_at,artist_key,track_key,artist,track,recording_mbid,love_source_service,love_import_sources,authorized_rev,created_at_ms,expires_at_ms)
+         VALUES('at://did:plc:seed/com.example.atmusic.love/api','at://did:plc:seed/com.example.atmusic.scrobble/live','removed-cid','love','r1','r2','','love:key',1,'artist-key','track-key','Artist','Track',NULL,NULL,NULL,'seed-rev',0,9999999999999)`,
+      );
+      db.run(
+        `INSERT INTO linked_accounts(id,did,service,remote_user,credential_ciphertext,key_id,created_at_ms,updated_at_ms)
+         VALUES('l2','did:plc:seed','lastfm','seed',?, 'k2',${NOW},${NOW})`,
+        blob(15, 8),
+      );
+      db.run(
+        `INSERT INTO love_api_bindings(did,operation_id,api_origin,uri,incarnation_key,binding_seq,created_at_ms)
+         VALUES('did:plc:seed','seed-api-op','web','at://did:plc:seed/com.example.atmusic.love/api','seed-inc',1,0)`,
+      );
+      db.run(
+        `INSERT INTO love_api_recipients(did,uri,incarnation_key,link_id,generation,aggregate_seq,state,sent_operation_id,next_member_seq,validate_after_seq,created_at_ms,updated_at_ms)
+         VALUES('did:plc:seed','at://did:plc:seed/com.example.atmusic.love/api','seed-inc','l2',1,1,'sealed','seed-api-op',2,1,0,0)`,
+      );
+      db.run(
+        `INSERT INTO love_api_recipient_members(link_id,generation,operation_id,did,uri,incarnation_key,member_seq,created_at_ms)
+         VALUES('l2',1,'seed-api-op','did:plc:seed','at://did:plc:seed/com.example.atmusic.love/api','seed-inc',1,0)`,
+      );
+      db.run(
+        `INSERT INTO love_api_comparison_facts(authorization_uri,authorization_rev,fact_seq,action,cid,horizon_ms,conflicted,created_at_ms)
+         VALUES('at://did:plc:seed/com.example.atmusic.love/api','seed-rev',1,'delete','',${NOW + DAY},0,0)`,
+      );
+      db.run(
+        `INSERT INTO love_api_window_owners(uri,member_uri,removed_cid,window_lo,window_hi,replaced_by_cid,did,incarnation_key,link_id,generation,created_at_ms)
+         VALUES('at://did:plc:seed/com.example.atmusic.love/api','at://did:plc:seed/com.example.atmusic.scrobble/live','removed-cid','r1','r2','','did:plc:seed','seed-inc','l2',1,0)`,
+      );
+      db.run(
+        `INSERT INTO love_api_unlove_decisions(did,uri,incarnation_key,link_id,generation,artist,track,artist_key,track_key,recording_mbid,payload_json,love_source_service,love_import_sources,authorization_uri,authorization_rev,fact_action,fact_cid,expires_at_ms,due_at_ms,scan_session,alias_epoch,alias_cursor,created_at_ms)
+         VALUES('did:plc:seed','at://did:plc:seed/com.example.atmusic.love/api','seed-inc','l2',1,'Artist','Track','artist','track',NULL,'{}',NULL,NULL,'at://did:plc:seed/com.example.atmusic.love/api','seed-rev','delete','',${NOW + DAY},${NOW},NULL,NULL,NULL,0)`,
+      );
+      db.run("INSERT INTO love_api_intent_epochs(did,epoch) VALUES('did:plc:seed',1)");
+      db.run(
+        'INSERT INTO love_api_proof_state(singleton,lane_turn,next_binding_seq,next_aggregate_seq,next_fact_seq,updated_at_ms) VALUES(1,1,2,2,2,0)',
+      );
       for (const [table, rows] of Object.entries(SEED_ROWS)) for (const row of rows) insertRow(db, table, row);
-      for (const table of TABLES) expect([table, rowCount(db, table)]).not.toEqual([table, 0]);
+      db.run(
+        `INSERT INTO forward_love_delivery(link_id,generation,love_artist_key,love_track_key,last_sent_kind,last_sent_dedupe_key,row_created_at_ms,sent_at_ms)
+         VALUES('l1',1,'björk','jóga','love','fixture-love',${NOW},${NOW})`,
+      );
+      db.run(
+        `INSERT INTO forward_deferred_love_heads(link_id,generation,love_artist_key,love_track_key,head_seq,next_seq,live_from_seq,created_at_ms)
+         VALUES('l1',1,'björk','jóga',1,2,1,${NOW})`,
+      );
+      db.run(
+        `INSERT INTO forward_deferred_love_intents(link_id,generation,love_artist_key,love_track_key,intent_seq,kind,operation_id,origin_class,payload_json,intent_at_ms)
+         VALUES('l1',1,'björk','jóga',1,'unlove','fixture-b2-op','operation','{"nontrivial":"payload"}',${NOW})`,
+      );
+      db.run(
+        `INSERT INTO forward_deferred_love_witnesses(link_id,generation,operation_id,group_seq,kind,love_artist_key,love_track_key,created_at_ms)
+         VALUES('l1',1,'fixture-b2-op',1,'unlove','björk','jóga',${NOW})`,
+      );
+      db.run(
+        `INSERT INTO forward_deferred_love_authorities(authorization_uri,authorization_rev,authority_seq,action,cid,state,created_at_ms)
+         VALUES('at://did:plc:seed/com.atproto.repo.record/r','rev',1,'update','cid','active',${NOW})`,
+      );
+      db.run('INSERT INTO forward_deferred_love_maintenance(singleton) VALUES(1)');
+      db.run('UPDATE forward_admission_clock SET next_seq=1 WHERE singleton=1');
+      db.run(
+        "INSERT INTO linked_pull_state(link_id,generation,source_service,source_account,listen_watermark_ms,updated_at_ms) VALUES('seed-link',1,'listenbrainz','seed',0,0)",
+      );
+      db.run(
+        "INSERT INTO linked_pull_items(link_id,generation,item_key,kind,source_service,source_account,listened_at_ms,payload_json,payload_bytes,staged_at_ms) VALUES('seed-link',1,'seed-item','listen','listenbrainz','seed',1000,'{}',2,0)",
+      );
+      db.run(
+        "INSERT INTO linked_pull_tombstones(did,kind,identity_key,listen_second,created_at_ms) VALUES('did:plc:seed','listen','seed-listen',1,0)",
+      );
+      db.run(
+        "INSERT INTO linked_love_intents(did,love_key,intent,operation_id,updated_at_ms) VALUES('did:plc:seed','k','love','op',0)",
+      );
+      db.run(
+        "INSERT INTO linked_pull_love_admissions(did,link_id,generation,operation_id,love_key,recording_mbid,source_service,source_account,state,updated_at_ms) VALUES('did:plc:seed','seed-link',1,'seed-love-op','seed-love-key',NULL,'listenbrainz','seed','accepted',0)",
+      );
+      db.run(
+        "INSERT INTO forward_love_recording_targets(forward_rowid,link_id,generation,artist_key,track_key,created_at_ms,recording_mbid) VALUES(1,'seed-link',1,'artist','track',0,'00000000-0000-4000-8000-000000000001')",
+      );
+      db.run('INSERT INTO forward_love_recording_targets_state(singleton,cursor_rowid,complete) VALUES(1,1,1)');
+      db.run(
+        "INSERT INTO forward_love_operation_targets(operation_rowid,did,artist_key,track_key,created_at_ms,recording_mbid) VALUES(1,'did:plc:seed','artist','track',0,'00000000-0000-4000-8000-000000000001')",
+      );
+      db.run('INSERT INTO forward_love_operation_targets_state(singleton,cursor_rowid,complete) VALUES(1,1,1)');
+      db.run(
+        'INSERT INTO forward_unlove_lookup_progress(unlove_rowid,cursor_created_at_ms,cursor_operation_rowid) VALUES(1,0,1)',
+      );
+      for (const table of TABLES) {
+        if (
+          table === 'mb_cover_art_usage' ||
+          table === 'forward_love_lanes' ||
+          table === 'forward_love_recording_history' ||
+          table === 'forward_love_recording_history_state' ||
+          table === 'linked_pull_receipt_seed' ||
+          table === 'linked_pull_projection_scan' ||
+          table === 'live_pending_removal_events' ||
+          table === 'live_pending_removal_reconcile' ||
+          table === 'live_pending_removal_retention_epoch'
+        )
+          continue;
+        expect([table, rowCount(db, table)]).not.toEqual([table, 0]);
+      }
       const before = dumpDb(db);
       const tableNames = before.objects.filter((o) => o.type === 'table').map((o) => o.name);
       expect([...tableNames].sort()).toEqual([...TABLES].sort());

@@ -29,7 +29,7 @@
 // so the result does not depend on whether the router decodes `{name}`
 // segments; `params` is used only when the URL does not have the route's shape.
 
-import type { Scrobble, ScrobblePage } from '@atmusic/core/api-types';
+import type { MusicBrainzMatch, Scrobble, ScrobblePage } from '@atmusic/core/api-types';
 import {
   advanceCursor,
   type CursorBindingInput,
@@ -42,9 +42,11 @@ import {
   pageCursor,
 } from '@atmusic/core/cursor';
 import { ApiError } from '@atmusic/core/errors';
+import { parseScrobbleBatchListenUri } from '@atmusic/core/scrobble-batch';
 import { isDid, parseRecordUri } from '@atmusic/core/syntax';
-import { fromMs, toStorage } from '@atmusic/core/timestamp';
+import { fromMs, toDto, toStorage } from '@atmusic/core/timestamp';
 import type { KeysetQuery, RowsResult, ScrobbleRow } from '../do/contracts';
+import { scrobbleProvenance } from '../do/read/scrobble-fields';
 import { toErrorResponse } from './error';
 import { json } from './json';
 import { invalidField, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, parseLimit, singleParam } from './params';
@@ -65,9 +67,22 @@ export const EXPECTED_RECORD_URI = 'Expected a URL-encoded AT URI.';
  * (field order kept, absent optionals omitted, private key columns dropped,
  * stored timestamps rendered verbatim, tests/goldens/timestamps.json).
  */
-export function scrobbleDto(row: ScrobbleRow): Scrobble {
+type ScrobbleDtoRow = ScrobbleRow & {
+  album_artist?: string | null;
+  track_number?: number | null;
+  artist_mbids?: string | null;
+  release_mbid?: string | null;
+  release_group_mbid?: string | null;
+  isrc?: string | null;
+  submission_client?: string | null;
+  music_service?: string | null;
+};
+
+export function scrobbleDto(row: ScrobbleDtoRow, handles?: Record<string, string | null>): Scrobble {
+  const musicbrainz = musicBrainzOf(row);
   return {
     uri: row.uri,
+    ...scrobbleProvenance(row),
     cid: row.cid,
     did: row.did,
     revision: row.revision,
@@ -79,7 +94,53 @@ export function scrobbleDto(row: ScrobbleRow): Scrobble {
     ...(row.duration_seconds === null ? {} : { durationSeconds: row.duration_seconds }),
     ...(row.recording_mbid === null ? {} : { recordingMbid: row.recording_mbid }),
     indexedAt: row.indexed_at,
+    ...(row.album_artist == null ? {} : { albumArtist: row.album_artist }),
+    ...(row.track_number == null ? {} : { trackNumber: row.track_number }),
+    ...(row.artist_mbids == null ? {} : { artistMbids: JSON.parse(row.artist_mbids) as string[] }),
+    ...(row.release_mbid == null ? {} : { releaseMbid: row.release_mbid }),
+    ...(row.release_group_mbid == null ? {} : { releaseGroupMbid: row.release_group_mbid }),
+    ...(row.isrc == null ? {} : { isrc: row.isrc }),
+    ...(row.submission_client == null ? {} : { submissionClient: row.submission_client }),
+    ...(row.music_service == null ? {} : { musicService: row.music_service }),
+    ...(handles === undefined ? {} : { handle: handles[row.did] ?? null }),
+    ...(musicbrainz === null ? {} : { musicbrainz }),
   };
+}
+
+function musicBrainzOf(row: ScrobbleRow): MusicBrainzMatch | null {
+  if (
+    !row.mb_recording_mbid ||
+    !row.mb_title ||
+    !row.mb_artist_credit ||
+    !row.mb_matched_by ||
+    row.mb_synced_at_ms == null
+  )
+    return null;
+  let artistMbids: string[];
+  try {
+    const parsed: unknown = JSON.parse(row.mb_artist_mbids ?? '[]');
+    if (!Array.isArray(parsed) || !parsed.every((mbid) => typeof mbid === 'string')) return null;
+    artistMbids = parsed;
+  } catch {
+    return null;
+  }
+  return {
+    recordingMbid: row.mb_recording_mbid,
+    title: row.mb_title,
+    artistCredit: row.mb_artist_credit,
+    artistMbids,
+    ...(row.mb_release_mbid == null ? {} : { releaseMbid: row.mb_release_mbid }),
+    ...(row.mb_release_title == null ? {} : { releaseTitle: row.mb_release_title }),
+    ...(row.mb_release_group_mbid == null ? {} : { releaseGroupMbid: row.mb_release_group_mbid }),
+    ...(row.mb_duration_ms == null ? {} : { durationSeconds: Math.round(row.mb_duration_ms / 1000) }),
+    matchedBy: row.mb_matched_by as 'mbid' | 'search',
+    syncedAt: toDto(fromMs(row.mb_synced_at_ms)),
+  };
+}
+
+/** The actors' verified handles for a set of rows: one batched lookup. */
+export function handlesFor(rows: readonly ScrobbleRow[], ctx: RequestCtx): Promise<Record<string, string | null>> {
+  return ctx.index.verifiedHandles(rows.map((row) => row.did));
 }
 
 // ---------------------------------------------------------------------------
@@ -165,8 +226,9 @@ export async function scrobblePage(
   result: RowsResult<ScrobbleRow>,
   ctx: RequestCtx,
 ): Promise<ScrobblePage> {
+  const handles = await handlesFor(result.rows, ctx);
   return {
-    items: result.rows.map(scrobbleDto),
+    items: result.rows.map((row) => scrobbleDto(row, handles)),
     nextCursor: await nextCursorFor(req, result.rows, result.hasMore, ctx),
     asOf: req.asOf,
     indexing: result.indexing,
@@ -223,10 +285,11 @@ export async function history(req: Request, ctx: RequestCtx, params: Record<stri
 export async function lookup(req: Request, ctx: RequestCtx, params: Record<string, string>): Promise<Response> {
   try {
     const uri = pathValue(req, LOOKUP_PATTERN, 'id', params);
-    if (uri === null || parseRecordUri(uri) === null) throw invalidField('id', EXPECTED_RECORD_URI);
+    if (uri === null || (parseRecordUri(uri) === null && parseScrobbleBatchListenUri(uri) === null))
+      throw invalidField('id', EXPECTED_RECORD_URI);
     const row = await ctx.index.lookup(uri);
     if (row === null) throw new ApiError('not_found', 'scrobble not found');
-    return json({ scrobble: scrobbleDto(row) }, 200);
+    return json({ scrobble: scrobbleDto(row, await handlesFor([row], ctx)) }, 200);
   } catch (error) {
     return toErrorResponse(error, ctx.requestId);
   }

@@ -3,7 +3,8 @@
 
 Contract v1.1 (ADR 0004 §9) is frozen inside v1.2 (ADR 0005 B14, B13): every v1.1 route, status matrix and
 payload shape is unchanged except the additive optional Scrobble fields, the v1.2 cookie routes are additive, and
-the lexicons only gain optional fields and the new love collection.
+the four published lexicons only gain optional fields and the new love collection. ADR 0006's unpublished
+scrobbleBatch candidate and five-schema receipt template are checked separately.
 """
 
 from __future__ import annotations
@@ -93,6 +94,20 @@ def valid_at_uri(value):
             re.fullmatch(r'[A-Za-z0-9._~:-]+', parts[2]) is not None)
 
 
+def valid_listen_uri(value):
+    if not isinstance(value, str):
+        return False
+    if valid_at_uri(value):
+        return True
+    if value.count('#') != 1:
+        return False
+    container, listen_id = value.split('#', 1)
+    if not valid_at_uri(container) or not re.fullmatch(r'[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}', listen_id):
+        return False
+    collection = container.removeprefix('at://').split('/')[1]
+    return collection.endswith('.scrobbleBatch')
+
+
 def valid_cid(value):
     if not isinstance(value, str) or not re.fullmatch(r'b[a-z2-7]+', value):
         return False
@@ -133,6 +148,7 @@ def build_validator():
 
     checker.checks('at-did')(lambda value: not isinstance(value, str) or valid_did(value))
     checker.checks('at-record-uri')(lambda value: not isinstance(value, str) or valid_at_uri(value))
+    checker.checks('at-listen-uri')(lambda value: not isinstance(value, str) or valid_listen_uri(value))
     checker.checks('at-record-cid')(lambda value: not isinstance(value, str) or valid_cid(value))
     checker.checks('at-handle')(lambda value: not isinstance(value, str) or valid_handle(value))
 
@@ -220,6 +236,7 @@ CONTRACT_VERSION = '1.2.0'
 # The v1.1 entries are frozen in MVP.md and API.md as amended by ADR 0004 §9
 # (A3, A8, A9, A10, N1–N3); ADR 0005 B14 keeps every one of them.
 V11_STATUSES = {
+    ('GET', '/api/v1/cover-art/{releaseMbid}'): {200, 404, 422},
     ('GET', '/health/live'): {200},
     ('GET', '/health/ready'): {200, 503},
     ('GET', '/api/v1/meta'): {200, 429},
@@ -242,6 +259,8 @@ V11_STATUSES = {
 # ADR 0005 §5.7, §11.4, §12.1 and B14: the v1.2 cookie, write, account,
 # credential, link and import routes, and the JWKS document.
 V12_STATUSES = {
+    ('GET', '/api/v1/users/{did}/now-playing'): {200, 422, 429},
+    ('GET', '/api/v1/feed/now-playing'): {200, 401, 429},
     ('GET', '/oauth/jwks.json'): {200},
     ('POST', '/api/v1/auth/start'): {200, 400, 403, 413, 422, 429, 502},
     ('GET', '/oauth/callback'): {303, 403, 502},
@@ -345,7 +364,7 @@ UPLOAD_MAX_BODY_BYTES = 64 * 1024 * 1024
 # api/examples/*.json); AMENDMENTS-node.md "Package deviations" records this against node-waves.json.
 V11_CASES = 'response-cases.json'
 V12_CASES = 'v1.2/response-cases.json'
-INVENTORY_FILES = {V11_CASES, 'schema-cases.json', V12_CASES}
+INVENTORY_FILES = {V11_CASES, 'schema-cases.json', V12_CASES, 'component-cases.json'}
 LEGACY_CASES = {('GET', '/oauth/client-metadata.json', 200): 'OAuthClientMetadata'}
 LEXICON_PREFIX = 'com.example.atmusic'
 LEXICON_COLLECTIONS = {'scrobble', 'follow', 'settings', 'love'}
@@ -405,6 +424,15 @@ V11_SHAPES = {
     'NotifyAccepted': {'': (['state'], ['state'])},
     'RecordStatus': {'': (['cid', 'indexing', 'reason', 'revision', 'state', 'uri'], ['indexing', 'state', 'uri'])},
 }
+M1_OPTIONAL_SHAPES = {
+    'Scrobble': {'': ['musicbrainz']},
+    'Love': {'': ['musicbrainz']},
+    'Statistics': {
+        '.topArtists[]': ['artistMbid'],
+        '.topTracks[]': ['recordingMbid'],
+        '.topAlbums[]': ['releaseMbid', 'releaseGroupMbid'],
+    },
+}
 # The response schema of every v1.1 operation status, from the 1.1.0 document. B14 re-binds only
 # the client metadata document (static public client -> dynamic confidential client).
 V11_REBOUND = {('GET', '/oauth/client-metadata.json', 200): 'ConfidentialClientMetadata'}
@@ -429,7 +457,7 @@ def object_shapes(schema, path=''):
 
 
 def v11_compatibility(spec):
-    """Every v1.1 schema keeps every property and its required set; v1.1 routes keep their response schemas (B14)."""
+    """Keep frozen v1.1 shapes plus the optional draft B23 MusicBrainz additions."""
     schemas = spec['components']['schemas']
     for name, frozen in V11_SHAPES.items():
         require(name in schemas, f'v1.1 compatibility: schema {name} was removed')
@@ -445,6 +473,16 @@ def v11_compatibility(spec):
                 # Every v1.1 object stays closed; only the legacy client metadata admits extension fields.
                 require(schemas[name].get('additionalProperties') is (name == 'OAuthClientMetadata'),
                         f'v1.1 compatibility: {name} changed additionalProperties')
+    for name, paths in M1_OPTIONAL_SHAPES.items():
+        require(name in schemas, f'M1 MusicBrainz contract: schema {name} is missing')
+        current = object_shapes(schemas[name])
+        for path, optional in paths.items():
+            require(path in current, f'M1 MusicBrainz contract: {name}{path} is not an object')
+            properties, required = current[path]
+            missing = sorted(set(optional) - set(properties))
+            require(not missing, f'M1 MusicBrainz contract: {name}{path} lost optional fields {missing}')
+            required_now = sorted(set(optional) & set(required))
+            require(not required_now, f'M1 MusicBrainz contract: {name}{path} made optional fields required {required_now}')
     found = operations(spec)
     checked = 0
     for (method, path), statuses in V11_STATUSES.items():
@@ -772,6 +810,10 @@ def session_access(spec):
                     'session_access: only /oauth/callback is bound to the __Host-atmusic_oauth cookie')
         elif mode == 'public':
             require(key == ('GET', '/oauth/jwks.json') and operation.get('security') == [], f'session_access: {key} may not be public')
+        elif mode == 'public-owner-session':
+            require(key == ('GET', '/api/v1/users/{did}/now-playing') and operation.get('security') == []
+                    and 401 not in statuses and 403 not in statuses,
+                    f'session_access: {key} is public with optional owner-session visibility and must not require authentication')
         else:
             raise ContractError(f'session_access: {key} has unknown x-auth-mode {mode!r}')
         counts[mode] = counts.get(mode, 0) + 1
@@ -819,8 +861,8 @@ def query_bounds(spec, validator_type, checker):
         require(not bool(errors) == valid, f'query_bounds: wrong viewer acceptance {value!r}')
         count += 1
     status = {dereference(spec, p)['name']: dereference(spec, p) for p in found[('GET', '/api/v1/records/status')]['parameters']}
-    require(status['uri'].get('required') is True and status['uri']['schema'] == {'$ref': '#/components/schemas/AtUri'},
-            'query_bounds: records/status requires an AT URI')
+    require(status['uri'].get('required') is True and status['uri']['schema'] == {'$ref': '#/components/schemas/ListenUri'},
+            'query_bounds: records/status requires a ListenUri')
     body = found[('POST', '/api/v1/notify')]['requestBody']
     require(body.get('required') is True and body.get('x-maxBodyBytes') == NOTIFY_MAX_BODY_BYTES, 'query_bounds: notify body must be required and capped at 2 KiB (N1)')
     # v1.2: body caps (ADR 0005 §3.6), the Idempotency-Key syntax and the required query fields.
@@ -916,6 +958,16 @@ def _check_case(spec, validator_type, checker, validated, found, case, key):
     if 'content' not in response:
         require(case.get('body', 'missing') is None and 'example' not in case, f'response_examples: {key} must have no response body')
         return 0
+    if key[:2] == ('GET', '/api/v1/cover-art/{releaseMbid}') and key[2] == 200:
+        media_types = set(response['content'])
+        require(media_types == {'image/jpeg', 'image/png', 'image/webp'}, 'response_examples: cover-art must document all accepted binary media types')
+        names = [ref['$ref'].rsplit('/', 1)[1] for item in response['content'].values() for ref in item.get('examples', {}).values()]
+        require(set(names) == {'cover-art-jpeg', 'cover-art-png', 'cover-art-webp'}, 'response_examples: each cover-art media type needs its binary adapter fixture')
+        for name, media_type in zip(names, sorted(media_types)):
+            fixture = fixture_value(spec, name)
+            require(fixture == {'mediaType': media_type, 'base64': 'AQID'}, f'response_examples: invalid binary fixture {name}')
+            validated.add(name)
+        return 0
     media = response['content']['application/json']
     declared_example = media['examples']['fixture']['$ref'].rsplit('/', 1)[1]
     require(case.get('example') == declared_example, f'response_examples: fixture not bound to OpenAPI example for {key}')
@@ -1000,6 +1052,9 @@ def component_examples(spec, validator_type, checker, validated):
 
 def example_inventory(spec, validated, files=None):
     """Every api/examples payload (top level and v1.2/) is a declared component example, and every component example was validated."""
+    component_cases = load_json(API / 'examples/component-cases.json')
+    require(isinstance(component_cases, dict) and component_cases,
+            'example_inventory: component-cases.json must map component schemas to fixture IDs')
     declared = {}
     for name, example in spec['components']['examples'].items():
         external = example.get('externalValue', '')
@@ -1008,6 +1063,11 @@ def example_inventory(spec, validated, files=None):
                 f'example_inventory: {name} must live directly in api/examples or api/examples/v1.2')
         require(relative.startswith('v1.2/') == name.startswith('v1.2-'), f'example_inventory: {name} and its file {relative} disagree on v1.2')
         declared[relative] = name
+    for schema, fixture_id in component_cases.items():
+        example = spec['components']['examples'].get(fixture_id)
+        require(example is not None and example.get('x-schema') == schema and
+                example.get('externalValue') == f'examples/{fixture_id}.json',
+                f'example_inventory: {schema} fixture ID {fixture_id} is not bound to its matching component schema')
     if files is None:
         files = {str(p.relative_to(API / 'examples')) for p in (API / 'examples').rglob('*') if p.is_file()}
     payloads = set(files) - INVENTORY_FILES
@@ -1145,7 +1205,8 @@ def additive_lexicon(published, current, label):
 
 def lexicons(override=None, published=None):
     """All lexicons share the fixture prefix: settings (literal:self), love (tid) and an additive-only scrobble."""
-    documents = override or {path.stem: load_json(path) for path in sorted((ROOT / 'lexicons').glob('*.json'))}
+    documents = override or {path.stem: load_json(path) for path in sorted((ROOT / 'lexicons').glob('*.json'))
+                             if path.stem in LEXICON_COLLECTIONS}
     require(set(documents) == LEXICON_COLLECTIONS, f'lexicons: expected {sorted(LEXICON_COLLECTIONS)}, found {sorted(documents)}')
     mains = {}
     for name, document in documents.items():
@@ -1187,6 +1248,43 @@ def lexicons(override=None, published=None):
     for name, document in published.items():
         require(name in documents, f'lexicons: published lexicon {name} was removed')
         additive_lexicon(document, documents[name], f'lexicons/{name}.json')
+    batch_document = load_json(ROOT / 'lexicons/scrobbleBatch.json')
+    require(isinstance(batch_document, dict) and batch_document.get('lexicon') == 1 and
+            batch_document.get('id') == f'{LEXICON_PREFIX}.scrobbleBatch' and
+            set(batch_document) <= {'lexicon', 'id', 'description', 'defs', 'revision'},
+            'lexicons/scrobbleBatch.json: id must be fixture-only and unpublished')
+    batch_main = batch_document.get('defs', {}).get('main', {})
+    require(batch_main.get('type') == 'record' and batch_main.get('key') == 'tid',
+            'lexicons/scrobbleBatch.json: defs.main must be a TID-keyed record')
+    batch_record = batch_main.get('record', {})
+    require(batch_record.get('type') == 'object' and batch_record.get('required') == ['createdAt', 'listens'] and
+            set(batch_record['properties']) == {'createdAt', 'listens'},
+            'lexicons/scrobbleBatch.json: envelope must require only createdAt and listens')
+    require(batch_record['properties']['createdAt'].get('type') == 'string' and
+            batch_record['properties']['createdAt'].get('format') == 'datetime',
+            'lexicons/scrobbleBatch.json: envelope createdAt must be a datetime')
+    envelope_listens = batch_record['properties']['listens']
+    require(envelope_listens.get('type') == 'array' and envelope_listens.get('minLength') == 1 and
+            envelope_listens.get('maxLength') == 10000,
+            'lexicons/scrobbleBatch.json: listens must be bounded to 1–10,000 entries')
+    item = envelope_listens.get('items', {})
+    require(item.get('type') == 'object' and item.get('required') == ['id', 'artist', 'track', 'listenedAt', 'createdAt'] and
+            isinstance(item.get('properties'), dict),
+            'lexicons/scrobbleBatch.json: entries require id and every single-scrobble required field')
+    item_properties = item.get('properties', {})
+    expected_batch_fields = set(SCROBBLE_V1_PROPERTIES) | SCROBBLE_V12_OPTIONAL | {'id'}
+    require(set(item_properties) == expected_batch_fields,
+            'lexicons/scrobbleBatch.json: entries must preserve every single-scrobble field plus id')
+    for name in set(SCROBBLE_V1_PROPERTIES) | SCROBBLE_V12_OPTIONAL:
+        require(item_properties[name] == mains['scrobble']['record']['properties'][name],
+                f'lexicons/scrobbleBatch.json: entry field {name} must match scrobble.json')
+    require(item_properties['id'].get('type') == 'string' and item_properties['id'].get('format') == 'tid',
+            'lexicons/scrobbleBatch.json: id must be a TID')
+    template = load_json(ROOT / 'docs/verification/lexicon-publication/batch-manifest.template.json')
+    expected_receipt_nsids = [f'<prefix>.{name}' for name in ('scrobble', 'follow', 'love', 'settings', 'scrobbleBatch')]
+    require(isinstance(template.get('records'), list) and
+            [row.get('nsid') for row in template['records'] if isinstance(row, dict)] == expected_receipt_nsids,
+            'batch publication receipt template must require all five schemas, including scrobbleBatch')
     count = 0
     t = '2026-01-15T12:00:00Z'
     for main, value, valid in [
@@ -1216,7 +1314,7 @@ def lexicons(override=None, published=None):
 
 
 def _lexicon_documents():
-    return {p.stem: load_json(p) for p in (ROOT / 'lexicons').glob('*.json')}
+    return {p.stem: load_json(p) for p in (ROOT / 'lexicons').glob('*.json') if p.stem in LEXICON_COLLECTIONS}
 
 
 def compatibility_controls(spec):
@@ -1275,6 +1373,8 @@ def compatibility_controls(spec):
          "v1.1 compatibility: Statistics.topAlbums[] lost properties ['album']"),
         ('Scrobble makes albumArtist required', lambda: v11_compatibility(spec_with(lambda s: s['Scrobble']['required'].append('albumArtist'))),
          'v1.1 compatibility: Scrobble changed its required set'),
+        ('Scrobble loses MusicBrainz contract field', lambda: v11_compatibility(spec_with(lambda s: s['Scrobble']['properties'].pop('musicbrainz'))),
+         "M1 MusicBrainz contract: Scrobble lost optional fields ['musicbrainz']"),
         ('Error envelope loses requestId', lambda: v11_compatibility(spec_with(
             lambda s: (s['Error']['properties']['error']['properties'].pop('requestId'),
                        s['Error']['properties']['error']['required'].remove('requestId')))),
@@ -1405,7 +1505,7 @@ def main():
     print(f'PASS session_access: {sum(modes.values())} v1.2 routes ({", ".join(f"{n} {m}" for m, n in sorted(modes.items()))}); '
           f'{len(WRITE_ROUTES)} writes answer 202 Accepted and 503 publication_disabled; {len(REQUIRED_ERROR_CODES)} named error responses declared')
     count = query_bounds(spec, validator_type, checker)
-    print(f'PASS query_bounds: {count} limit/viewer/body/Idempotency-Key boundaries; defaults, cursor, window, scope, viewer, record URI, '
+    print(f'PASS query_bounds: {count} limit/viewer/body/Idempotency-Key boundaries; defaults, cursor, window, scope, viewer, ListenUri, '
           '2 KiB notify body, 64 KiB v1.2 bodies and the 64 MiB raw upload')
     validated = set()
     count, negative, requests = response_examples(spec, validator_type, checker, validated)
@@ -1416,14 +1516,15 @@ def main():
           f'({V11_CASES} and {V12_CASES}), {negative} rejected wrong-type responses, {requests} request, {queries} query and {components} component fixtures')
     accepted, rejected_cases = schema_cases(spec, validator_type, checker)
     print(f'PASS schema_cases: {accepted} accepted and {rejected_cases} rejected UTF-8/scalar, timestamp, identifier, notify, record-status, export, '
-          'client-metadata and v1.2 (optional scrobble fields, operations, sessions, accounts, credentials, links, imports, JWKS) cases')
+          'client-metadata and v1.2 (optional scrobble fields, MusicBrainz DTOs, statistics MBIDs, operations, sessions, accounts, credentials, links, imports, JWKS) cases')
     used, defined, pending = error_codes(spec)
     controls = error_code_controls(spec)
     print(f'PASS error_codes: the {used} codes of api/examples error envelopes are defined in packages/core/src/errors.ts or the v1.2 '
           f'vocabulary with the status each is served with ({defined} codes in errors.ts; {len(pending)} v1.2 codes pending there: '
           f'{", ".join(pending) or "none"}; {controls} mutations rejected)')
     documents, records, published = lexicons()
-    print(f'PASS lexicons: {documents} lexicons share {LEXICON_PREFIX}; settings literal:self, love tid with artist, track and createdAt '
+    print(f'PASS lexicons: {documents} published-contract lexicons share {LEXICON_PREFIX}; scrobbleBatch candidate is unpublished, '
+          f'has every scrobble field plus id and requires the five-schema receipt template; settings literal:self, love tid with artist, track and createdAt '
           f'required, scrobble requires exactly the four v1 fields with the §6.2 fields optional; {records} record cases; '
           f'{published or "no"} published copies (freeze point {"reached" if published else "not reached"})')
     shapes, statuses = v11_compatibility(spec)

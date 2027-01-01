@@ -29,7 +29,11 @@
 // - Entries whose CID equals the stored CID keep their projection row, but
 //   their record_state revision is rewritten to headRev (the Rust oracle
 //   rewrites every snapshot row to the snapshot revision), so the per-URI
-//   guard covers the verified head for them too.
+//   guard covers the verified head for them too. A scrobble or batch
+//   container is reaffirmed like a live proof of the same bytes
+//   (apply-record reaffirmRecordTarget): its projection rows' revisions,
+//   verified membership and, across a succeeded removal's cutoff, statistics
+//   move to headRev with it, so a later hint at that head is a true no-op.
 // - Sweep: rows of the DID whose URI is in `(at://did/lo, at://did/hi]`, whose
 //   key is absent from the chunk and whose revision is < headRev are deleted
 //   and recorded `absent` at headRev.
@@ -47,6 +51,10 @@
 //   chunk no longer holds them); scrobble entries project the §6.2 columns,
 //   album_artist_key and recording_msid through apply-record. `loves` has no
 //   revision column: its record_state row is the per-URI guard.
+// - ADR 0006: a `<p>.scrobbleBatch` container is one record keyed by its
+//   fragment-free URI. Its listens' rows carry it in `record_uri`; the sweep
+//   deletes every listen of a container absent at headRev (bumping
+//   stats_version) exactly like a single, never by fragment URI.
 //
 // Completion (`completeSnapshot`): if `users.generation == generation`, the
 // DID is not suppressed and its snapshot job exists, then a `headRev` below
@@ -57,14 +65,20 @@
 // snapshot with no chunks) `max_rev` and the snapshot floor rise to headRev.
 // A generation or suppression mismatch changes nothing: `superseded`.
 
+import type { Random } from '@atmusic/core/deps';
 import { toMs, toStorage } from '@atmusic/core/timestamp';
+import { lateAccept } from '../../forward/live-acceptance';
 import type { Db } from '../db';
+import { enqueueHints } from '../ingest/hints';
+import { isStale, LIVE_REHINT_DELAY_MS, readLiveEvidence } from '../ingest/live-evidence';
 import { noteIndexed } from '../status';
 import { isSuppressed, loadUser, raiseMaxRev } from './account-state';
-import { type ApplyOptions, applyRecordTarget } from './apply-record';
+import { type ApplyOptions, applyRecordTarget, reaffirmRecordTarget } from './apply-record';
 import {
+  type CollectionKind,
   collectionKind,
   guardRevision,
+  incrementCounter,
   readRecordState,
   recordUri,
   splitKey,
@@ -97,6 +111,7 @@ export interface SnapshotChunk {
   prefix: string;
   /** Now (injected clock), for indexed_at / verified_at. */
   nowNs: bigint;
+  random?: Random;
 }
 
 export interface ChunkResult {
@@ -152,7 +167,41 @@ function raiseFloors(db: Db, did: string, headRev: string): void {
  * reason unchanged). A projection row without record_state is a verified
  * present record.
  */
-function reaffirm(db: Db, c: SnapshotChunk, uri: string, collection: string, cid: string): void {
+function reaffirm(
+  db: Db,
+  c: SnapshotChunk,
+  target: { uri: string; collection: string; rkey: string; kind: CollectionKind },
+  cid: string,
+  canCandidate: boolean,
+): void {
+  const { uri, collection, rkey, kind } = target;
+  if (kind === 'scrobble' || kind === 'scrobbleBatch') {
+    // The same bytes at a newer revision: everything a live proof of them
+    // writes (projection revisions, membership, statistics), not only the
+    // per-URI revision, so a removal cutoff they cross is decided as it would
+    // be live and a later hint at this head is truly a no-op.
+    const observedEvidence = readLiveEvidence(db, uri, Number(c.nowNs / 1_000_000n));
+    // The first admission snapshot represents owned history. Jetstream evidence
+    // that happens to match it cannot grant live forwarding authority.
+    const evidence = canCandidate ? observedEvidence : null;
+    reaffirmRecordTarget(db, { did: c.did, kind, collection, rkey, uri, rev: c.headRev }, cid, {
+      receiptNs: c.receiptNs,
+      prefix: c.prefix,
+      nowNs: c.nowNs,
+      ...(c.random ? { live: { random: c.random, evidence, legacyRev: null }, liveCandidates: true } : {}),
+    });
+    if (c.random)
+      lateAccept(db, {
+        uri,
+        did: c.did,
+        collection,
+        rkey,
+        evidence,
+        nowMs: Number(c.nowNs / 1_000_000n),
+        random: c.random,
+      });
+    return;
+  }
   const verifiedAt = toStorage(c.nowNs);
   if (readRecordState(db, uri) === null) {
     writeRecordState(db, {
@@ -181,8 +230,9 @@ function storedCid(db: Db, uri: string): string | null {
   const state = readRecordState(db, uri);
   if (state !== null) return state.cid;
   const row = db.one<{ cid: string }>(
-    `SELECT cid FROM scrobbles WHERE uri = ? UNION ALL SELECT cid FROM follows WHERE uri = ?
-     UNION ALL SELECT cid FROM loves WHERE uri = ? LIMIT 1`,
+    `SELECT cid FROM scrobbles WHERE uri = ? UNION ALL SELECT cid FROM scrobbles WHERE record_uri = ?
+     UNION ALL SELECT cid FROM follows WHERE uri = ? UNION ALL SELECT cid FROM loves WHERE uri = ? LIMIT 1`,
+    uri,
     uri,
     uri,
     uri,
@@ -210,6 +260,7 @@ export function applySnapshotChunk(db: Db, c: SnapshotChunk): ChunkResult {
   raiseFloors(db, c.did, c.headRev);
 
   const o: ApplyOptions = { receiptNs: c.receiptNs, prefix: c.prefix, nowNs: c.nowNs };
+  const canCandidate = loadUser(db, c.did)?.last_snapshot_at_ms !== null;
   const res: ChunkResult = { outcome: 'applied', written: 0, unchanged: 0, deleted: 0 };
   const present = new Set<string>();
 
@@ -218,8 +269,52 @@ export function applySnapshotChunk(db: Db, c: SnapshotChunk): ChunkResult {
     const uri = recordUri(c.did, collection, rkey);
     present.add(uri);
     const kind = collectionKind(c.prefix, collection);
+    const observedEvidence = readLiveEvidence(db, uri, Number(c.nowNs / 1_000_000n));
+    const evidence = canCandidate ? observedEvidence : null;
+    if (isStale(observedEvidence, c.headRev)) {
+      const hintRev = [observedEvidence?.up_rev, observedEvidence?.del_rev]
+        .filter((rev): rev is string => rev !== null && rev !== undefined)
+        .sort()
+        .at(-1)!;
+      enqueueHints(db, [
+        {
+          did: c.did,
+          collection,
+          rkey,
+          source: 'reconcile',
+          hintRev,
+          receiptMs: Number(c.nowNs / 1_000_000n),
+          dueAt: Number(c.nowNs / 1_000_000n) + LIVE_REHINT_DELAY_MS,
+        },
+      ]);
+      incrementCounter(db, 'live_admission', 'walk_stale_skip');
+      res.unchanged++;
+      continue;
+    }
     const guard = guardRevision(db, uri);
-    if (kind === null || (guard !== null && guard >= c.headRev)) {
+    if (kind === null) {
+      res.unchanged++;
+      continue;
+    }
+    if (guard !== null && guard >= c.headRev) {
+      if (
+        canCandidate &&
+        c.random &&
+        evidence?.up_rev !== null &&
+        evidence?.up_rev !== undefined &&
+        evidence.up_rev <= c.headRev
+      )
+        lateAccept(db, {
+          uri,
+          did: c.did,
+          collection,
+          rkey,
+          evidence,
+          nowMs: Number(c.nowNs / 1_000_000n),
+          random: c.random,
+        });
+      if (evidence && c.headRev >= (evidence.up_rev ?? '') && c.headRev >= (evidence.del_rev ?? ''))
+        db.run('DELETE FROM live_record_evidence WHERE uri=? AND conflict_rev IS NULL', uri);
       res.unchanged++;
       continue;
     }
@@ -228,7 +323,19 @@ export function applySnapshotChunk(db: Db, c: SnapshotChunk): ChunkResult {
       throw new Error(`snapshot entry ${e.key} has no record body and an unknown CID`);
     }
     if (stored === e.cid) {
-      reaffirm(db, c, uri, collection, e.cid);
+      reaffirm(db, c, { uri, collection, rkey, kind }, e.cid, canCandidate);
+      if (c.random)
+        lateAccept(db, {
+          uri,
+          did: c.did,
+          collection,
+          rkey,
+          evidence,
+          nowMs: Number(c.nowNs / 1_000_000n),
+          random: c.random,
+        });
+      if (evidence && c.headRev >= (evidence.up_rev ?? '') && c.headRev >= (evidence.del_rev ?? ''))
+        db.run('DELETE FROM live_record_evidence WHERE uri=? AND conflict_rev IS NULL', uri);
       res.unchanged++;
       continue;
     }
@@ -241,7 +348,31 @@ export function applySnapshotChunk(db: Db, c: SnapshotChunk): ChunkResult {
         continue;
       }
     } else {
-      applyRecordTarget(db, { ...target, kind, collection, uri }, o);
+      applyRecordTarget(
+        db,
+        { ...target, kind, collection, uri },
+        {
+          ...o,
+          ...(c.random
+            ? {
+                live: { random: c.random, evidence, legacyRev: null },
+                liveCandidates: canCandidate,
+              }
+            : {}),
+        },
+      );
+      if (c.random)
+        lateAccept(db, {
+          uri,
+          did: c.did,
+          collection,
+          rkey,
+          evidence,
+          nowMs: Number(c.nowNs / 1_000_000n),
+          random: c.random,
+        });
+      if (evidence && c.headRev >= (evidence.up_rev ?? '') && c.headRev >= (evidence.del_rev ?? ''))
+        db.run('DELETE FROM live_record_evidence WHERE uri=? AND conflict_rev IS NULL', uri);
     }
     res.written++;
   }
@@ -253,10 +384,12 @@ export function applySnapshotChunk(db: Db, c: SnapshotChunk): ChunkResult {
   const hi = `at://${c.did}/${c.intervalHi}`;
   const candidates = db.all<{ uri: string }>(
     `SELECT uri FROM record_state WHERE did = ? AND uri > ? AND uri <= ? AND revision < ? AND state != 'absent'
-     UNION SELECT uri FROM scrobbles WHERE did = ? AND uri > ? AND uri <= ? AND revision < ?
+     UNION SELECT uri FROM scrobbles WHERE did = ? AND record_uri IS NULL AND uri > ? AND uri <= ? AND revision < ?
+     UNION SELECT record_uri AS uri FROM scrobbles WHERE did = ? AND record_uri IS NOT NULL AND record_uri > ? AND record_uri <= ? AND revision < ?
      UNION SELECT uri FROM follows WHERE actor = ? AND uri > ? AND uri <= ? AND revision < ?
      UNION SELECT uri FROM loves WHERE did = ? AND uri > ? AND uri <= ?
      ORDER BY uri`,
+    ...[c.did, lo, hi, c.headRev],
     ...[c.did, lo, hi, c.headRev],
     ...[c.did, lo, hi, c.headRev],
     ...[c.did, lo, hi, c.headRev],
@@ -269,8 +402,56 @@ export function applySnapshotChunk(db: Db, c: SnapshotChunk): ChunkResult {
     const collection = uriCollection(c.did, uri);
     const kind = collectionKind(c.prefix, collection);
     const rkey = uri.slice(`at://${c.did}/${collection}/`.length);
-    if (kind === 'scrobble' || kind === 'follow' || kind === 'love') {
-      applyRecordTarget(db, { did: c.did, kind, collection, rkey, uri, rev: c.headRev, present: null }, o);
+    const observedEvidence = readLiveEvidence(db, uri, Number(c.nowNs / 1_000_000n));
+    const evidence = canCandidate ? observedEvidence : null;
+    if (isStale(observedEvidence, c.headRev)) {
+      const hintRev = [observedEvidence?.up_rev, observedEvidence?.del_rev]
+        .filter((rev): rev is string => rev !== null && rev !== undefined)
+        .sort()
+        .at(-1)!;
+      enqueueHints(db, [
+        {
+          did: c.did,
+          collection,
+          rkey,
+          source: 'reconcile',
+          hintRev,
+          receiptMs: Number(c.nowNs / 1_000_000n),
+          dueAt: Number(c.nowNs / 1_000_000n) + LIVE_REHINT_DELAY_MS,
+        },
+      ]);
+      incrementCounter(db, 'live_admission', 'walk_stale_skip');
+      res.unchanged++;
+      continue;
+    }
+    if (kind === 'scrobble' || kind === 'scrobbleBatch' || kind === 'follow' || kind === 'love') {
+      // A batch container is swept as one record: every projected listen of
+      // it is deleted and stats_version moves (apply-record deleteProjection).
+      applyRecordTarget(
+        db,
+        { did: c.did, kind, collection, rkey, uri, rev: c.headRev, present: null },
+        {
+          ...o,
+          ...(c.random
+            ? {
+                live: { random: c.random, evidence, legacyRev: null },
+                liveCandidates: canCandidate,
+              }
+            : {}),
+        },
+      );
+      if (c.random)
+        lateAccept(db, {
+          uri,
+          did: c.did,
+          collection,
+          rkey,
+          evidence,
+          nowMs: Number(c.nowNs / 1_000_000n),
+          random: c.random,
+        });
+      if (evidence && c.headRev >= (evidence.up_rev ?? '') && c.headRev >= (evidence.del_rev ?? ''))
+        db.run('DELETE FROM live_record_evidence WHERE uri=? AND conflict_rev IS NULL', uri);
     } else {
       // A settings record (or a row of a collection no longer configured):
       // proven absent at headRev. An absent settings record of an
@@ -317,5 +498,20 @@ export function completeSnapshot(db: Db, c: CompleteSnapshotInput): CompleteResu
   );
   noteIndexed(db, c.did, c.nowNs);
   raiseFloors(db, c.did, c.headRev);
+  // A completed snapshot can add eligible repository history beyond a link's
+  // existing keyset cursor (or after it reached done). Schedule a fresh scan
+  // durably; the run revision fences any async page still in flight.
+  db.run(
+    `DELETE FROM link_backfill_items WHERE link_id IN
+       (SELECT id FROM linked_accounts WHERE did=? AND status='active' AND forward_scrobbles=1)`,
+    c.did,
+  );
+  db.run(
+    `UPDATE linked_accounts SET backfill_state='pending', backfill_cursor=NULL, backfill_total=0, backfill_done=0,
+       backfill_failures=0, backfill_next_attempt_ms=NULL, backfill_run_revision=backfill_run_revision+1,
+       backfill_discovery_cursor=NULL, backfill_discovery_done=0, backfill_last_error=NULL
+     WHERE did=? AND status='active' AND forward_scrobbles=1`,
+    c.did,
+  );
   return { outcome: 'complete', active: c.accountActive };
 }

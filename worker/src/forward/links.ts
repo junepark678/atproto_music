@@ -7,9 +7,11 @@
 //   `lastfm` / `listenbrainz`), AAD `linked/<did>/<service>`, so a ciphertext
 //   copied to another row fails to open. `key_id` records the sealing key.
 // - **One link per (DID, service)** (UNIQUE). Linking again updates the row
-//   in place — credential, remote user, status `active`, no last error — and
-//   queues its held forward rows again (a relink after a revocation resumes
-//   them). The forwarding flags are kept.
+//   in place. A same-remote relink preserves its generation and resumes held
+//   rows; a different remote rotates generation and expires the old rows.
+//   A request already in flight may have reached the old remote before the
+//   relink committed; local generation guards discard its eventual response,
+//   but cannot retract that upstream request.
 // - **Only signed-in accounts hold links** (`requireAccount`, N2-09).
 // - **Delete** journals `{kind: 'linked_account', id, did}` inside the
 //   deleting transaction, before it commits, then deletes the row; its
@@ -30,12 +32,15 @@ import { type Box, linkedAad, linkedPurpose } from '../crypto/box';
 import { constantTimeEqual } from '../crypto/constant-time';
 import { bytesToHex, hashToken } from '../crypto/tokens';
 import type { Db } from '../do/db';
+import { admissionHighWater, closeOrReconstructLinkGap, openGapAfterEligibleTransition } from './coverage';
 import { resumeHeldRows } from './forward-outbox';
 
 /** How long a Last.fm link state is valid (ADR §12.1). */
 export const LINK_STATE_TTL_MS = 600_000;
 /** `remote_user` is at most this many characters (the contract's Link.remoteUser). */
 export const MAX_REMOTE_USER_CHARS = 128;
+/** Consecutive transient forward failures before a link exposes a persistent error. */
+export const LINK_ERROR_THRESHOLD = 3;
 
 const STATE_RE = /^[0-9a-f]{64}$/;
 
@@ -55,7 +60,40 @@ function iso(ms: number): string {
 }
 
 /** The contract's Link (api/openapi.yaml v1.2). Never carries the credential. */
-export function linkDto(row: LinkedAccountRow): Link {
+export function linkDto(row: LinkedAccountRow, db: Db): Link {
+  const pullState = db.one<{ hold_reason: string | null }>(
+    'SELECT hold_reason FROM linked_pull_state WHERE link_id=? AND generation=?',
+    row.id,
+    row.generation,
+  );
+  const holdReason = pullState?.hold_reason;
+  const needsReauth = holdReason === 'session_missing' || holdReason === 'reauth_required';
+  const queue = {
+    queued:
+      db.one<{ n: number }>(
+        "SELECT count(*) AS n FROM forward_outbox WHERE link_id=? AND generation=? AND state IN ('queued','held')",
+        row.id,
+        row.generation,
+      )?.n ?? 0,
+    failed:
+      db.one<{ n: number }>(
+        "SELECT count(*) AS n FROM forward_outbox WHERE link_id=? AND generation=? AND state='failed'",
+        row.id,
+        row.generation,
+      )?.n ?? 0,
+  };
+  queue.queued +=
+    db.one<{ n: number }>(
+      "SELECT count(*) AS n FROM listenbrainz_deletes WHERE link_id=? AND generation=? AND state='queued'",
+      row.id,
+      row.generation,
+    )?.n ?? 0;
+  queue.failed +=
+    db.one<{ n: number }>(
+      "SELECT count(*) AS n FROM listenbrainz_deletes WHERE link_id=? AND generation=? AND state='failed'",
+      row.id,
+      row.generation,
+    )?.n ?? 0;
   return {
     id: row.id,
     service: row.service,
@@ -66,7 +104,26 @@ export function linkDto(row: LinkedAccountRow): Link {
     lastError: row.last_error,
     createdAt: iso(row.created_at_ms),
     updatedAt: iso(row.updated_at_ms),
-  } as Link;
+    sync: {
+      backfill: {
+        state: row.backfill_state,
+        done: row.backfill_done,
+        total: row.backfill_total,
+        ...(row.backfill_last_error === 'retry_exhausted' ? { lastError: 'retry_exhausted' as const } : {}),
+      },
+      pullEnabled: row.pull_enabled === 1,
+      ...(holdReason === null || holdReason === undefined
+        ? {}
+        : { holdReason: holdReason as NonNullable<Link['sync']>['holdReason'] }),
+      ...(holdReason === null || holdReason === undefined ? {} : { needsReauth }),
+      ...(row.last_success_ms === null ? {} : { lastSuccessAt: iso(row.last_success_ms) }),
+      ...(row.last_failure_ms === null ? {} : { lastFailureAt: iso(row.last_failure_ms) }),
+      ...(row.last_error === null ? {} : { lastError: row.last_error as Link['lastError'] }),
+      ...(row.last_pull_ms === null ? {} : { lastPulledAt: iso(row.last_pull_ms) }),
+      queued: queue.queued,
+      failed: queue.failed,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -181,29 +238,143 @@ export function saveLink(deps: LinkDeps, input: SaveLinkInput): SaveLinkResult {
       input.service,
     );
     if (existing !== null) {
+      const changedRemote = existing.remote_user !== remoteUser;
+      const reactivated = existing.status !== 'active';
+      const generation = existing.generation + (changedRemote ? 1 : 0);
+      const generationStartSeq = changedRemote ? admissionHighWater(db) : existing.generation_start_seq;
+      const wasForwardEligible = existing.status === 'active' && existing.forward_scrobbles === 1;
+      const willForwardEligible = !changedRemote && existing.forward_scrobbles === 1;
+      if (changedRemote || reactivated) db.run('DELETE FROM link_backfill_items WHERE link_id=?', existing.id);
+      if (reactivated && !changedRemote && !wasForwardEligible && willForwardEligible)
+        closeOrReconstructLinkGap(db, existing, admissionHighWater(db), now);
+      if (changedRemote)
+        db.run(
+          `UPDATE forward_outbox SET state='expired',last_error='account_changed',updated_at_ms=?
+           WHERE link_id=? AND generation=? AND state IN ('queued','held')`,
+          now,
+          existing.id,
+          existing.generation,
+        );
+      if (changedRemote)
+        db.run(
+          `UPDATE listenbrainz_deletes SET state='expired',last_error='account_changed',updated_at_ms=?
+           WHERE link_id=? AND generation=? AND state='queued'`,
+          now,
+          existing.id,
+          existing.generation,
+        );
       db.run(
         `UPDATE linked_accounts SET remote_user = ?, credential_ciphertext = ?, key_id = ?, status = 'active',
-           last_error = NULL, updated_at_ms = ? WHERE id = ?`,
+           last_error=NULL,consecutive_failures=0,
+           last_success_ms=CASE WHEN ? THEN NULL ELSE last_success_ms END,
+           last_failure_ms=CASE WHEN ? THEN NULL ELSE last_failure_ms END,
+           backfill_state=CASE WHEN ? THEN 'pending' ELSE backfill_state END,
+           backfill_cursor=CASE WHEN ? THEN NULL ELSE backfill_cursor END,
+           backfill_total=CASE WHEN ? THEN 0 ELSE backfill_total END,
+           backfill_done=CASE WHEN ? THEN 0 ELSE backfill_done END,
+           backfill_failures=CASE WHEN ? THEN 0 ELSE backfill_failures END,
+           backfill_next_attempt_ms=CASE WHEN ? THEN NULL ELSE backfill_next_attempt_ms END,
+           backfill_run_revision=backfill_run_revision+CASE WHEN ? THEN 1 ELSE 0 END,
+           backfill_discovery_cursor=CASE WHEN ? THEN NULL ELSE backfill_discovery_cursor END,
+           backfill_discovery_done=CASE WHEN ? THEN 0 ELSE backfill_discovery_done END,
+           backfill_last_error=CASE WHEN ? THEN NULL ELSE backfill_last_error END,
+           pull_watermark_ms=CASE WHEN ? THEN ? ELSE pull_watermark_ms END,
+           sync_remote_user=CASE WHEN ? THEN ? ELSE sync_remote_user END,
+           generation=?,generation_start_seq=?,updated_at_ms=? WHERE id=?`,
         remoteUser,
         toBlob(sealed),
         box.currentKeyId,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        changedRemote ? 1 : 0,
+        now,
+        changedRemote ? 1 : 0,
+        remoteUser,
+        generation,
+        generationStartSeq,
         now,
         existing.id,
       );
-      const resumed = resumeHeldRows(db, existing.id, now);
+      if (reactivated && !changedRemote)
+        db.run(
+          `UPDATE linked_accounts SET backfill_state='pending',backfill_cursor=NULL,backfill_total=0,backfill_done=0,
+             backfill_failures=0,backfill_next_attempt_ms=NULL,backfill_run_revision=backfill_run_revision+1,
+             backfill_discovery_cursor=NULL,backfill_discovery_done=0,backfill_last_error=NULL WHERE id=?`,
+          existing.id,
+        );
+      if (changedRemote)
+        db.run('DELETE FROM linked_pull_items WHERE link_id=? AND generation=?', existing.id, existing.generation);
+      db.run(
+        `INSERT OR IGNORE INTO linked_pull_state(link_id,generation,source_service,source_account,listen_watermark_ms,
+          listen_floor_at_ms,love_floor_at_ms,love_boundary_ms,poll_next_at_ms,updated_at_ms)
+         VALUES(?,?,?,?,?,?,?,?,?,?)`,
+        existing.id,
+        generation,
+        input.service,
+        remoteUser,
+        now,
+        now,
+        now,
+        now,
+        now,
+        now,
+      );
+      if (changedRemote)
+        db.run('DELETE FROM forward_love_lanes WHERE link_id=? AND generation=?', existing.id, existing.generation);
+      db.run(
+        `UPDATE linked_pull_state SET hold_reason=NULL,retry_at_ms=NULL,failures=0,listen_round_saturated=0,
+          listen_round_upper_ms=NULL,listen_round_floor_ms=NULL,listen_round_page=NULL,page_cursor=NULL,
+          poll_next_at_ms=?,updated_at_ms=?
+         WHERE link_id=? AND generation=?`,
+        now,
+        now,
+        existing.id,
+        generation,
+      );
+      const resumed = resumeHeldRows(db, existing.id, now, generation);
       return { link: getLinkById(db, existing.id) as LinkedAccountRow, created: false, resumed };
     }
     const id = newCredentialId(deps.random);
+    const generationStartSeq = admissionHighWater(db);
     db.run(
       `INSERT INTO linked_accounts(id, did, service, remote_user, credential_ciphertext, key_id, forward_scrobbles,
-         forward_now_playing, status, last_error, created_at_ms, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, 1, 1, 'active', NULL, ?, ?)`,
+         forward_now_playing, status, last_error, generation, generation_start_seq, created_at_ms, updated_at_ms,
+         backfill_state, pull_enabled, pull_watermark_ms, sync_remote_user)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 1, 'active', NULL, 1, ?, ?, ?, 'pending', 1, ?, ?)`,
       id,
       input.did,
       input.service,
       remoteUser,
       toBlob(sealed),
       box.currentKeyId,
+      generationStartSeq,
+      now,
+      now,
+      now,
+      remoteUser,
+    );
+    db.run(
+      `INSERT INTO linked_pull_state(link_id,generation,source_service,source_account,listen_watermark_ms,
+        listen_floor_at_ms,love_floor_at_ms,love_boundary_ms,poll_next_at_ms,updated_at_ms)
+       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      id,
+      1,
+      input.service,
+      remoteUser,
+      now,
+      now,
+      now,
+      now,
       now,
       now,
     );
@@ -223,6 +394,7 @@ export function openLinkCredential(box: Box, row: LinkedAccountRow): string {
 export interface LinkPatch {
   forwardScrobbles?: boolean;
   forwardNowPlaying?: boolean;
+  pullEnabled?: boolean;
 }
 
 /** Sets the forwarding flags of the DID's link `id`; null when it is not theirs. */
@@ -238,13 +410,58 @@ export function patchLink(
     if (row === null) return null;
     const scrobbles = patch.forwardScrobbles ?? row.forward_scrobbles === 1;
     const nowPlaying = patch.forwardNowPlaying ?? row.forward_now_playing === 1;
+    const pullEnabled = patch.pullEnabled ?? row.pull_enabled === 1;
+    const resumePull = row.pull_enabled === 0 && pullEnabled;
+    const wasForwardEligible = row.status === 'active' && row.forward_scrobbles === 1;
+    const willForwardEligible = row.status === 'active' && scrobbles;
+    const enableScrobbles = !wasForwardEligible && willForwardEligible;
+    const disableScrobbles = wasForwardEligible && !willForwardEligible;
+    const now = deps.clock.nowMs();
+    if (enableScrobbles) db.run('DELETE FROM link_backfill_items WHERE link_id=?', row.id);
+    if (disableScrobbles) {
+      openGapAfterEligibleTransition(db, row, 'disabled', now);
+    }
+    if (enableScrobbles) closeOrReconstructLinkGap(db, row, admissionHighWater(db), now);
     db.run(
-      'UPDATE linked_accounts SET forward_scrobbles = ?, forward_now_playing = ?, updated_at_ms = ? WHERE id = ?',
+      `UPDATE linked_accounts SET forward_scrobbles = ?, forward_now_playing = ?, pull_enabled = ?,
+       backfill_state=CASE WHEN ? THEN 'pending' ELSE backfill_state END,
+       backfill_cursor=CASE WHEN ? THEN NULL ELSE backfill_cursor END,
+       backfill_total=CASE WHEN ? THEN 0 ELSE backfill_total END,
+       backfill_done=CASE WHEN ? THEN 0 ELSE backfill_done END,
+       backfill_failures=CASE WHEN ? THEN 0 ELSE backfill_failures END,
+       backfill_next_attempt_ms=CASE WHEN ? THEN NULL ELSE backfill_next_attempt_ms END,
+       backfill_run_revision=backfill_run_revision+CASE WHEN ? THEN 1 ELSE 0 END,
+       backfill_discovery_cursor=CASE WHEN ? THEN NULL ELSE backfill_discovery_cursor END,
+       backfill_discovery_done=CASE WHEN ? THEN 0 ELSE backfill_discovery_done END,
+       backfill_last_error=CASE WHEN ? THEN NULL ELSE backfill_last_error END,
+       updated_at_ms = ? WHERE id = ?`,
       scrobbles ? 1 : 0,
       nowPlaying ? 1 : 0,
-      deps.clock.nowMs(),
+      pullEnabled ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      enableScrobbles ? 1 : 0,
+      now,
       id,
     );
+    if (resumePull)
+      db.run(
+        `UPDATE linked_pull_state SET poll_next_at_ms=?,hold_reason=NULL,retry_at_ms=NULL,failures=0,
+          listen_round_saturated=0,listen_round_upper_ms=NULL,listen_round_floor_ms=NULL,listen_round_page=NULL,
+          page_cursor=NULL,updated_at_ms=?
+         WHERE link_id=? AND generation=?`,
+        deps.clock.nowMs(),
+        deps.clock.nowMs(),
+        id,
+        row.generation,
+      );
     return getLinkById(db, id);
   });
 }
@@ -260,6 +477,13 @@ export function deleteLink(deps: { db: Db; revocations: Revocations }, did: stri
     if (row === null) return false;
     // A journal failure throws here and rolls the transaction back: nothing is deleted.
     deps.revocations.record({ kind: 'linked_account', id: row.id, did: row.did });
+    db.run('DELETE FROM forward_love_recording_targets WHERE link_id=?', row.id);
+    db.run(
+      `DELETE FROM forward_unlove_lookup_progress WHERE unlove_rowid IN (
+        SELECT rowid FROM forward_outbox WHERE link_id=? AND kind='unlove'
+      )`,
+      row.id,
+    );
     db.run('DELETE FROM forward_outbox WHERE link_id = ?', row.id);
     db.run('DELETE FROM linked_accounts WHERE id = ?', row.id);
     return true;
@@ -276,29 +500,77 @@ export function deleteLink(deps: { db: Db; revocations: Revocations }, did: stri
  */
 export function revokeLink(
   db: Db,
-  link: Pick<LinkedAccountRow, 'id' | 'credential_ciphertext'>,
+  link: Pick<LinkedAccountRow, 'id' | 'generation' | 'credential_ciphertext'>,
   error: string,
   now: number,
 ): boolean {
+  const safeError = /^[a-z0-9_]{1,64}$/.test(error) ? error : 'credential_revoked';
+  return db.tx(() => {
+    const current = db.one<{ status: string; forward_scrobbles: number; generation_start_seq: number }>(
+      'SELECT status,forward_scrobbles,generation_start_seq FROM linked_accounts WHERE id=? AND generation=?',
+      link.id,
+      link.generation,
+    );
+    const wasForwardEligible = current?.status === 'active' && current.forward_scrobbles === 1;
+    const revoked =
+      db.run(
+        `UPDATE linked_accounts SET status='revoked',last_error=?,last_failure_ms=?,
+         consecutive_failures=consecutive_failures+1,updated_at_ms=?
+       WHERE id = ? AND generation = ? AND status = 'active' AND credential_ciphertext = ?`,
+        safeError,
+        now,
+        now,
+        link.id,
+        link.generation,
+        toBlob(blobBytes(link.credential_ciphertext)),
+      ).rowsWritten === 1;
+    if (revoked && wasForwardEligible && current !== null)
+      openGapAfterEligibleTransition(
+        db,
+        { ...link, generation_start_seq: current.generation_start_seq },
+        'revoked',
+        now,
+      );
+    return revoked;
+  });
+}
+
+/** Records a generation-scoped failure; transient errors surface after three consecutive failures. */
+export function noteLinkError(
+  db: Db,
+  link: Pick<LinkedAccountRow, 'id' | 'generation'>,
+  error: string,
+  now: number,
+  immediate = false,
+): boolean {
+  const safeError = /^[a-z0-9_]{1,64}$/.test(error) ? error : 'upstream_error';
   return (
     db.run(
-      `UPDATE linked_accounts SET status = 'revoked', last_error = ?, updated_at_ms = ?
-       WHERE id = ? AND status = 'active' AND credential_ciphertext = ?`,
-      error,
+      `UPDATE linked_accounts SET
+         last_error=CASE WHEN ? OR consecutive_failures+1>=? THEN ? ELSE last_error END,
+         last_failure_ms=?,consecutive_failures=consecutive_failures+1,updated_at_ms=?
+       WHERE id=? AND generation=? AND status='active'`,
+      immediate ? 1 : 0,
+      LINK_ERROR_THRESHOLD,
+      safeError,
+      now,
       now,
       link.id,
-      toBlob(blobBytes(link.credential_ciphertext)),
+      link.generation,
     ).rowsWritten === 1
   );
 }
 
-/** Records a non-revoking problem on an active link (`error` is a Link.lastError slug). */
-export function noteLinkError(db: Db, linkId: string, error: string | null, now: number): void {
-  db.run(
-    `UPDATE linked_accounts SET last_error = ?, updated_at_ms = ? WHERE id = ? AND last_error IS NOT ?`,
-    error,
-    now,
-    linkId,
-    error,
+/** Records a successful response and clears the consecutive failure state for this generation. */
+export function noteLinkSuccess(db: Db, link: Pick<LinkedAccountRow, 'id' | 'generation'>, now: number): boolean {
+  return (
+    db.run(
+      `UPDATE linked_accounts SET last_error=NULL,last_success_ms=?,consecutive_failures=0,updated_at_ms=?
+       WHERE id=? AND generation=? AND status='active'`,
+      now,
+      now,
+      link.id,
+      link.generation,
+    ).rowsWritten === 1
   );
 }

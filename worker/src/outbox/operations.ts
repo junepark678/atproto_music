@@ -18,6 +18,13 @@
 // - States: queued → running → succeeded | failed; `blocked` while the DID's
 //   OAuth session needs a new sign-in (attempts unchanged); `cancelled` for a
 //   create that was never sent and was withdrawn (library.removeScrobble).
+// - Send certainty (`send_state`): every row current code inserts carries the
+//   explicit `unsent` receipt; the first attempt makes it `unknown` before
+//   anything is sent, and nothing sets it back (no reauth, unblock, budget
+//   deferral or attempt refund; no absence read or elapsed time). Only an
+//   explicitly unsent row (`explicitlyUnsent`) may be cancelled locally or
+//   rebatched; any other create is reconciled and written at its original
+//   rkey, where createRecord is idempotent against a late commit.
 // - Predecessors (`operation_deps`): an operation runs only once every
 //   predecessor is settled (succeeded, failed or cancelled). A delete waits
 //   for the create of the same URI; follow, love and settings intents of one
@@ -31,11 +38,19 @@ import { canonicalDigest } from '@atmusic/core/canonical';
 import type { Random } from '@atmusic/core/deps';
 import { loveCollection } from '@atmusic/core/love';
 import { collectionsFor } from '@atmusic/core/namespace';
+import { scrobbleBatchCollection } from '@atmusic/core/scrobble-batch';
 import { fromMs, toDto } from '@atmusic/core/timestamp';
 import { MAX_ATTEMPTS } from '@atmusic/core/write-policy';
 import type { OperationKind, OperationRow, OperationState, Origin } from '../app/rows';
 import type { Db } from '../do/db';
 import { bumpStatsVersion } from '../do/write/account-state';
+import { bumpLoveApiIntentEpoch } from '../forward/love-api-recipients';
+import { indexLoveOperationTarget } from '../forward/love-recording-targets';
+import { releaseForwardAdmission } from '../forward/projection';
+import { deleteQueuedForwardIdentity } from './forward-key';
+import { explicitlyUnsent, explicitlyUnsentSql, isUnsent } from './operation-certainty';
+
+export { explicitlyUnsent, explicitlyUnsentSql, isUnsent } from './operation-certainty';
 
 export { MAX_ATTEMPTS };
 
@@ -62,13 +77,14 @@ export const UNSETTLED_SQL = `('queued','running','blocked')`;
 /** The four collections the outbox writes. */
 export interface OutboxCollections {
   scrobble: string;
+  scrobbleBatch: string;
   follow: string;
   settings: string;
   love: string;
 }
 
 export function outboxCollections(prefix: string): OutboxCollections {
-  return { ...collectionsFor(prefix), love: loveCollection(prefix) };
+  return { ...collectionsFor(prefix), scrobbleBatch: scrobbleBatchCollection(prefix), love: loveCollection(prefix) };
 }
 
 /** A UUIDv4 from the injected randomness (OpenAPI `OperationId`: `^[A-Za-z0-9_-]{1,64}$`). */
@@ -169,8 +185,11 @@ export function insertOperation(db: Db, op: NewOperation, now: number): Operatio
     const prepared = op.prepared ?? null;
     db.run(
       `INSERT INTO operations(id, did, kind, origin, priority, collection, rkey, record_json, digest, swap_cid,
-         state, attempts, due_at, idempotency_key, request_hash, import_job_id, created_at_ms, updated_at_ms, follow_proof_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+         state, attempts, due_at, idempotency_key, request_hash, import_job_id, created_at_ms, updated_at_ms, follow_proof_json, send_state,
+         removal_fence_rev)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'unsent',
+         CASE WHEN ? = 'scrobble.delete' AND ? IS NOT NULL
+           THEN (SELECT revision FROM record_state WHERE uri = 'at://' || ? || '/' || ? || '/' || ?) END)`,
       op.id,
       op.did,
       op.kind,
@@ -189,7 +208,25 @@ export function insertOperation(db: Db, op: NewOperation, now: number): Operatio
       now,
       now,
       op.followProofJson ?? null,
+      op.kind,
+      op.rkey,
+      op.did,
+      op.collection,
+      op.rkey,
     );
+    if (op.kind === 'love.put' && prepared !== null) {
+      const row = db.one<{ rowid: number; created_at_ms: number }>(
+        'SELECT rowid,created_at_ms FROM operations WHERE id=?',
+        op.id,
+      );
+      if (row !== null)
+        indexLoveOperationTarget(db, {
+          rowid: row.rowid,
+          did: op.did,
+          createdAtMs: row.created_at_ms,
+          recordJson: JSON.stringify(prepared.record),
+        });
+    }
     for (const pred of new Set(op.predecessors ?? [])) {
       if (pred === op.id) continue;
       db.run('INSERT OR IGNORE INTO operation_deps(op_id, pred_id) VALUES (?, ?)', op.id, pred);
@@ -208,6 +245,24 @@ export function predecessorRows(db: Db, id: string): OperationRow[] {
     `SELECT p.* FROM operation_deps d JOIN operations p ON p.id = d.pred_id WHERE d.op_id = ? ORDER BY p.rowid`,
     id,
   );
+}
+
+/**
+ * Whether an operation (bound twice) has a predecessor or a successor. The
+ * `op_id` branch uses the primary key and the `pred_id` branch uses
+ * operation_deps_pred (migration 58); without that index the OR scanned every
+ * dependency row.
+ */
+export const HAS_DEPENDENCY_SQL = 'SELECT 1 FROM operation_deps WHERE op_id = ? OR pred_id = ? LIMIT 1';
+
+export function hasDependency(db: Db, id: string): boolean {
+  return db.one(HAS_DEPENDENCY_SQL, id, id) !== null;
+}
+
+/** `hasDependency` negated, as SQL over the operations alias `o`. */
+export function noDependencySql(o = 'o'): string {
+  if (!/^[a-z_]+$/.test(o)) throw new RangeError('invalid alias');
+  return `NOT EXISTS (SELECT 1 FROM operation_deps dep WHERE dep.op_id = ${o}.id OR dep.pred_id = ${o}.id)`;
 }
 
 /** Unsettled operations of `did` at one record key (a delete waits for them). */
@@ -266,9 +321,10 @@ export function beginAttempts(db: Db, ids: readonly string[], now: number): Oper
     for (const part of chunks(ids)) {
       const marks = part.map(() => '?').join(',');
       const rows = db.all<OperationRow>(
-        `UPDATE operations SET state = 'running', attempts = attempts + 1, updated_at_ms = ?
+        `UPDATE operations SET state = 'running', attempts = attempts + 1, send_started_at_ms = coalesce(send_started_at_ms, ?), send_state = 'unknown', updated_at_ms = ?
          WHERE id IN (${marks}) AND state IN ('queued','running') AND attempts < ${MAX_ATTEMPTS}
          RETURNING *`,
+        now,
         now,
         ...part,
       );
@@ -334,21 +390,33 @@ export function unblockOperations(db: Db, did: string, now: number): number {
   ).rowsWritten;
 }
 
-/** An unsent operation: queued or blocked, never attempted. */
-export function isUnsent(op: Pick<OperationRow, 'state' | 'attempts'>): boolean {
-  return (op.state === 'queued' || op.state === 'blocked') && op.attempts === 0;
+/**
+ * An import single whose send may have reached the PDS (a migrated row, or
+ * one attempted before): it is read at its original rkey before any write and
+ * is never rebatched or sent in an applyWrites batch; an absent key is then
+ * created at that same rkey (scrobble-ops), which a late commit cannot duplicate.
+ */
+export function legacyImportNeedsReconcile(db: Db, op: OperationRow): boolean {
+  return (
+    op.origin === 'import' &&
+    op.import_job_id !== null &&
+    !explicitlyUnsent(op) &&
+    db.one("SELECT 1 FROM import_items WHERE operation_id = ? AND state = 'queued' LIMIT 1", op.id) !== null
+  );
 }
 
 /**
- * Withdraws an operation that was never sent: `cancelled`, its listen keys
- * deleted (so a deliberate re-scrobble is accepted again) and its unsent
- * forward rows deleted. Returns false (changing nothing) when it was sent.
+ * Withdraws an operation that was explicitly never sent: `cancelled`, its
+ * listen keys deleted (so a deliberate re-scrobble is accepted again) and its
+ * unsent forward rows deleted. Returns false (changing nothing) when it was
+ * sent or its send state is unknown: the caller reconciles and chains a delete.
  */
 export function cancelUnsent(db: Db, id: string, now: number): boolean {
   return db.tx(() => {
     const op = loadOperation(db, id);
     if (op === null || !isUnsent(op)) return false;
     db.run(`UPDATE operations SET state = 'cancelled', updated_at_ms = ? WHERE id = ?`, now, id);
+    if (op.kind === 'love.put' && op.origin !== 'import') bumpLoveApiIntentEpoch(db, op.did);
     if (op.kind === 'scrobble.delete') bumpStatsVersion(db, op.did);
     const keys = db.all<{ dedupe_key: string }>(
       'SELECT dedupe_key FROM listen_keys WHERE did = ? AND operation_id = ?',
@@ -356,29 +424,25 @@ export function cancelUnsent(db: Db, id: string, now: number): boolean {
       id,
     );
     for (const { dedupe_key } of keys) {
-      db.run(
-        `DELETE FROM forward_outbox WHERE did = ? AND kind = 'scrobble' AND dedupe_key = ? AND state IN ('queued','held')`,
-        op.did,
-        dedupe_key,
-      );
+      deleteQueuedForwardIdentity(db, op.did, ['scrobble'], dedupe_key);
     }
     // A love or unlove forward is keyed by the operation id (ADR §12.2).
-    db.run(
-      `DELETE FROM forward_outbox WHERE did = ? AND kind IN ('love','unlove') AND dedupe_key = ? AND state IN ('queued','held')`,
-      op.did,
-      id,
-    );
+    deleteQueuedForwardIdentity(db, op.did, ['love', 'unlove'], id);
     db.run('DELETE FROM listen_keys WHERE did = ? AND operation_id = ?', op.did, id);
+    for (const { dedupe_key } of keys) releaseForwardAdmission(db, op.did, dedupe_key);
+    if (op.kind === 'love.put' && op.rkey !== null)
+      releaseForwardAdmission(db, op.did, `love-uri:${op.did}:${op.collection}:${op.rkey}`);
     return true;
   });
 }
 
-/** Account disconnect (ADR §5.7): every never-sent operation of `did` is cancelled. Returns the ids. */
+/** Account disconnect (ADR §5.7): every explicitly never-sent operation of `did` is cancelled. Returns the ids. */
 export function cancelUnsentForDid(db: Db, did: string, now: number): string[] {
   return db.tx(() => {
     const ids = db
       .all<{ id: string }>(
-        `SELECT id FROM operations WHERE did = ? AND state IN ('queued','blocked') AND attempts = 0 ORDER BY rowid`,
+        `SELECT id FROM operations o WHERE o.did = ? AND o.state IN ('queued','blocked') AND ${explicitlyUnsentSql('o')}
+         ORDER BY o.rowid`,
         did,
       )
       .map((r) => r.id);

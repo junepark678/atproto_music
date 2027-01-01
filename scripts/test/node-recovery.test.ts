@@ -588,7 +588,10 @@ it('federation_process_recovery: second-PDS create/update/delete survive SIGKILL
     };
     for (const page of [feed, history]) {
       expect(page.body.items).toHaveLength(1);
-      expect(page.body.items[0]).toEqual(expectedDto);
+      // /api/v1 scrobbles carry the actor's verified handle (null until verified).
+      const { handle, ...dto } = page.body.items[0] as Record<string, unknown>;
+      expect(handle === null || handle === 'bob.test').toBe(true);
+      expect(dto).toEqual(expectedDto);
       expect(page.body.nextCursor).toBeNull();
     }
     expect(stats.body.totalScrobbles).toBe(1);
@@ -958,6 +961,7 @@ it('packaged_recovery: SIGKILL after create and delete commits reconciles durabl
       swap_cid: remote[0]!.cid,
     });
     expect((await w.repo.list(SCROBBLE)).map((r) => r.value)).toMatchObject([{ track: 'Hunter' }]);
+    const deletedHead = { ...w.repo.head };
     expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
     await deleting;
     await w.start();
@@ -1026,7 +1030,10 @@ it('packaged_recovery: SIGKILL after create and delete commits reconciles durabl
     expect(after.body.operation.id).toBe(id);
     expect((await w.inspect()).operations).toHaveLength(4);
     expect(w.pds.calls.count({ nsid: 'com.atproto.repo.createRecord', status: 200 })).toBe(3);
-    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.deleteRecord', status: 200 })).toBe(1);
+    // Reconciliation may observe absence or make an idempotent no-op; neither
+    // may commit another repository version after the original deletion.
+    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.deleteRecord', status: 200 })).toBeGreaterThanOrEqual(1);
+    expect(w.repo.head).toEqual(deletedHead);
     // The hide is asserted only after the PDS delete succeeded and before the signed absence proof applied.
     expect(await w.stop('SIGTERM')).toEqual({ code: 0, signal: null });
   } finally {

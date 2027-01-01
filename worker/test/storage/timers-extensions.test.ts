@@ -176,7 +176,7 @@ function extension(
   return { name, timers };
 }
 
-it("TIMER_NAMES is the seven core names, EXTENSION_TIMER_NAMES the six extension names, and nextDue for one lane ignores the other lane's due rows", async () => {
+it("TIMER_NAMES is the eight core names, EXTENSION_TIMER_NAMES the ten extension names, and nextDue for one lane ignores the other lane's due rows", async () => {
   expect([...TIMER_NAMES]).toEqual([
     'drain',
     'snapshot',
@@ -185,14 +185,19 @@ it("TIMER_NAMES is the seven core names, EXTENSION_TIMER_NAMES the six extension
     'identity-sweep',
     'discovery',
     'gc',
+    'owner-resnapshot',
   ]);
   expect([...EXTENSION_TIMER_NAMES]).toEqual([
     'outbox',
     'forward',
+    'linked-pull',
+    'link-backfill',
     'import',
     'oauth-keepalive',
     'expiry-sweep',
     'backup',
+    'musicbrainz',
+    'cover-art',
   ]);
   expect(CORE_LANE.names).toBe(TIMER_NAMES);
   expect(EXTENSION_LANE.names).toBe(EXTENSION_TIMER_NAMES);
@@ -253,13 +258,18 @@ it('runDue with a names subset claims only those timers, and two lanes over two 
     expect(calls).toEqual(['drain', 'gc', 'forward']);
     expect(timerRows(db).map((r) => r.name)).toEqual([
       'backup',
+      'cover-art',
       'discovery',
       'expiry-sweep',
       'identity-sweep',
       'import',
       'jetstream-watchdog',
+      'link-backfill',
+      'linked-pull',
+      'musicbrainz',
       'oauth-keepalive',
       'outbox',
+      'owner-resnapshot',
       'snapshot',
       'status-sweep',
     ]);
@@ -268,8 +278,25 @@ it('runDue with a names subset claims only those timers, and two lanes over two 
     // The default lane is the core lane: no extension timer runs.
     calls.length = 0;
     const coreRun = await runDue(storage, db, NOW, handlers, UNLIMITED);
-    expect(coreRun.ran).toEqual(['snapshot', 'jetstream-watchdog', 'status-sweep', 'identity-sweep', 'discovery']);
-    expect(timerRows(db).map((r) => r.name)).toEqual(['backup', 'expiry-sweep', 'import', 'oauth-keepalive', 'outbox']);
+    expect(coreRun.ran).toEqual([
+      'snapshot',
+      'jetstream-watchdog',
+      'status-sweep',
+      'identity-sweep',
+      'discovery',
+      'owner-resnapshot',
+    ]);
+    expect(timerRows(db).map((r) => r.name)).toEqual([
+      'backup',
+      'cover-art',
+      'expiry-sweep',
+      'import',
+      'link-backfill',
+      'linked-pull',
+      'musicbrainz',
+      'oauth-keepalive',
+      'outbox',
+    ]);
 
     // Two lanes over two storage objects run at the same time.
     const coreAlarm = recordingAlarms();
@@ -281,7 +308,17 @@ it('runDue with a names subset claims only those timers, and two lanes over two 
     await settle();
     expect(calls).toEqual(['snapshot']);
     const extRun = await runDue(extAlarm.storage, db, NOW, extensionHandlers(calls), UNLIMITED, EXTENSION_LANE);
-    expect(extRun.ran).toEqual(['outbox', 'import', 'oauth-keepalive', 'expiry-sweep', 'backup']);
+    expect(extRun.ran).toEqual([
+      'outbox',
+      'linked-pull',
+      'link-backfill',
+      'import',
+      'oauth-keepalive',
+      'expiry-sweep',
+      'backup',
+      'musicbrainz',
+      'cover-art',
+    ]);
     expect(extRun.recovered).toEqual([]);
     // The core claim is untouched by the extension run.
     expect(timerRows(db)).toEqual([{ name: '~running:snapshot', due_at: NOW - MINUTE }]);
@@ -349,7 +386,7 @@ it('a core runDue started while outbox is claimed leaves ~running:outbox untouch
   });
 });
 
-it('extension handlers run on the extension lane in the order outbox, forward, import, oauth-keepalive, expiry-sweep, backup', async () => {
+it('extension handlers run on the extension lane in the order outbox, forward, linked-pull, link-backfill, import, oauth-keepalive, expiry-sweep, backup', async () => {
   await withIndex(async (db) => {
     const calls: string[] = [];
     const record = (name: string) => async () => {
@@ -360,7 +397,11 @@ it('extension handlers run on the extension lane in the order outbox, forward, i
     const b = extension('b', {
       'expiry-sweep': record('expiry-sweep'),
       forward: record('forward'),
+      'linked-pull': record('linked-pull'),
+      'link-backfill': record('link-backfill'),
       'oauth-keepalive': record('oauth-keepalive'),
+      musicbrainz: record('musicbrainz'),
+      'cover-art': record('cover-art'),
     });
     const k = coreKit(db, [a, b]);
     expect(k.core.extensionLane.names).toEqual([...EXTENSION_TIMER_NAMES]);

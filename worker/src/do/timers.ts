@@ -65,6 +65,7 @@ export const TIMER_NAMES = [
   'identity-sweep',
   'discovery',
   'gc',
+  'owner-resnapshot',
 ] as const;
 
 export type TimerName = (typeof TIMER_NAMES)[number];
@@ -77,10 +78,14 @@ export type TimerName = (typeof TIMER_NAMES)[number];
 export const EXTENSION_TIMER_NAMES = [
   'outbox',
   'forward',
+  'linked-pull',
+  'link-backfill',
   'import',
   'oauth-keepalive',
   'expiry-sweep',
   'backup',
+  'musicbrainz',
+  'cover-art',
 ] as const;
 
 export type ExtensionTimerName = (typeof EXTENSION_TIMER_NAMES)[number];
