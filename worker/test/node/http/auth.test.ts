@@ -34,7 +34,7 @@ import { createAppPassword, revokeAppPassword } from '../../../src/credentials/a
 import { createLastfmApp } from '../../../src/credentials/lastfm-apps';
 import { createAuthorizedToken, createSession } from '../../../src/credentials/lastfm-auth';
 import { createLbToken } from '../../../src/credentials/lb-tokens';
-import { createBox } from '../../../src/crypto/box';
+import { createBox, oauthStateAad } from '../../../src/crypto/box';
 import { hashTokenHex } from '../../../src/crypto/tokens';
 import type { Db } from '../../../src/do/db';
 import { authFeature } from '../../../src/http/auth';
@@ -399,9 +399,22 @@ describe('the auth routes', () => {
     expect(ok.headers.get('location')).toBeNull();
     expect(ok.cookies).toHaveLength(1);
     expect(ok.cookies[0]).toMatch(BINDING_SET);
-    expect(JSON.stringify({ body: ok.body, headers: [...ok.headers], cookies: ok.cookies })).not.toMatch(
-      /verifier|dpopJwk|"d"\s*:/i,
-    );
+    // The secrets this sign-in stored appear nowhere in the answer: body, URL, headers or cookies.
+    const stored = w.db.one<{ key_hash: ArrayBuffer; ciphertext: ArrayBuffer }>(
+      'SELECT key_hash, ciphertext FROM oauth_states',
+    )!;
+    const state = JSON.parse(
+      createBox(w.secrets.encryptionKeys, seededRandom(1)).openText(
+        'oauth-state',
+        new Uint8Array(stored.ciphertext),
+        oauthStateAad(Buffer.from(stored.key_hash).toString('hex')),
+      ),
+    ) as { verifier: string; dpopJwk: { d: string } };
+    const answer = decodeURIComponent(JSON.stringify([ok.body, [...ok.headers], ok.cookies]));
+    for (const secret of [state.verifier, state.dpopJwk.d]) {
+      expect(secret.length).toBeGreaterThanOrEqual(43);
+      expect(answer).not.toContain(secret);
+    }
     const url = new URL((ok.body as { authorizeUrl: string }).authorizeUrl);
     expect(`${url.origin}${url.pathname}`).toBe('https://as.test/oauth/authorize');
     expect(url.searchParams.get('client_id')).toBe(`${TEST_PUBLIC_ORIGIN}/oauth/client-metadata.json`);
@@ -805,7 +818,8 @@ describe('the auth routes', () => {
     expect((await withoutEndpoint.sessionGet(oldCookie)).status).toBe(401);
     expect(withoutEndpoint.count('web_sessions')).toBe(0);
     expect(withoutEndpoint.count('oauth_sessions')).toBe(0);
-    expect(withoutEndpoint.as.calls.entries.slice(before).filter((call) => call.path === '/oauth/revoke')).toEqual([]);
+    // No request of any kind that could revoke: the server was sent nothing but reads, whatever the path.
+    expect(withoutEndpoint.as.calls.entries.slice(before).filter((call) => call.method !== 'GET')).toEqual([]);
   });
 
   it('GET /oauth/client-metadata.json and /oauth/jwks.json answer with Cache-Control max-age=300 and no Set-Cookie', async () => {
