@@ -376,6 +376,7 @@ export interface FakeOAuthAsOptions {
   /** How the AS fetches client metadata and JWKS: the router transport. Settable later with `connect`. */
   fetch?: (req: Request) => Promise<Response>;
   accessTokenTtlSec?: number;
+  authorizationCodeTtlMs?: number;
   nonceRotationMs?: number;
   clientMetadataTtlMs?: number;
   /** Metadata members to override; `null` removes a member (e.g. `{pushed_authorization_request_endpoint: null}`). */
@@ -541,6 +542,7 @@ export class FakeOAuthAs implements HostedRoutable {
   private readonly random: Random;
   private upstream: ((req: Request) => Promise<Response>) | null;
   private readonly accessTokenTtlSec: number;
+  private readonly authorizationCodeTtlMs: number;
   private readonly clientMetadataTtlMs: number;
   private metadataOverrides: Record<string, unknown>;
 
@@ -565,6 +567,7 @@ export class FakeOAuthAs implements HostedRoutable {
     this.random = opts.random ?? counterRandom(this.host);
     this.upstream = opts.fetch ?? null;
     this.accessTokenTtlSec = opts.accessTokenTtlSec ?? ACCESS_TOKEN_TTL_SEC;
+    this.authorizationCodeTtlMs = opts.authorizationCodeTtlMs ?? CODE_TTL_MS;
     this.clientMetadataTtlMs = opts.clientMetadataTtlMs ?? CLIENT_METADATA_TTL_MS;
     this.metadataOverrides = { ...opts.metadata };
     this.nonces = new DpopNonceSource(this.random.bytes(32), this.clock, opts.nonceRotationMs);
@@ -1011,7 +1014,7 @@ export class FakeOAuthAs implements HostedRoutable {
     }
     grant.used = true;
     const now = this.clock.nowMs();
-    if (now - grant.issuedAtMs > CODE_TTL_MS) invalid('Code expired');
+    if (now - grant.issuedAtMs > this.authorizationCodeTtlMs) invalid('Code expired');
     const { request } = grant;
     if (request.clientId !== client.id) invalid('Token was not issued to this client');
     if (request.auth.kid !== auth.kid || request.auth.alg !== auth.alg || request.auth.jkt !== auth.jkt) {
