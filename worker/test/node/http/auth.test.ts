@@ -15,6 +15,7 @@
 // call logs and revocations.
 
 import { createHmac } from 'node:crypto';
+import { get } from 'node:http';
 import { FakeDoh } from '@atmusic/atproto/test-support/fake-doh';
 import { FakeOAuthAs } from '@atmusic/atproto/test-support/fake-oauth-as';
 import { FakePds } from '@atmusic/atproto/test-support/fake-pds';
@@ -71,6 +72,11 @@ const SESSION_COOKIE = '__Host-atmusic_session';
 const CLEAR_BINDING = `${BINDING_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 const CLEAR_SESSION = `${SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 const BINDING_SET = /^__Host-atmusic_oauth=[0-9a-f]{64}; HttpOnly; Secure; SameSite=Lax; Path=\/; Max-Age=600$/;
+/** What a browser sends on the authorization server's top-level redirect. */
+const PAGE_LOAD = {
+  accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'sec-fetch-mode': 'navigate',
+};
 const SESSION_SET = /^__Host-atmusic_session=[0-9a-f]{64}; HttpOnly; Secure; SameSite=Lax; Path=\/; Max-Age=2592000$/;
 
 beforeEach(() => {
@@ -118,6 +124,25 @@ async function read(res: Response): Promise<Body> {
     body: text !== '' && type.startsWith('application/json') ? JSON.parse(text) : text,
     cookies: res.headers.getSetCookie(),
   };
+}
+
+/** GET with exactly these headers: fetch() always sends its own `sec-fetch-mode: cors`. */
+function rawGet(app: TestApp, path: string, headers: Record<string, string>): Promise<Body> {
+  return new Promise((resolve, reject) => {
+    get(`${app.url}${path}`, { headers }, (res) => {
+      const answer = new Headers();
+      for (const [name, values] of Object.entries(res.headersDistinct)) {
+        for (const value of values ?? []) answer.append(name, value);
+      }
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        const status = res.statusCode ?? 0;
+        resolve(read(new Response(status === 303 ? null : Buffer.concat(chunks), { status, headers: answer })));
+      });
+      res.on('error', reject);
+    }).on('error', reject);
+  });
 }
 
 /** The value a Set-Cookie list installs for `name` (non-empty), or null. */
@@ -247,6 +272,10 @@ async function world(o: WorldOptions = {}) {
     },
     callback(path: string, binding: string | null) {
       return running.fetch(path, binding === null ? {} : { headers: { cookie: `${BINDING_COOKIE}=${binding}` } });
+    },
+    /** The callback as requested with exactly `headers` and the binding cookie. */
+    callbackWith(headers: Record<string, string>, path: string, binding: string | null) {
+      return rawGet(running, path, binding === null ? headers : { ...headers, cookie: `${BINDING_COOKIE}=${binding}` });
     },
     /** A full sign-in through the routes; returns the session cookie value. */
     async signIn(user: User): Promise<string> {
@@ -845,6 +874,124 @@ describe('the auth routes', () => {
     expect(w.count('accounts', 'did = ?', BOB)).toBe(0);
     expect(w.count('oauth_states')).toBe(0);
     expect(w.pds.count('com.atproto.repo.createRecord')).toBe(0);
+  });
+
+  it('a refused callback sends a page load to /signin with a short code and every other client the JSON refusal, with the same cookies and stored rows', async () => {
+    const policy: { signinPolicy: 'allowlist'; signinDids: string[] } = {
+      signinPolicy: 'allowlist',
+      signinDids: [ALICE, BOB],
+    };
+    const w = await world({ signIn: policy });
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    const path = async (flow: { authorizeUrl: string }) => w.browse(flow.authorizeUrl);
+
+    type Attempt = { path: string; binding: string | null };
+    const refusals: Array<{
+      page: string;
+      json: [number, string];
+      prepare: () => Promise<Attempt>;
+      restore?: () => void;
+    }> = [
+      {
+        page: 'expired',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => {
+          const flow = await w.begin(alice.handle);
+          const attempt = { path: await path(flow), binding: flow.binding };
+          w.advance(600_001);
+          return attempt;
+        },
+      },
+      {
+        // Consumed by a first use, here one without the binding cookie.
+        page: 'expired',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => {
+          const flow = await w.begin(alice.handle);
+          const attempt = { path: await path(flow), binding: flow.binding };
+          expect((await w.callback(attempt.path, null)).status).toBe(403);
+          return attempt;
+        },
+      },
+      {
+        page: 'expired',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => ({ path: await path(await w.begin(alice.handle)), binding: null }),
+      },
+      {
+        page: 'mismatch',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => {
+          w.as.nextAuthorize({ sub: bob.did });
+          const flow = await w.begin(alice.handle);
+          return { path: await path(flow), binding: flow.binding };
+        },
+      },
+      {
+        page: 'not_allowed',
+        json: [403, 'signin_not_allowed'],
+        prepare: async () => {
+          const flow = await w.begin(bob.handle);
+          policy.signinDids = [ALICE];
+          return { path: await path(flow), binding: flow.binding };
+        },
+        restore: () => {
+          policy.signinDids = [ALICE, BOB];
+        },
+      },
+      {
+        page: 'provider',
+        json: [502, 'oauth_upstream'],
+        prepare: async () => {
+          const flow = await w.begin(alice.handle);
+          w.as.failOAuth('/oauth/token', 'server_error', 'fixture outage', 500);
+          return { path: await path(flow), binding: flow.binding };
+        },
+      },
+    ];
+
+    for (const { page, json, prepare, restore } of refusals) {
+      for (const headers of [PAGE_LOAD, { accept: 'text/html' }]) {
+        const attempt = await prepare();
+        const r = await w.callbackWith(headers, attempt.path, attempt.binding);
+        restore?.();
+        expect([page, r.status, r.headers.get('location')]).toEqual([page, 303, `/signin?error=${page}`]);
+        expect(r.headers.get('cache-control')).toBe('no-store');
+        expect(r.cookies).toEqual([CLEAR_BINDING]);
+        expect(r.body).toBe('');
+      }
+      const clients: Array<Record<string, string>> = [
+        {},
+        { accept: 'application/json' },
+        { ...PAGE_LOAD, 'sec-fetch-mode': 'cors' },
+      ];
+      for (const headers of clients) {
+        const attempt = await prepare();
+        const r = await w.callbackWith(headers, attempt.path, attempt.binding);
+        restore?.();
+        expect([page, r.status, (r.body as { error: { code: string } }).error.code]).toEqual([page, ...json]);
+        expect(contract('GET', '/oauth/callback', r)).toBe('valid');
+        expect(r.cookies).toEqual([CLEAR_BINDING]);
+      }
+      // Keep the auth/start bucket full.
+      w.advance(60_000);
+    }
+
+    // An authorization server error other than a cancelled consent is the provider's.
+    w.as.nextAuthorize({ error: 'server_error' });
+    const failed = await w.begin(alice.handle);
+    const r = await w.callbackWith(PAGE_LOAD, await path(failed), failed.binding);
+    expect([r.status, r.headers.get('location')]).toEqual([303, '/signin?error=provider']);
+    expect(r.cookies).toEqual([CLEAR_BINDING]);
+
+    expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 0 });
+    expect(
+      w.as
+        .sessions(ALICE)
+        .concat(w.as.sessions(BOB))
+        .filter((s) => s.revoked === null),
+    ).toEqual([]);
   });
 
   it('under the allowlist policy a DID outside ATMUSIC_SIGNIN_DIDS is 403 signin_not_allowed at start and at the callback, its OAuth session is revoked and nothing is stored', async () => {

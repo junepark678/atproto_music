@@ -136,7 +136,7 @@ export class SessionClient {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ handle }),
     });
-    if (!response.ok) throw new Error(`Sign-in could not be started (${response.status})`);
+    if (!response.ok) throw new SignInStartError(response.status);
     const result = (await response.json()) as { authorizeUrl: string };
     if (typeof result.authorizeUrl !== 'string') throw new Error('Invalid sign-in response');
     return result.authorizeUrl;
@@ -196,6 +196,14 @@ export class SessionClient {
     this.#reauthRequired = reauth;
     this.#onChange(session, reauth, kind);
     for (const listener of this.#listeners) listener(session, reauth, kind);
+  }
+}
+
+/** POST /api/v1/auth/start refused the sign-in. */
+export class SignInStartError extends Error {
+  constructor(readonly status: number) {
+    super(`Sign-in could not be started (${status})`);
+    this.name = 'SignInStartError';
   }
 }
 

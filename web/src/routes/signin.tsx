@@ -2,15 +2,36 @@
 //
 // Takes a handle (or DID) and starts the browser OAuth redirect through the
 // session controller, which asks for the granular repo scopes of the
-// deployment's prefix. A failure shows the fixed recovery text for its code
-// error is kept generic so upstream details and OAuth values are never shown.
+// deployment's prefix. A failure, including one the OAuth callback sends back
+// as `?error=<code>`, shows the fixed recovery text for its code, so upstream
+// details and OAuth values are never shown.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useServices } from '../components/services';
 import { useSessionHandle } from '../components/session-identity';
+import { SignInStartError } from '../session/client';
 import { useAppState } from '../state/store';
 
-type Phase = { kind: 'idle' } | { kind: 'redirecting' } | { kind: 'error' };
+type Phase = { kind: 'idle' } | { kind: 'redirecting' } | { kind: 'error'; error: unknown };
+
+/** The codes GET /oauth/callback (worker/src/http/auth.ts) redirects here with. */
+const CALLBACK_TEXT: Readonly<Record<string, string>> = {
+  denied: 'Authorization was cancelled. You can try signing in again.',
+  expired:
+    'This sign-in request expired, was already used or started in another browser. Start again to get a new one.',
+  mismatch: 'Your account provider did not confirm the handle you entered. Check the handle and try again.',
+  not_allowed: 'This account is not allowed to sign in here. You can try another account.',
+  provider: 'Your account provider could not complete the sign-in. Try again in a moment.',
+};
+const CALLBACK_FALLBACK = 'Sign-in did not complete. Check your handle and try again.';
+
+/** The same for each status POST /api/v1/auth/start refuses with. */
+const START_TEXT: Readonly<Record<number, string>> = {
+  403: CALLBACK_TEXT.not_allowed!,
+  422: 'No account uses this handle. Check the spelling and try again.',
+  429: 'Too many sign-in attempts. Wait a minute and try again.',
+  502: 'Your account could not be looked up right now. The handle may be correct, so try again in a moment.',
+};
 
 export default function SignIn() {
   const state = useAppState();
@@ -65,9 +86,9 @@ export default function SignIn() {
       const port = await services.session();
       await port.signIn(handleRef.current);
       // The library is navigating away to the authorization server.
-    } catch {
+    } catch (error) {
       busy.current = false;
-      setPhase({ kind: 'error' });
+      setPhase({ kind: 'error', error });
       inputRef.current?.focus();
     }
   };
@@ -94,23 +115,25 @@ export default function SignIn() {
   const recoveryMessage =
     callbackError === null
       ? null
-      : callbackError === 'denied'
-        ? 'Authorization was cancelled. You can try signing in again.'
-        : callbackError === 'expired'
-          ? 'The sign-in request expired. Start again to get a new request.'
-          : 'Sign-in did not complete. Check your handle and try again.';
+      : Object.hasOwn(CALLBACK_TEXT, callbackError)
+        ? CALLBACK_TEXT[callbackError]!
+        : CALLBACK_FALLBACK;
+  const startStatus =
+    phase.kind === 'error' && phase.error instanceof SignInStartError ? phase.error.status : undefined;
   const message =
     phase.kind === 'error'
       ? {
           title: 'Sign-in could not be started',
-          message: state.reauthRequired.value
-            ? 'Allow sign-in popups for this site, then try again.'
-            : 'Check the handle and try again.',
+          message:
+            START_TEXT[startStatus ?? 0] ??
+            (state.reauthRequired.value
+              ? 'Allow sign-in popups for this site, then try again.'
+              : 'Check the handle and try again.'),
         }
       : recoveryMessage !== null
         ? { title: 'Sign-in did not complete', message: recoveryMessage }
         : null;
-  const fieldError = false;
+  const fieldError = startStatus === 422;
 
   return (
     <section aria-labelledby="page-title">
