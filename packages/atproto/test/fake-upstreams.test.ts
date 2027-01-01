@@ -280,6 +280,46 @@ it('fake AS rotates DPoP nonces, refreshes, answers invalid_grant for a revoked 
   expect(as.revocations.every((r) => r.atMs === clock.nowMs())).toBe(true);
 });
 
+it('fake OAuth fault controls have deterministic HTTP wire outcomes for nonce, timeout, issuer and refresh rotation', async () => {
+  const w = await world();
+  const { as, app, client, clock } = w;
+
+  const challenged = await client.post('par', parForm(app), { retry: false });
+  expect(challenged.status).toBe(400);
+  expect(challenged.headers.get('content-type')).toContain('application/json');
+  expect(challenged.headers.get('dpop-nonce')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(await json(challenged)).toMatchObject({ error: 'use_dpop_nonce' });
+
+  as.nextAuthorize({ iss: 'https://wrong-issuer.example.test' });
+  const par = await client.par({ loginHint: 'alice.test' });
+  expect(par.res.status).toBe(201);
+  const wrongIssuer = await client.authorize(par.requestUri!);
+  expect(wrongIssuer.res.status).toBe(303);
+  expect(wrongIssuer.res.headers.get('location')).toContain('iss=https%3A%2F%2Fwrong-issuer.example.test');
+  expect(wrongIssuer.params.get('iss')).toBe('https://wrong-issuer.example.test');
+  expect(await wrongIssuer.res.text()).toBe('');
+
+  as.fail({ path: '/oauth/par' }, { kind: 'hang' });
+  const controller = new AbortController();
+  const timedOut = as.fetch(new Request(`${as.issuer}/oauth/par`, { method: 'POST', signal: controller.signal }));
+  controller.abort(new DOMException('fixture request deadline', 'TimeoutError'));
+  await expect(timedOut).rejects.toMatchObject({ name: 'TimeoutError' });
+  expect(as.calls.filter({ path: '/oauth/par' }).at(-1)).toMatchObject({ status: 0, fault: 'hang' });
+
+  const tokens = await client.signIn('alice.test');
+  clock.advance(3_700_000);
+  const rotated = await client.refresh(tokens.refresh_token);
+  expect(rotated.status).toBe(200);
+  expect(rotated.headers.get('content-type')).toContain('application/json');
+  const rotatedBody = await json(rotated);
+  expect(rotatedBody).toMatchObject({ token_type: 'DPoP', sub: ALICE });
+  expect(rotatedBody.access_token).not.toBe(tokens.access_token);
+  expect(rotatedBody.refresh_token).not.toBe(tokens.refresh_token);
+  const staleRefresh = await client.refresh(tokens.refresh_token);
+  expect(staleRefresh.status).toBe(400);
+  expect(await json(staleRefresh)).toMatchObject({ error: 'invalid_grant' });
+});
+
 it('fake PDS applyWrites is atomic (one existing rkey fails all 200) and rejects 201 writes and bodies over 1,000,000 bytes', async () => {
   const w = await world({ aliceAuth: 'fixture' });
   const { pds, alice, xrpc } = w;

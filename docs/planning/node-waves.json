@@ -331,6 +331,7 @@
     "tests": [
      "packages/atproto/test/fake-upstreams.test.ts › fake AS issues tokens only for a private_key_jwt assertion signed by a key in the client's jwks_uri; a replayed jti or 61 s old assertion is invalid_client",
      "packages/atproto/test/fake-upstreams.test.ts › fake AS rotates DPoP nonces, refreshes, answers invalid_grant for a revoked refresh token and records revocations",
+     "packages/atproto/test/fake-upstreams.test.ts › fake OAuth fault controls have deterministic HTTP wire outcomes for nonce, timeout, issuer and refresh rotation",
      "packages/atproto/test/fake-upstreams.test.ts › fake PDS applyWrites is atomic (one existing rkey fails all 200) and rejects 201 writes and bodies over 1,000,000 bytes",
      "packages/atproto/test/fake-upstreams.test.ts › fake PDS RateLimit-Remaining drops by 3 per create and answers 429 with RateLimit-Reset when exhausted",
      "packages/atproto/test/fake-upstreams.test.ts › existing fake PDS getRecord, getBlocks and getRepo responses for the read-model fixture are byte-identical to before",
