@@ -69,6 +69,10 @@
 // and may have to revoke its own after a failed binding check, so a second one
 // waits: it can neither lose its session to the first one's check nor leave a
 // session at the provider that nothing here refers to.
+// The library's callback also keeps the account's lock from reading the previous
+// session until the new one is stored, so no refresh of the previous one can end
+// afterwards and delete or replace the new one. A revoke that waited for it leaves
+// the new session alone.
 //
 // **revoke(did)** (sign-out, keepalive, reconciliation) does not use the
 // library's `revoke(sub)`, whose `finally` deletes whatever session the DID has
@@ -117,6 +121,7 @@ import {
   OtherAccountError,
   oauthConnectionFlow,
   outsideConnection,
+  type Replacement,
   replacingSession,
 } from './oauth-stores';
 
@@ -524,7 +529,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
 
   const onSessionDeleted = (sub: string, cause: unknown): void => {
     if (outsideConnection(sub)) return;
-    if (replacingSession.getStore() === true) {
+    if (replacingSession.getStore()?.did === sub) {
       log.log('info', 'oauth_session_replaced', { did: sub });
       return;
     }
@@ -545,7 +550,11 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   const serviceId = ++nextOAuthServiceId;
   const connectionIds = new WeakMap<Connection, number>();
   let nextConnectionId = 0;
+  const didLock = (did: string) => `@atproto-oauth-client-${did}`;
   const scopedRequestLock: NonNullable<NodeOAuthClientOptions['requestLock']> = (name, fn) => {
+    const replacement = replacingSession.getStore();
+    const replacing = replacement !== undefined && name === didLock(replacement.did);
+    if (replacing && replacement.locked) return fn();
     const connection = oauthConnectionFlow.getStore();
     let scope = 'unbound';
     if (connection !== undefined) {
@@ -556,7 +565,15 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       }
       scope = `connection-${id}`;
     }
-    return requestLocalLock(`@atmusic-oauth-service-${serviceId}-${scope}:${name}`, fn);
+    const lock = `@atmusic-oauth-service-${serviceId}-${scope}:${name}`;
+    if (!replacing) return requestLocalLock(lock, fn);
+    return new Promise((resolve) => {
+      void requestLocalLock(lock, () => {
+        replacement.locked = true;
+        resolve(Promise.resolve().then(fn));
+        return replacement.ended.promise;
+      });
+    });
   };
   const nonceValues = new ClockTtlStore<string>(clock, OAUTH_NONCE_CACHE_TTL_MS);
   // A PAR nonce is needed by the later callback, which gets a new connection client.
@@ -595,6 +612,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   const makeClient = (): NodeOAuthClient =>
     new NodeOAuthClient({
       ...options,
+      fetch: options.fetch, // named for the bundle check, which doesn't look inside a spread
       authorizationServerMetadataCache: new ClockTtlStore<AsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
       protectedResourceMetadataCache: new ClockTtlStore<RsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
       dpopNonceCache,
@@ -612,12 +630,12 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
 
   /**
    * The connection-scoped library request lock (session-getter.js: every getSession,
-   * so every refresh and the callback's revoke of the previous session, runs
-   * under `@atproto-oauth-client-${sub}`). Holding it keeps a refresh from
-   * rotating the tokens between our snapshot and our conditional delete.
+   * so every refresh, runs under `@atproto-oauth-client-${sub}`). Holding it keeps
+   * a refresh from rotating the tokens between our snapshot and our conditional
+   * delete, and from overlapping a sign-in that replaces the session.
    */
   const withDidLock = <T>(did: string, fn: () => Promise<T>): Promise<T> =>
-    Promise.resolve(scopedRequestLock(`@atproto-oauth-client-${did}`, fn));
+    Promise.resolve(scopedRequestLock(didLock(did), fn));
 
   /**
    * Revoke the DID's current session upstream (best effort) and delete it
@@ -806,9 +824,11 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
           });
         }
 
+        const replacement: Replacement = { did: expected.did, locked: false, ended: Promise.withResolvers<void>() };
         let result: Awaited<ReturnType<NodeOAuthClient['callback']>>;
         try {
-          result = await replacingSession.run(true, () => activeClient.callback(params));
+          result = await replacingSession.run(replacement, () => activeClient.callback(params));
+          connection.signIns++;
           assertLive(connection);
         } catch (error) {
           if (connection.ended) {
@@ -837,6 +857,8 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
             });
           }
           throw classify(error, 'callback');
+        } finally {
+          replacement.ended.resolve();
         }
         const session = result.session;
         const sub = session.did;
@@ -917,9 +939,12 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   async function revoke(did: string, o: RevokeOptions = {}, connection?: Connection): Promise<RevokeOutcome> {
     return withConnection(
       did,
-      (active) =>
-        withDidLock(did, async () => {
+      (active) => {
+        const { signIns } = active;
+        return withDidLock(did, async () => {
           if (o.unless?.() === true) return 'skipped';
+          // A sign-in stored a new session while this waited; that one is not meant.
+          if (active.signIns !== signIns) return 'superseded';
           const outcome = await revokeCurrent(did);
           if (active.ended) return 'superseded';
           if (outcome === 'superseded' || sessionStore.has(did)) return 'superseded';
@@ -931,7 +956,8 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
           markSignedOut(did);
           log.log('info', 'oauth_revoked', { did });
           return 'revoked';
-        }),
+        });
+      },
       connection,
     );
   }

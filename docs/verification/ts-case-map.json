@@ -1382,6 +1382,8 @@
         "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost during the last check of a sign-in is journaled when $next",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost during a sign-in stays stored when the journal cannot record it",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a second sign-in of the same account succeeds when the first one $first",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: $work that starts while a sign-in replaces the session leaves the new one alone",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: the loss of a session that could not be written to the database is journaled",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that the policy refuses is refused as such when the timed check came first",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a late refusal of an old request does not put the old session cookie back",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a token check that refreshes late cannot disturb a new connection",
