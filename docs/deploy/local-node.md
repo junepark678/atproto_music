@@ -20,6 +20,9 @@ Deployment values: the public origin `https://music.214510.xyz` (so the OAuth `c
 - `loginctl enable-linger` for your user, so the user manager (and atmusic) starts at boot without a login. It is allowed for yourself without authentication on this host (polkit `set-self-linger`).
 - A way for public traffic to reach the port: [exposure.md](exposure.md) (Cloudflare Tunnel recommended).
 
+To try another machine while the desktop keeps running, follow the
+[host check and rehearsal guide](host-move.md).
+
 ## First install
 
 1. **Configuration.** `install -d -m 0700 ~/.config/atmusic`, copy `config/atmusic.env.example` to `~/.config/atmusic/atmusic.env`, and set at least `ATMUSIC_CLIENT_IP_HEADER` (per [exposure.md](exposure.md)), `ATMUSIC_SIGNIN_DIDS` (your DID: sign-in is an allowlist by default), `LEXICON_PREFIX`, `JETSTREAM_URLS` and `RELAY_URL`. `ATMUSIC_PUBLIC_ORIGIN` and `ATMUSIC_LISTEN` come from the unit.
