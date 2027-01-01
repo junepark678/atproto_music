@@ -139,15 +139,20 @@ export class SessionClient {
     this.#end(true, 'reauth_required');
   }
 
-  /** Another tab signed out of the session with this token, which may have looked like an expiry here. */
-  signedOutElsewhere(csrfToken: string): void {
-    if (this.#known?.csrfToken === csrfToken) this.#end(false, 'signed_out');
+  /**
+   * Another tab signed out of the session with this token, which may have
+   * looked like an expiry here. Says whether that started a new read.
+   */
+  signedOutElsewhere(csrfToken: string): boolean {
+    return this.#known?.csrfToken === csrfToken && this.#end(false, 'signed_out');
   }
 
   /** A read that is out may still name the ended session, so whoever waits for it gets the answer of a new one. */
-  #end(reauth: boolean, kind: SessionChangeKind): void {
+  #end(reauth: boolean, kind: SessionChangeKind): boolean {
     this.#publish(null, reauth, kind);
-    if (this.#check !== null) this.refresh().catch(() => undefined);
+    if (this.#check === null) return false;
+    this.refresh().catch(() => undefined);
+    return true;
   }
 
   /**

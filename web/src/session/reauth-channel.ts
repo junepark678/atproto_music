@@ -69,8 +69,9 @@ const SAME_RETURN_MS = 1_000;
 export function listenForSessionReady(client: SessionClient): () => void {
   const onMessage = ({ data }: MessageEvent<unknown>) => {
     const ended = (data as { signedOut?: unknown } | null)?.signedOut;
-    if (typeof ended === 'string') client.signedOutElsewhere(ended);
-    else if (data !== MESSAGE) return;
+    if (typeof ended === 'string') {
+      if (client.signedOutElsewhere(ended)) return;
+    } else if (data !== MESSAGE) return;
     // A hidden tab checks when it is shown.
     if (!document.hidden) client.refresh({ hide: true }).catch(() => undefined);
   };

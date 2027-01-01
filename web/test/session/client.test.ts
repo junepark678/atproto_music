@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { listImports } from '../../src/api/account';
 import { createDefaultServices } from '../../src/components/services';
 import { bootstrapSession } from '../../src/session/bootstrap';
@@ -622,6 +622,26 @@ describe('web/test/session/client.test.ts', () => {
     await expect(refused).rejects.toThrow('nothing was sent');
     expect(h.reads).toHaveLength(0);
     await expect(h.client.getSession()).resolves.toEqual(bob);
+  });
+
+  it.each([
+    ['a visible', false],
+    ['a hidden', true],
+  ])('one sign-out announcement during a check starts one new read in %s tab', async (_name, hidden) => {
+    const h = await heldServer();
+    onTestFinished(listenForSessionReady(h.client));
+    onTestFinished(() => void delete (document as { hidden?: boolean }).hidden);
+    const check = h.client.refresh();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+    announceSignedOut(dto);
+    await vi.waitFor(() => expect(h.client.current()).toBeNull());
+    await h.settle();
+    expect(h.checks).toHaveLength(3);
+    h.checks[1]!.resolve(Response.json(dto));
+    await h.settle();
+    expect(h.client.current()).toBeNull();
+    h.checks.at(-1)!.resolve(Response.json(bob));
+    await expect(check).resolves.toEqual(bob);
   });
 
   it('keeps waiting when another tab’s sign-out overtakes the check, and takes the answer of a new one', async () => {
