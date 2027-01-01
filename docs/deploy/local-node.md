@@ -54,34 +54,42 @@ Startup exits 78 (configuration, never restarted) naming the variable that is wr
 
 ## Upgrades and rollback
 
-For a manual upgrade, stop `atmusic-deploy.timer` first. The production timer otherwise deploys every green `master` commit automatically.
+For a manual upgrade, use a separate clean checkout. `--no-init` refuses to
+create a missing database, and `--rev` installs the chosen commit without
+detaching the checkout used for later automatic deployments.
 
 ```sh
-cd <checkout> && git fetch && git checkout <new sha>
-atmusic-admin backup                    # optional: the server also takes a pre-migration backup itself
-scripts/install-local.sh                # builds releases/<new sha>, switches current, installs its units
-systemctl --user daemon-reload          # without it systemd keeps the old unit settings
-systemctl --user restart atmusic
-curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
+set -eu
+systemctl --user disable --now atmusic-deploy.timer
+flock "$XDG_RUNTIME_DIR/atmusic-deploy.lock" -c true
+checkout="$(mktemp -d "$HOME/.local/lib/atmusic/upgrade-source.XXXXXXXX")"
+git clone --single-branch --branch master https://github.com/junepark678/atproto_music "$checkout"
+git -C "$checkout" fetch origin master
+sha="$(git -C "$checkout" rev-parse --verify 'origin/master^{commit}')"
+atmusic-admin backup
+"$checkout/scripts/install-local.sh" --no-init --rev "$sha"
+systemctl --user daemon-reload
+systemctl --user restart atmusic.service
+pid="$(systemctl --user show atmusic.service --property=MainPID --value)"
+test "$pid" -gt 0
+release="$HOME/.local/lib/atmusic/releases/$sha"
+test "$(readlink -f "/proc/$pid/cwd")" = "$release"
+test "$(node "$release/worker/dist/node/main.mjs" --version)" = "$sha"
+curl --fail --silent --show-error --noproxy '*' --max-time 5 --retry 10 --retry-delay 2 --retry-all-errors --retry-max-time 30 \
+  -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
+systemctl --user enable --now atmusic-deploy.timer
 ```
 
-`npm ci` never runs inside the sandboxed unit. A migration, if any, runs at the next start, after a pre-migration backup, while systemd extends the start timeout (`TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC`).
+The readiness command prints `{"status":"ready"}`. A migration, if any, runs
+at startup after a pre-migration backup, while systemd extends the start
+timeout (`TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC`).
 
-**Rollback:** stop `atmusic-deploy.timer`, then switch the link back and restart:
-
-```sh
-systemctl --user stop atmusic-deploy.timer
-rollback_dir="$(mktemp -d "$HOME/.local/lib/atmusic/.rollback.XXXXXXXX")"
-ln -s 'releases/<old sha>' "$rollback_dir/current"
-mv -Tf "$rollback_dir/current" "$HOME/.local/lib/atmusic/current"
-rmdir "$rollback_dir"
-systemctl --user restart atmusic
-curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
-```
-
-Leave the timer stopped until `master` has the fix, then run `systemctl --user start atmusic-deploy.timer`. Started earlier, it installs the same bad commit again within five minutes.
-
-ADR 0005 §14.3 defines rollback as a link switch and restart. Never restore a backup to roll back code.
+For code rollback, follow the single [release rollback procedure](../releases.md#rollback).
+It disables the timer, waits for any deployment already holding the deployment
+lock to finish, verifies the retained release before switching, and leaves the
+timer disabled until the fix is on `master`. An older release can run only if
+the schema floor allows it (ADR 0005 §3.2). Never restore a backup to roll back
+code.
 
 Old releases can be removed with `git -C <checkout> worktree remove ~/.local/lib/atmusic/releases/<sha>` once you no longer want to roll back to them.
 
@@ -98,7 +106,7 @@ systemctl --user enable --now atmusic-deploy.timer
 systemctl --user start atmusic-deploy.service
 ```
 
-The timer checks GitHub every five minutes and deploys the tip of `origin/master` after the **Backend checks** push workflow passes for that exact commit. The commit must contain the installed release in its history. The deploy service builds an immutable release through `install-local.sh --no-init`, restarts atmusic, and verifies the running release and local readiness. The existing service and database must already be configured. Deployments are logged by `atmusic-deploy.service`.
+The timer checks GitHub roughly every five minutes and deploys the current tip of `origin/master` after the **Backend checks** push workflow passes for that exact commit. It can skip green commits between checks. The commit must contain the installed release in its history. The deploy service builds an immutable release through `install-local.sh --no-init`, restarts atmusic, and verifies the running release and local readiness. The existing service and database must already be configured. Deployments are logged by `atmusic-deploy.service`.
 
 Stop the timer before manual maintenance or rollback with `systemctl --user stop atmusic-deploy.timer`. If an automatic upgrade fails, inspect the deployment and application journals. The prior release is retained for the conditional rollback procedure above. Reinstall the timer and service unit files and reload systemd when their definitions change.
 

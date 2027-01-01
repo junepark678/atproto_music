@@ -384,15 +384,11 @@ describe('backups', () => {
   it('a failing startup migration leaves its pre-migration backup readable and the live database present and unchanged', async () => {
     const f = runFixture();
     legacyDatabase(f.dbPath);
-    const db = openSqliteDb(f.dbPath, { busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
-    try {
-      db.run('CREATE TABLE accounts (marker TEXT NOT NULL)');
-      db.run("INSERT INTO accounts(marker) VALUES ('keep-live-db')");
-    } finally {
-      db.close();
-    }
-
-    const started = startRun(f.env, []);
+    const started = startRun(f.env, [], {
+      runMigration: () => {
+        throw new Error('injected migration failure');
+      },
+    });
     expect(await started.result).toBe(1);
     expect(started.log.logs.some((entry) => entry.event === 'run.migration_failed')).toBe(true);
 
@@ -405,10 +401,19 @@ describe('backups', () => {
       { value: 41 },
     ]);
 
+    const recovered = openSqliteDb(copy, { busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+    try {
+      expect(migrate(recovered)).toEqual({ status: 'ready', version: MIGRATIONS.at(-1)?.version });
+      expect(readSchemaState(recovered)).toEqual({ status: 'ready', version: MIGRATIONS.at(-1)?.version });
+      expect(recovered.all("SELECT value FROM counters WHERE name = 'legacy_marker'")).toEqual([{ value: 41 }]);
+    } finally {
+      recovered.close();
+    }
+
     const live = openSqliteDb(f.dbPath, { busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
     try {
       expect(readSchemaState(live)).toEqual({ status: 'pending', version: 1 });
-      expect(live.all('SELECT marker FROM accounts')).toEqual([{ marker: 'keep-live-db' }]);
+      expect(live.all("SELECT value FROM counters WHERE name = 'legacy_marker'")).toEqual([{ value: 41 }]);
       expect(
         live.one<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scrobbles'")?.sql,
       ).not.toContain('album_artist');
