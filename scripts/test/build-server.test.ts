@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import * as http from 'node:http';
-import { createServer as createNetServer } from 'node:net';
+import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -587,12 +587,13 @@ describe('build-server and main.mjs', () => {
 
   it('packaged_bind_retry: an occupied port is reported as EADDRINUSE and the smoke harness retries on a free one', async () => {
     const f = await fixture();
-    const occupiedPort = portOf(f);
     const holder = createNetServer();
     await new Promise<void>((resolveListen, reject) => {
       holder.once('error', reject);
-      holder.listen(occupiedPort, '127.0.0.1', resolveListen);
+      holder.listen(0, '127.0.0.1', resolveListen);
     });
+    const occupiedPort = (holder.address() as AddressInfo).port;
+    f.env.ATMUSIC_LISTEN = `127.0.0.1:${occupiedPort}`;
     try {
       const p = await startReady(f, ['--init']);
       expect(portOf(f)).not.toBe(occupiedPort);
