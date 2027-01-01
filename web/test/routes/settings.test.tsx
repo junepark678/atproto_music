@@ -24,7 +24,12 @@ describe('web/test/routes/settings.test.tsx', () => {
     select.value = 'Asia/Tokyo';
     select.dispatchEvent(new Event('change', { bubbles: true }));
     await vi.waitFor(() => expect(localStorage.getItem(TIME_ZONE_STORAGE_KEY)).toBe('Asia/Tokyo'));
-    expect(app.root.querySelector('[role="status"]')?.textContent).toMatch(/GMT\+9|JST/);
+    const tokyo = new Intl.DateTimeFormat(undefined, { timeZone: 'Asia/Tokyo', timeZoneName: 'short' })
+      .formatToParts(Date.now())
+      .find((part) => part.type === 'timeZoneName')!.value;
+    const example = app.root.querySelector('[role="status"]')?.textContent;
+    expect(example).toMatch(/^Example: /);
+    expect(example).toContain(tokyo);
     app.cleanup();
   });
 

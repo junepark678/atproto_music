@@ -45,7 +45,13 @@ describe('web/test/state/time-zone.test.ts', () => {
       refreshTimeZonePreference();
       expect(timeZonePreference.value).toBe('auto');
       setTimeZonePreference('Asia/Kolkata');
-      expect(formatLocalTime('2026-01-15T11:00:00Z')).toContain('4:30');
+      expect(formatLocalTime('2026-01-15T11:00:00Z')).toBe(
+        new Intl.DateTimeFormat(undefined, {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+          timeZone: 'Asia/Kolkata',
+        }).format(Date.parse('2026-01-15T11:00:00Z')),
+      );
     } finally {
       unblock();
     }

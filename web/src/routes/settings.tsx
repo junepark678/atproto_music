@@ -76,7 +76,7 @@ export function TimeZoneSection() {
           Times across the app are shown in this zone. Saved in this browser only.
         </span>
       </div>
-      <p role="status">Now: {formatLocalTimeMs(Date.now(), { zone: true })}</p>
+      <p role="status">Example: {formatLocalTimeMs(Date.now(), { zone: true })}</p>
     </section>
   );
 }
