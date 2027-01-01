@@ -173,6 +173,7 @@ async function runIdentityChild(
   const pds2 = new FakePds(PDS2_HOST, { clock, authorizationServer: as });
   const plc = new FakePlc();
   const doh = new FakeDoh();
+  doh.nxdomain('nobody.test'); // the handle nobody uses
   const listenbrainz = forPlaywright ? new FakeListenBrainz({ clock, host: LISTENBRAINZ_HOST }) : null;
   if (listenbrainz) {
     listenbrainz.addToken(E2E_LISTENBRAINZ_USER, E2E_LISTENBRAINZ_TOKEN);
