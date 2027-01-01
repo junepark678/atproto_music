@@ -4,7 +4,7 @@
   "info": {
     "title": "AT Protocol Music API",
     "version": "1.2.0",
-    "description": "API contract v1.2 from docs/planning/API.md as amended by ADR 0004 §9 (docs/adr/0004-cloudflare-workers.md) and ADR 0005 B14 (docs/adr/0005-local-node-host-and-compat-apis.md §5.7, §16). A route in this specification is not a claim that the current executable implements it. Every v1.1 route and payload is unchanged except additive optional Scrobble fields (ADR 0005 §6.2); no v1.1 read route reads a session, cookie, CSRF token or Origin header. Draft B23 adds optional MusicBrainz fields to Scrobble and Love DTOs and unambiguous MBIDs to Statistics without changing required fields or routes. v1.2 adds the confidential OAuth client (BFF) routes: sign-in, cookie sessions (__Host-atmusic_session) with CSRF (Origin plus X-CSRF-Token) on every unsafe cookie route, server writes into one outbox (202 Accepted with an Operation), the account, credential, link and import routes, and the dynamic /oauth/client-metadata.json and /oauth/jwks.json. The Last.fm 2.0 API (/2.0/) and the ListenBrainz API (/1/) are specified in ADR 0005 §7 and §8 and docs/compat/{lastfm,listenbrainz}.md, not here. Schema and transport fixtures use reserved identities and a fixture-only namespace; production publication requires an owner-controlled prefix. All application JSON objects are closed; absent optional fields are omitted, not null/empty. No response returns upstream access/refresh tokens, DPoP keys or private signing keys; the server holds them sealed at rest (ADR 0005 §5.5). Additive N1 B22 draft: detailed user now-playing and signed-in followed now-playing feed DTOs."
+    "description": "API contract v1.2 from docs/planning/API.md as amended by ADR 0004 §9 (docs/adr/0004-cloudflare-workers.md) and ADR 0005 B14 (docs/adr/0005-local-node-host-and-compat-apis.md §5.7, §16). A route in this specification is not a claim that the current executable implements it. Every v1.1 route and payload is unchanged except additive optional Scrobble fields (ADR 0005 §6.2); The v1.1 public resource payloads never depend on the session cookie, CSRF token or Origin header; for them the Node host looks up a session only to choose the rate-limit budget. Draft B23 adds optional MusicBrainz fields to Scrobble and Love DTOs and unambiguous MBIDs to Statistics without changing required fields or routes. v1.2 adds the confidential OAuth client (BFF) routes: sign-in, cookie sessions (__Host-atmusic_session) with CSRF (Origin plus X-CSRF-Token) on every unsafe cookie route, server writes into one outbox (202 Accepted with an Operation), the account, credential, link and import routes, and the dynamic /oauth/client-metadata.json and /oauth/jwks.json. The Last.fm 2.0 API (/2.0/) and the ListenBrainz API (/1/) are specified in ADR 0005 §7 and §8 and docs/compat/{lastfm,listenbrainz}.md, not here. Schema and transport fixtures use reserved identities and a fixture-only namespace; production publication requires an owner-controlled prefix. All application JSON objects are closed; absent optional fields are omitted, not null/empty. No response returns upstream access/refresh tokens, DPoP keys or private signing keys; the server holds them sealed at rest (ADR 0005 §5.5). Additive N1 B22 draft: detailed user now-playing and signed-in followed now-playing feed DTOs."
   },
   "servers": [
     {
@@ -112,7 +112,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public"
@@ -216,7 +229,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           },
           "502": {
             "description": "The upstream request permanently failed.",
@@ -307,7 +333,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -427,7 +466,7 @@
             ]
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -436,12 +475,57 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -511,7 +595,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -592,7 +689,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -682,7 +792,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -743,7 +866,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -825,7 +961,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -907,7 +1056,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -1004,7 +1166,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -1121,10 +1296,13 @@
                   "pattern": "^[0-9]+$"
                 }
               }
-            }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           },
           "503": {
-            "description": "New-DID admission is exhausted (50 per hour or 1,024 pending snapshot jobs).",
+            "description": "Storage is not ready (not_ready), new-DID admission is exhausted (queue_full), or too many writes are in progress, in total or for this client (service_busy).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1133,14 +1311,38 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/error-queue-full"
+                  },
+                  "not_ready": {
+                    "$ref": "#/components/examples/error-503"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            },
+            "x-error-codes": [
+              "queue_full",
+              "not_ready",
+              "service_busy"
+            ]
           }
         },
         "x-auth-mode": "public",
-        "description": "Untrusted hint (N1, ADR 0004 §5.4). Body {uri} for a record in a configured collection, or {did}; strict JSON, at most 2 KiB, unknown fields 422. {uri} queues a proof fetch; {did} admits an unknown DID or schedules a snapshot when the last one is over 24 h old. Rate limits: 60/min per client IP (CF-Connecting-IP) and 600/h per DID, 429 with Retry-After. A suppressed DID is accepted only for the settings collection; its other hints are accepted with 202 and ignored."
+        "description": "Untrusted hint (N1, ADR 0004 §5.4). Body {uri} for a record in a configured collection, or {did}; strict JSON, at most 2 KiB, unknown fields 422. {uri} queues a proof fetch; {did} admits an unknown DID or schedules a snapshot when the last one is over 24 h old. Rate limits: 60/min per client IP (CF-Connecting-IP) and 600/h per DID, 429 with Retry-After. Storage not ready is 503 not_ready; admission exhaustion is 503 queue_full; bridge write admission is 503 service_busy with Retry-After. A suppressed DID is accepted only for the settings collection; its other hints are accepted with 202 and ignored."
       }
     },
     "/api/v1/records/status": {
@@ -1201,7 +1403,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -1424,6 +1639,40 @@
             "x-error-codes": [
               "oauth_upstream"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); no auth state was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
           }
         }
       }
@@ -1678,6 +1927,68 @@
             "x-error-codes": [
               "payload_too_large"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -1739,6 +2050,68 @@
             "x-error-codes": [
               "csrf_failed"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -1747,7 +2120,7 @@
       "post": {
         "operationId": "scrobble_create",
         "summary": "Submit a scrobble",
-        "description": "Queues a scrobble.create operation (origin web) for the session DID from a ScrobbleInput. Needs the cookie plus CSRF; with the publication gate closed it is 503 publication_disabled. Returns 202 with the queued operation (ADR 0005 §5.7, §5.8). Idempotency-Key is required: the same key and request hash return the same operation, a different hash is 409 idempotency_conflict; keys are scoped per DID. A listen over the account's daily listen cap (accounts.daily_listen_cap, default 3,000 live listens per rolling 24 h across every ingress) is 429 rate_limited with Retry-After; nothing is written and the Idempotency-Key stays unbound.",
+        "description": "Queues a scrobble.create operation (origin web) for the session DID from a ScrobbleInput. Needs the cookie plus CSRF; with the publication gate closed it is 503 publication_disabled. Returns 202 with the queued operation (ADR 0005 §5.7, §5.8). Idempotency-Key is required: the same key and request hash return the same operation, a different hash is 409 idempotency_conflict; keys are scoped per DID. The session mutation budget allows 60 mutations per fixed minute per DID across sessions; its excess answers 429 rate_limited with Retry-After before body parsing, session renewal or mutation. Separately, a listen over the account's daily listen cap (accounts.daily_listen_cap, default 3,000 live listens per rolling 24 h across every ingress) also answers 429 rate_limited with Retry-After; nothing is written and the Idempotency-Key stays unbound.",
         "x-contract": "1.2",
         "security": [
           {
@@ -1914,7 +2287,7 @@
             ]
           },
           "429": {
-            "description": "Over the account's daily listen cap (ADR 0005 §5.7, Q16); nothing was written and the Idempotency-Key stays unbound.",
+            "description": "Over the account's 60 writes per minute, or over its daily listen cap (ADR 0005 §5.7, Q16). Nothing was written and the Idempotency-Key stays unbound.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1933,7 +2306,7 @@
             "headers": {
               "Retry-After": {
                 "required": true,
-                "description": "Seconds until the oldest live listen of the rolling 24 h window leaves it.",
+                "description": "Seconds until the next minute for the write limit, or until the oldest live listen of the rolling 24 h window leaves it for the daily cap.",
                 "schema": {
                   "type": "string",
                   "pattern": "^[0-9]+$"
@@ -1942,7 +2315,7 @@
             }
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1951,13 +2324,30 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
-            ]
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
           }
         }
       }
@@ -2054,7 +2444,7 @@
             ]
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2063,12 +2453,57 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -2164,7 +2599,7 @@
             ]
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2173,12 +2608,57 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -2326,7 +2806,7 @@
             ]
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2335,12 +2815,57 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -2439,7 +2964,7 @@
             ]
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2448,12 +2973,57 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -2601,7 +3171,7 @@
             ]
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2610,12 +3180,57 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -2919,6 +3534,68 @@
             "x-error-codes": [
               "validation_failed",
               "username_invalid"
+            ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -3234,6 +3911,68 @@
             "x-error-codes": [
               "validation_failed"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3386,6 +4125,68 @@
             },
             "x-error-codes": [
               "validation_failed"
+            ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -3540,6 +4341,68 @@
             "x-error-codes": [
               "validation_failed"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3621,6 +4484,68 @@
             },
             "x-error-codes": [
               "not_found"
+            ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -3704,6 +4629,68 @@
             "x-error-codes": [
               "not_found"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3786,6 +4773,68 @@
             "x-error-codes": [
               "not_found"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3867,6 +4916,68 @@
             },
             "x-error-codes": [
               "not_found"
+            ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -4039,6 +5150,68 @@
             "x-error-codes": [
               "validation_failed"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -4181,7 +5354,7 @@
             ]
           },
           "503": {
-            "description": "Last.fm is not configured on this server.",
+            "description": "Last.fm is not configured on this server (lastfm_not_configured), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4190,12 +5363,57 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-lastfm"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "lastfm_not_configured"
+              "lastfm_not_configured",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -4486,6 +5704,68 @@
             "x-error-codes": [
               "upstream_error"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -4651,6 +5931,68 @@
             "x-error-codes": [
               "validation_failed"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       },
@@ -4730,6 +6072,68 @@
             },
             "x-error-codes": [
               "not_found"
+            ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -4951,7 +6355,7 @@
             ]
           },
           "503": {
-            "description": "Publication is disabled (publication_disabled), or Last.fm is not configured (lastfm_not_configured).",
+            "description": "Publication is disabled (publication_disabled), Last.fm is not configured (lastfm_not_configured), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4963,13 +6367,58 @@
                   },
                   "lastfm": {
                     "$ref": "#/components/examples/v1.2-error-503-lastfm"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
               "publication_disabled",
-              "lastfm_not_configured"
+              "lastfm_not_configured",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         }
@@ -5144,7 +6593,7 @@
             }
           },
           "503": {
-            "description": "Publication is disabled (meta.capabilities lacks publication).",
+            "description": "Publication is disabled (publication_disabled; meta.capabilities lacks publication), or too many writes are in progress, in total or for this client (service_busy). Nothing was written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5153,13 +6602,30 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/v1.2-error-503-publication"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
             },
             "x-error-codes": [
-              "publication_disabled"
-            ]
+              "publication_disabled",
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
           },
           "507": {
             "description": "The upload would exceed the storage limits.",
@@ -5353,6 +6819,68 @@
             "x-error-codes": [
               "not_found"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -5447,6 +6975,68 @@
             "x-error-codes": [
               "not_found"
             ]
+          },
+          "503": {
+            "description": "Too many writes are in progress, in total or for this client (service_busy); nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -5519,6 +7109,14 @@
                   "type": "string"
                 },
                 "example": "no-store"
+              },
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
               }
             },
             "content": {
@@ -5599,32 +7197,6 @@
             },
             "x-error-codes": [
               "unauthenticated"
-            ]
-          },
-          "429": {
-            "description": "Rate limited",
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string"
-                },
-                "example": "no-store"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "examples": {
-                  "fixture": {
-                    "$ref": "#/components/examples/error-429"
-                  }
-                }
-              }
-            },
-            "x-error-codes": [
-              "rate_limited"
             ]
           }
         },
@@ -5721,6 +7293,34 @@
             },
             "x-error-codes": [
               "validation_failed"
+            ]
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         },
@@ -7683,15 +9283,100 @@
             "type": "boolean"
           },
           "sync": {
-            "type": "object", "additionalProperties": false,
-            "required": ["backfill", "pullEnabled", "queued", "failed"],
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "backfill",
+              "pullEnabled",
+              "queued",
+              "failed"
+            ],
             "properties": {
-              "backfill": {"type": "object", "description": "done counts eligible indexed-history items settled by enqueue or skip; total counts eligible candidate work discovered so far (including duplicate skips) and can grow while state is running. These are queue-work progress counts, not upstream deliveries.", "additionalProperties": false, "required": ["state", "done", "total"], "properties": {"state": {"enum": ["pending", "running", "done", "skipped"]}, "done": {"type": "integer", "minimum": 0}, "total": {"type": "integer", "minimum": 0}, "lastError": {"enum": ["retry_exhausted"]}}},
-              "pullEnabled": {"type": "boolean"}, "lastSuccessAt": {"$ref": "#/components/schemas/Timestamp"},
-              "holdReason": {"enum": ["session_missing", "reauth_required", "publication_disabled", "scope_insufficient", "session_restore_transient", "legacy_dedupe_coverage", "staging_capacity", "credential_unavailable", "lastfm_not_configured", "listenbrainz_not_configured", "listenbrainz_page_saturated", "upstream_unauthorized", "upstream_retry", "retry_exhausted", "remote_user_not_found", "lastfm_key_rejected", "lastfm_error"]},
-              "needsReauth": {"type": "boolean", "description": "True only for a missing or expired OAuth session."},
-              "lastFailureAt": {"$ref": "#/components/schemas/Timestamp"}, "lastError": {"type": ["string", "null"], "pattern": "^[a-z0-9_]{1,64}$"},
-              "lastPulledAt": {"$ref": "#/components/schemas/Timestamp"}, "queued": {"type": "integer", "minimum": 0}, "failed": {"type": "integer", "minimum": 0}
+              "backfill": {
+                "type": "object",
+                "description": "done counts eligible indexed-history items settled by enqueue or skip; total counts eligible candidate work discovered so far (including duplicate skips) and can grow while state is running. These are queue-work progress counts, not upstream deliveries.",
+                "additionalProperties": false,
+                "required": [
+                  "state",
+                  "done",
+                  "total"
+                ],
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "pending",
+                      "running",
+                      "done",
+                      "skipped"
+                    ]
+                  },
+                  "done": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "total": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "lastError": {
+                    "enum": [
+                      "retry_exhausted"
+                    ]
+                  }
+                }
+              },
+              "pullEnabled": {
+                "type": "boolean"
+              },
+              "lastSuccessAt": {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              "holdReason": {
+                "enum": [
+                  "session_missing",
+                  "reauth_required",
+                  "publication_disabled",
+                  "scope_insufficient",
+                  "session_restore_transient",
+                  "legacy_dedupe_coverage",
+                  "staging_capacity",
+                  "credential_unavailable",
+                  "lastfm_not_configured",
+                  "listenbrainz_not_configured",
+                  "listenbrainz_page_saturated",
+                  "upstream_unauthorized",
+                  "upstream_retry",
+                  "retry_exhausted",
+                  "remote_user_not_found",
+                  "lastfm_key_rejected",
+                  "lastfm_error"
+                ]
+              },
+              "needsReauth": {
+                "type": "boolean",
+                "description": "True only for a missing or expired OAuth session."
+              },
+              "lastFailureAt": {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              "lastError": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[a-z0-9_]{1,64}$"
+              },
+              "lastPulledAt": {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              "queued": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "failed": {
+                "type": "integer",
+                "minimum": 0
+              }
             }
           },
           "status": {
@@ -7768,7 +9453,9 @@
           "forwardNowPlaying": {
             "type": "boolean"
           },
-          "pullEnabled": {"type": "boolean"}
+          "pullEnabled": {
+            "type": "boolean"
+          }
         }
       },
       "ImportJob": {
@@ -8612,6 +10299,10 @@
       "cover-art-webp": {
         "summary": "Tiny binary fixture described by the validator adapter.",
         "externalValue": "examples/cover-art-webp.json"
+      },
+      "error-503-service-busy": {
+        "summary": "Process-wide write admission is full.",
+        "externalValue": "examples/error-503-service-busy.json"
       }
     },
     "securitySchemes": {

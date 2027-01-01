@@ -69,7 +69,7 @@ import { type VerifiedLbToken, verifyLbToken } from '../credentials/lb-tokens';
 import { createRouteTable, type RouteTable } from '../http/routes';
 import { need, type RequestCtx, ROUTE_METHODS, type RouteDef, type RouteMethod } from '../http/types';
 import { type AuthHeaderFailure, parseAuthorization, unauthorized } from './auth-header';
-import { applyLbCors, lbError, lbPreflight } from './errors';
+import { applyLbCors, LB_INTERNAL_ERROR_MESSAGE, lbError, lbPreflight } from './errors';
 import { type FeedbackOptions, feedbackRoutes } from './feedback';
 import { type LimitDecision, ListenBrainzLimiter, refusal, type TokenResult } from './limiter';
 import { applyRateLimitHeaders } from './rate-headers';
@@ -120,8 +120,6 @@ export const LB_NOT_FOUND_MESSAGE =
   'The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again.';
 /** werkzeug MethodNotAllowed.description. */
 export const LB_METHOD_NOT_ALLOWED_MESSAGE = 'The method is not allowed for the requested URL.';
-/** The 500 text (no ListenBrainz original applies). */
-export const LB_INTERNAL_ERROR_MESSAGE = 'An internal server error occurred.';
 /** The deepest unknown /1/ path the fallback routes answer with `{code, error}`. */
 export const MAX_FALLBACK_DEPTH = 10;
 

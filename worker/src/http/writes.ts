@@ -363,15 +363,21 @@ export interface WritesFeatureOptions {
 
 /** The N3-02 routes and their `webWrites` service (module header). */
 export function writesFeature(options: WritesFeatureOptions): Feature {
+  let lookupCookieHeader: GuardSessions['lookupCookieHeader'] | undefined;
   return {
     name: 'web-writes',
     routes: [...routes, ...operationRoutes, ...accountRoutes],
+    lookupSession(cookieHeader) {
+      return lookupCookieHeader?.(cookieHeader) ?? null;
+    },
     services(context) {
       const capabilities = Object.freeze([
         ...(options.capabilities ?? defaultAccountCapabilities)(context),
       ]) as readonly AccountCapability[];
+      const sessions = options.sessions(context);
+      lookupCookieHeader = sessions.lookupCookieHeader;
       const webWritesService: WebWritesService = Object.freeze({
-        sessions: options.sessions(context),
+        sessions,
         publicOrigin: context.config.publicOrigin,
         csrfKey: createBox(context.secrets.encryptionKeys, context.deps.random).csrfKey(),
         kickOutbox: () => {

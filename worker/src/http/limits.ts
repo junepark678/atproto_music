@@ -41,6 +41,67 @@ export const DID_RATE: Readonly<RateRule> = { capacity: 600, windowMs: 3_600_000
 /** Bound on live buckets per set, as Rust `limits::MAX_KEYS`. */
 export const MAX_BUCKET_KEYS = 10_000;
 
+export interface FixedWindowDecision {
+  readonly allowed: boolean;
+  readonly retryAfterSeconds?: number;
+}
+
+interface FixedWindowEntry {
+  readonly window: number;
+  count: number;
+  touchedAt: number;
+}
+
+/** Fixed-window counters with idle expiry and a hard bound on remembered keys. */
+export class FixedWindowSet {
+  readonly #entries = new Map<string, FixedWindowEntry>();
+
+  constructor(
+    readonly capacity: number,
+    readonly windowMs: number,
+    private readonly now: () => number,
+    readonly maxKeys = MAX_BUCKET_KEYS,
+  ) {
+    if (!Number.isSafeInteger(capacity) || capacity < 1 || !Number.isSafeInteger(windowMs) || windowMs < 1) {
+      throw new RangeError('invalid fixed-window rule');
+    }
+    if (!Number.isSafeInteger(maxKeys) || maxKeys < 1) throw new RangeError('invalid fixed-window key bound');
+  }
+
+  get size(): number {
+    return this.#entries.size;
+  }
+
+  take(key: string): FixedWindowDecision {
+    const now = this.now();
+    const window = Math.floor(now / this.windowMs);
+    for (const [candidate, entry] of this.#entries) {
+      if (now - entry.touchedAt < this.windowMs) break;
+      this.#entries.delete(candidate);
+    }
+    let entry = this.#entries.get(key);
+    if (entry === undefined || entry.window !== window) {
+      if (entry !== undefined) this.#entries.delete(key);
+      while (this.#entries.size >= this.maxKeys) {
+        const oldest = this.#entries.keys().next();
+        if (oldest.done) break;
+        this.#entries.delete(oldest.value);
+      }
+      entry = { window, count: 0, touchedAt: now };
+      this.#entries.set(key, entry);
+    } else {
+      entry.touchedAt = now;
+      this.#entries.delete(key);
+      this.#entries.set(key, entry);
+    }
+    if (entry.count >= this.capacity) {
+      return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(((window + 1) * this.windowMs - now) / 1000)) };
+    }
+    entry.count++;
+    return { allowed: true };
+  }
+}
+
 /** What a BucketSet at `maxKeys` does with a new key (module comment). */
 export type BucketSetOnFull = 'refuse' | 'evict-lru';
 

@@ -61,6 +61,8 @@ export interface SessionGuardCtx {
 export interface RequireSessionOptions {
   /** Require CSRF even for a safe method. It never removes the check from an unsafe one. */
   unsafe?: boolean;
+  /** Check admission without renewing the cookie session. */
+  renew?: boolean;
 }
 
 export type SessionGuardFailure =
@@ -143,6 +145,7 @@ export function requireSession(
       };
     }
   }
+  if (options.renew === false) return { ok: true, session: found };
   // Admitted: renew now (synchronously, so nothing ran between lookup and renew).
   const session = ctx.sessions.renew(found);
   if (session === null) {

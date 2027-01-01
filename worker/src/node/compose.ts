@@ -65,6 +65,8 @@ import { type Clock, cryptoRandom, type Random, systemClock } from '@atmusic/cor
 import type { BackupPort, CoreExtension } from '../app/host';
 import { createLogger, errorName, IndexCore } from '../app/index-core';
 import type { AppServices } from '../app/services';
+import { requireSession, type SessionGuardCtx } from '../bff/guard';
+import type { WebSession } from '../bff/sessions';
 import type { Logger, ModuleDeps } from '../do/contracts';
 import type { Db } from '../do/db';
 import type { ConnectJetstream } from '../do/ingest/jetstream-socket';
@@ -75,11 +77,11 @@ import { json } from '../http/json';
 import { createRouteTable, ROUTES, type RouteTable } from '../http/routes';
 import type { AppEnv, RequestCtx, RouteDef } from '../http/types';
 import { type HostTimers, NodeScheduler } from './alarm';
-import { createClientIpPolicy, resolveClientIp, UNKNOWN_PEER } from './client-ip';
+import { createClientIpPolicy, rateKeyOf, resolveClientIp, UNKNOWN_PEER } from './client-ip';
 import type { NodeConfig } from './config';
 import { diskLowProbe } from './disk';
 import { createDispatcher, type DispatchInfo } from './dispatch';
-import type { BridgeHandler } from './http-bridge';
+import type { BridgeHandler, BridgeOptions } from './http-bridge';
 import type { PrivateEs256Jwk, PublicEs256Jwk, Secrets } from './secrets';
 import { loadStaticAssets, type StaticAssets } from './static-assets';
 
@@ -123,6 +125,8 @@ export interface Feature {
   services?(context: FeatureContext): Partial<AppServices>;
   /** Called on every readiness check. */
   readiness?(): FeatureReadiness;
+  /** Read-only cookie lookup for dispatcher rate-limit identity. */
+  lookupSession?(cookieHeader: string | null): WebSession | null;
 }
 
 export interface ComposeOptions {
@@ -169,6 +173,13 @@ export interface ReadinessReport {
 export interface ComposedApp {
   /** The bridge handler (node/http-bridge.ts). */
   readonly handler: BridgeHandler;
+  /**
+   * Whom a pending write counts against: the signed-in account on /api/v1/, else
+   * the client IP. The protocol routes accept no cookie, so none counts there.
+   */
+  readonly writeClient: (request: Request, peer: string | undefined) => string;
+  /** Logs a controlled failure while selecting the admission key for a write. */
+  readonly onWriteClientError: NonNullable<BridgeOptions['onWriteClientError']>;
   readonly core: IndexCore;
   readonly app: AppServices;
   readonly routes: RouteTable;
@@ -456,7 +467,46 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
       app,
       peer: info.peer ?? UNKNOWN_PEER,
     });
-    const dispatcher = createDispatcher({ routes, assets, context: buildCtx, log, random });
+    const lookupSession = features.find((feature) => feature.lookupSession)?.lookupSession;
+    const checkMutationSession = (request: Request, requestId: string): WebSession | null => {
+      const service = (app as Partial<{ webWrites: Omit<SessionGuardCtx, 'requestId'> }>).webWrites;
+      if (service === undefined) return null;
+      const result = requireSession(request, { ...service, requestId }, { renew: false });
+      return result.ok ? result.session : null;
+    };
+    const writeClient = (request: Request, peer: string | undefined): string => {
+      const session = new URL(request.url).pathname.startsWith('/api/v1/')
+        ? lookupSession?.(request.headers.get('cookie'))
+        : null;
+      return session?.did ?? rateKeyOf(resolveClientIp(clientIpPolicy, peer, request.headers));
+    };
+    const onWriteClientError: NonNullable<BridgeOptions['onWriteClientError']> = (request, requestId, error) => {
+      const method = request.method.toUpperCase();
+      const match = routes.match(method, new URL(request.url).pathname);
+      const route =
+        match.kind === 'none'
+          ? '(not_found)'
+          : match.kind === 'method_not_allowed'
+            ? match.pattern
+            : match.route.pattern;
+      log.log('error', 'request.failed', {
+        requestId,
+        method,
+        route,
+        status: 500,
+        error: errorName(error),
+      });
+    };
+    const dispatcher = createDispatcher({
+      routes,
+      assets,
+      context: buildCtx,
+      log,
+      random,
+      rateNow: () => clock.nowMs(),
+      lookupSession,
+      checkMutationSession,
+    });
 
     // 5. Start, last: everything that can refuse the composition has run.
     if (schema.status === 'ready') index.start();
@@ -469,6 +519,8 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
 
     return {
       handler: (request, info) => dispatcher(request, info),
+      writeClient,
+      onWriteClientError,
       core: index,
       app,
       routes,

@@ -1197,7 +1197,7 @@ async function oneRequest(h: Harness, i: number): Promise<{ ms: number; ok: bool
     i % 2 === 0 ? `/api/v1/users/${did}/scrobbles?limit=${LIMIT}` : `/api/v1/feed?scope=global&limit=${LIMIT}`;
   const t0 = performance.now();
   try {
-    const r = await h.request(path);
+    const r = await h.request(path, { ip: `2001:db8:${i.toString(16)}::1` });
     const ms = performance.now() - t0;
     const body = r.body as { items?: Array<{ did?: string }>; nextCursor?: unknown } | null;
     const ok =
