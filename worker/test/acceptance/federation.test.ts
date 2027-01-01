@@ -279,7 +279,7 @@ describe('federation acceptance', () => {
     );
   });
 
-  it('bad signature records its retry reason and due time, then recovers before later rejection cases', async () => {
+  it('bad signature records its exact retry state and recovers to an indexed record', async () => {
     const a = await seedAcceptance('signature-retry-recovery');
     const put = await inSocket(a, () =>
       a.kit.externalPut('Alice', SCROBBLE, 'x02', scrobble('Recovery', '2026-01-15T11:59:40Z', 'Björk')),
