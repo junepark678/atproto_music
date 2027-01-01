@@ -20,6 +20,7 @@ export const NETWORK_FILE = join(WORK_DIR, 'network.json');
 export const STACK_LOCK_FILE = join(WORK_DIR, 'start-stack.lock');
 export const E2E_BUNDLE = join(REPO_ROOT, 'worker', 'dist', 'node', 'e2e.mjs');
 const SECRETS_FILE = join(STATE_DIR, 'secrets.json');
+const COMMITS_FILE = join(STATE_DIR, 'jetstream-commits.json');
 const RUNTIME_DIR = join(WORK_DIR, 'run');
 export const CONTROL_TOKEN_FILE = join(STATE_DIR, 'control-token');
 const CONTROL_TOKEN_HEADER = 'x-atmusic-e2e-control-token';
@@ -397,7 +398,7 @@ export async function startStack(): Promise<{ stop(): Promise<void> }> {
       ATMUSIC_ASSETS_DIR: DIST_DIR,
       ATMUSIC_SECRETS_FILE: SECRETS_FILE,
       ATMUSIC_TEST_NOW_MS: String(world?.clock.nowMs()),
-      ATMUSIC_TEST_JETSTREAM_COMMITS: Buffer.from(JSON.stringify(sentCommits)).toString('base64'),
+      ATMUSIC_TEST_JETSTREAM_COMMITS: COMMITS_FILE,
       ATMUSIC_DB: join(STATE_DIR, 'atmusic.db'),
       STATE_DIRECTORY: STATE_DIR,
       XDG_RUNTIME_DIR: RUNTIME_DIR,
@@ -433,6 +434,7 @@ export async function startStack(): Promise<{ stop(): Promise<void> }> {
       throw new Error(`Node e2e bundle did not answer ${originText} within 120000 ms`);
     };
     const spawnNodeBundle = async (): Promise<ChildProcess> => {
+      writeFileSync(COMMITS_FILE, JSON.stringify(sentCommits));
       const proc = spawn(process.execPath, [E2E_BUNDLE, '--init'], {
         cwd: REPO_ROOT,
         env: makeChildEnv(),
