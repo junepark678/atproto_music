@@ -6,7 +6,7 @@ import { ApiClient } from '../../src/api/client';
 import { RefusedError } from '../../src/api/refused';
 import { ListeningNow, NowPlayingCard } from '../../src/components/now-playing';
 import { OutboxService } from '../../src/components/outbox-service';
-import { type RefreshLane, waitAfter } from '../../src/components/refresh-lane';
+import { notBefore, type RefreshLane } from '../../src/components/refresh-lane';
 import { useOutboxOps } from '../../src/components/use-outbox';
 import { usePolledRead } from '../../src/components/use-refresh';
 import SettingsImports from '../../src/routes/settings-imports';
@@ -45,8 +45,11 @@ function startClock() {
   const start = Date.now();
   return () => (Date.now() - start) / 1000;
 }
-const busy = (retryAfterSeconds: number | null, status = 429) =>
-  new RefusedError('Read', status, 'rate_limited', retryAfterSeconds);
+/** A refusal that arrives when it is called. */
+const busy =
+  (retryAfterSeconds: number | null, status = 429) =>
+  () =>
+    new RefusedError('Read', status, 'rate_limited', retryAfterSeconds);
 
 afterEach(() => {
   vi.useRealTimers();
@@ -55,7 +58,7 @@ afterEach(() => {
 });
 
 /** A screen that polls every 30 s. `answers` settle its reads in turn, and every later one succeeds. */
-async function poller(...answers: Promise<unknown>[]) {
+async function poller(...answers: (() => unknown)[]) {
   stubServer((input) => {
     throw new Error(`unexpected request ${String(input)}`);
   });
@@ -69,7 +72,7 @@ async function poller(...answers: Promise<unknown>[]) {
       async () => {
         const answer = answers[reads.length];
         reads.push(now());
-        return waitAfter(await answer);
+        return notBefore(await answer?.());
       },
       30_000,
       [],
@@ -88,7 +91,7 @@ it.each([
   ['a 429 without the header', busy(null), [0, 60]],
   ['a failure that is no refusal', busy(29, 500), [0, 30, 60]],
 ])('reads on after %s at the time it gives, then in its normal rhythm', async (_name, answer, expected) => {
-  const h = await poller(Promise.resolve(answer));
+  const h = await poller(answer);
   await pass(62);
   expect(h.reads).toEqual(expected);
   await h.unmount();
@@ -96,17 +99,17 @@ it.each([
 
 it('starts no second read during a slow one, and obeys its late 429', async () => {
   const slow = Promise.withResolvers<unknown>();
-  const h = await poller(slow.promise);
+  const h = await poller(() => slow.promise);
   await pass(35);
   expect(h.reads).toEqual([0]);
-  slow.resolve(busy(29));
+  slow.resolve(busy(29)());
   await pass(60);
   expect(h.reads).toEqual([0, 64, 94]);
   await h.unmount();
 });
 
 it('sends nothing early when the tab is hidden and shown during the wait', async () => {
-  const h = await poller(Promise.resolve(busy(29)));
+  const h = await poller(busy(29));
   await pass(10);
   show(false);
   await pass(5);
@@ -117,7 +120,7 @@ it('sends nothing early when the tab is hidden and shown during the wait', async
 });
 
 it('waits for the return when the wait ends in a hidden tab', async () => {
-  const h = await poller(Promise.resolve(busy(29)));
+  const h = await poller(busy(29));
   await pass(10);
   show(false);
   await pass(30);
@@ -130,19 +133,19 @@ it('waits for the return when the wait ends in a hidden tab', async () => {
 
 it('obeys a 429 to a read from before the return, whose answer no longer counts', async () => {
   const slow = Promise.withResolvers<unknown>();
-  const h = await poller(slow.promise);
+  const h = await poller(() => slow.promise);
   await pass(5);
   show(false);
   show(true);
   await pass(5);
-  slow.resolve(busy(29));
+  slow.resolve(busy(29)());
   await pass(60);
   expect(h.reads).toEqual([0, 39, 69]);
   await h.unmount();
 });
 
 it('reads at once for a person, and still keeps its own reads back', async () => {
-  const h = await poller(Promise.resolve(busy(29)), Promise.resolve(busy(1)));
+  const h = await poller(busy(29), busy(1));
   await pass(10);
   await act(() => void h.lane.next());
   expect(h.reads).toEqual([0, 10]);
@@ -153,9 +156,9 @@ it('reads at once for a person, and still keeps its own reads back', async () =>
 
 it.each(['before', 'after'])('sends nothing once its screen has gone %s the 429', async (when) => {
   const slow = Promise.withResolvers<unknown>();
-  const h = await poller(slow.promise);
+  const h = await poller(() => slow.promise);
   if (when === 'before') await h.unmount();
-  slow.resolve(busy(29));
+  slow.resolve(busy(29)());
   await pass(1);
   if (when === 'after') await h.unmount();
   await pass(90);
@@ -208,16 +211,36 @@ const operationPath = '/api/v1/operations/op-1';
 function Outbox({ outbox }: { outbox: OutboxService }) {
   return <output>{useOutboxOps(outbox)?.map((op) => op.state) ?? 'loading'}</output>;
 }
-const openOutbox = () => {
-  sessionStorage.setItem(`atmusic:server-operations:${SESSION.did}`, JSON.stringify([row]));
+const openOutbox = (...rows: object[]) => {
+  sessionStorage.setItem(`atmusic:server-operations:${SESSION.did}`, JSON.stringify(rows.length === 0 ? [row] : rows));
   return new OutboxService(SESSION, 'com.example.atmusic');
 };
 const outbox = () => <Outbox outbox={openOutbox()} />;
-const rateLimited = () =>
-  Response.json(
-    { error: { code: 'rate_limited', message: 'slow down', requestId: '00000000-0000-4000-8000-000000000001' } },
-    { status: 429, headers: { 'retry-after': '29' } },
-  );
+const refusalBody = JSON.stringify({
+  error: { code: 'rate_limited', message: 'slow down', requestId: '00000000-0000-4000-8000-000000000001' },
+});
+const rateLimited = (retryAfter = 29, body: BodyInit = refusalBody) =>
+  new Response(body, {
+    status: 429,
+    headers: { 'content-type': 'application/json', 'retry-after': String(retryAfter) },
+  });
+/** A body that ends, or breaks off, when the test says so. */
+function slowBody() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(started) {
+      controller = started;
+    },
+  });
+  return {
+    stream,
+    end: () => {
+      controller.enqueue(new TextEncoder().encode(refusalBody));
+      controller.close();
+    },
+    breakOff: () => controller.error(new TypeError('connection lost')),
+  };
+}
 
 it.each<[string, () => ComponentChildren, string, object, number, Record<string, object>]>([
   [
@@ -287,4 +310,154 @@ it('shows the local rows at once on another screen, while the outbox still waits
   await pass(26);
   expect(reads).toEqual([0, 29, 31]);
   await act(() => render(null, root));
+});
+
+/** Mounts `screen` for the signed-in account at 0 s, with `answer` for the nth request to each path. */
+async function open(
+  screen: () => ComponentChildren,
+  answer: (path: string, nth: number) => Response | Promise<Response>,
+) {
+  const sent: Record<string, number[]> = {};
+  let now = () => 0;
+  stubServer((input) => {
+    const { pathname } = new URL(String(input), 'https://music.test');
+    sent[pathname] ??= [];
+    return answer(pathname, sent[pathname].push(now()));
+  });
+  const state = createAppState();
+  await signIn(SESSION, state);
+  now = startClock();
+  const root = document.createElement('div');
+  const draw = (content: ComponentChildren) =>
+    settle(() => render(<AppStateContext.Provider value={state}>{content}</AppStateContext.Provider>, root));
+  await draw(screen());
+  return { sent, root, draw, unmount: () => settle(() => render(null, root)) };
+}
+
+it('still makes the planned retry after a person’s own read has failed for another reason', async () => {
+  const h = await open(
+    () => <SettingsImports />,
+    (_path, nth) => {
+      if (nth === 1) return rateLimited();
+      if (nth === 2) throw new TypeError('connection lost');
+      return Response.json({ items: [] });
+    },
+  );
+  await pass(10);
+  await settle(() => [...h.root.querySelectorAll('button')].find((b) => b.textContent === 'Try again')!.click());
+  await pass(90);
+  expect(h.sent['/api/v1/imports']).toEqual([0, 10, 29]);
+  expect(h.root.textContent).toContain('No imports yet.');
+  await h.unmount();
+});
+
+it('goes on in the rhythm of the outbox from the retry, though no row has changed', async () => {
+  const h = await open(outbox, (_path, nth) => (nth === 1 ? rateLimited(1) : Response.json(operation('queued'))));
+  await pass(6);
+  expect(h.sent[operationPath]).toEqual([0, 1, 3, 5]);
+  await h.unmount();
+});
+
+it('goes on in the rhythm of the outbox from the retry on a screen opened shortly before it', async () => {
+  const service = openOutbox();
+  const h = await open(
+    () => <Outbox outbox={service} />,
+    (_path, nth) => (nth === 1 ? rateLimited() : Response.json(operation('queued'))),
+  );
+  await pass(5);
+  await h.unmount();
+  await pass(23);
+  await h.draw(<Outbox outbox={service} />);
+  await pass(6);
+  expect(h.sent[operationPath]).toEqual([0, 29, 31, 33]);
+  await h.unmount();
+});
+
+it.each(['breaks off', 'breaks off after 10 s', 'ends after 10 s'])(
+  'keeps to the Retry-After of a refusal whose body %s, from when its headers came',
+  async (end) => {
+    const body = slowBody();
+    const path = `/api/v1/users/${SESSION.did}/now-playing`;
+    const h = await open(
+      () => <NowPlayingCard api={api} did={SESSION.did} owner />,
+      (_path, nth) => (nth === 1 ? rateLimited(45, body.stream) : Response.json({ nowPlaying: null, serverTime: at })),
+    );
+    if (end !== 'breaks off') await pass(10);
+    if (end === 'ends after 10 s') body.end();
+    else body.breakOff();
+    await pass(76);
+    expect(h.sent[path]!.slice(0, 3)).toEqual([0, 45, 75]);
+    await h.unmount();
+  },
+);
+
+it('counts the wait of an account read from the headers too', async () => {
+  const body = slowBody();
+  const h = await open(
+    () => <SettingsLinks />,
+    (_path, nth) => (nth === 1 ? rateLimited(29, body.stream) : Response.json({ items: [] })),
+  );
+  await pass(10);
+  body.end();
+  await pass(20);
+  expect(h.sent['/api/v1/links']).toEqual([0, 29]);
+  await h.unmount();
+});
+
+const secondRow = { ...row, id: 'op-2', seq: 2, uri: `${row.uri}-2` };
+const secondPath = '/api/v1/operations/op-2';
+
+it('counts the wait of an outbox row from its refusal, not from the end of the slowest request', async () => {
+  const slow = Promise.withResolvers<Response>();
+  const service = openOutbox(row, secondRow);
+  const second = () => Response.json({ ...operation('queued'), id: 'op-2' });
+  const h = await open(
+    () => <Outbox outbox={service} />,
+    (path, nth) => {
+      if (path === secondPath) return nth === 1 ? slow.promise : second();
+      return nth === 1 ? rateLimited() : Response.json(operation('queued'));
+    },
+  );
+  await pass(10);
+  slow.resolve(second());
+  await pass(20);
+  expect(h.sent).toEqual({ [operationPath]: [0, 29], [secondPath]: [0, 29] });
+  await h.unmount();
+});
+
+it('starts no request for another outbox row once the headers of a refusal are there', async () => {
+  const body = slowBody();
+  const slow = Promise.withResolvers<Response>();
+  const service = openOutbox(row, secondRow);
+  const h = await open(
+    () => <Outbox outbox={service} />,
+    (path, nth) => {
+      if (path === secondPath) return nth === 1 ? slow.promise : Response.json({ ...operation('queued'), id: 'op-2' });
+      if (path === operationPath) return nth === 1 ? rateLimited(29, body.stream) : Response.json(operation('queued'));
+      throw new Error(`unexpected request ${path}`);
+    },
+  );
+  await pass(1);
+  slow.resolve(Response.json({ ...operation('succeeded'), id: 'op-2' }));
+  await pass(1);
+  body.end();
+  await pass(28);
+  expect(h.sent).toEqual({ [operationPath]: [0, 29], [secondPath]: [0, 29] });
+  await h.unmount();
+});
+
+it('counts a screen that joined a read which is then refused', async () => {
+  const slow = Promise.withResolvers<Response>();
+  const service = openOutbox();
+  const h = await open(
+    () => <Outbox outbox={service} />,
+    (_path, nth) => (nth === 1 ? slow.promise : Response.json(operation('queued'))),
+  );
+  await h.unmount();
+  await h.draw(<Outbox outbox={service} />);
+  await pass(1);
+  slow.resolve(rateLimited(1));
+  await pass(4);
+  expect(h.sent[operationPath]).toEqual([0, 2, 4]);
+  await h.unmount();
 });

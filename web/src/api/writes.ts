@@ -1,6 +1,6 @@
 import type { Did } from '@atmusic/core/api-types';
 import { sessionClient, sessionFetch } from '../session/client';
-import { refused } from './refused';
+import { refused, refusedByHeaders } from './refused';
 
 export interface ServerOperation {
   id: string;
@@ -156,6 +156,6 @@ export async function getOperation(id: string, did: Did, signal?: AbortSignal): 
     { cache: 'no-store', signal },
     did,
   );
-  if (!response.ok) throw await refused('Operation request failed', response);
+  if (!response.ok) throw refusedByHeaders('Operation request failed', response);
   return decodeOperation(await response.json());
 }

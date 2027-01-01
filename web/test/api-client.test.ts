@@ -294,7 +294,8 @@ it('maps 422 envelope to ApiError with fields', async () => {
   const proxied = fakeServer(() => new Response('<p>busy</p>', { status: 503, headers: { 'retry-after': '7' } }));
   const proxyError = (await rejection(proxied.client.feed())) as ApiDecodeError;
   expect(proxyError).toBeInstanceOf(ApiDecodeError);
-  expect([proxyError.status, proxyError.retryAfterSeconds]).toEqual([503, 7]);
+  expect(proxyError.status).toBe(503);
+  expect(proxyError.notBefore! - performance.now()).toSatisfy((ms: number) => ms > 6_000 && ms <= 7_000);
   const badCursor = fakeServer(() => json(400, example('error-400')));
   const cursorError = (await rejection(badCursor.client.feed({ cursor: 'tampered' }))) as ApiError;
   expect([cursorError.status, cursorError.code, cursorError.fields]).toEqual([400, 'bad_request', undefined]);

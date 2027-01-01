@@ -50,7 +50,7 @@ import type {
 import { ApiError as CoreApiError, type ErrorCode, isErrorCode } from '@atmusic/core/errors';
 import type { Session } from '../session/client';
 import { sessionFetch } from '../session/client';
-import { parseRetryAfter } from './refused';
+import { parseRetryAfter, retryTime } from './refused';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -69,6 +69,8 @@ export class ApiError extends CoreApiError {
     readonly retryAfterSeconds: number | null,
     /** The route that failed, for example `GET /api/v1/feed`. */
     readonly endpoint: string,
+    /** See retryTime. */
+    readonly notBefore: number | null = retryTime(status, retryAfterSeconds),
   ) {
     super(code, message, fields, status);
     this.name = 'ApiError';
@@ -83,8 +85,8 @@ export class ApiDecodeError extends Error {
     /** JSON path of the offending value, `$` for the whole body. */
     readonly path: string,
     readonly reason: string,
-    /** Parsed `Retry-After` of a refusal without a valid envelope, such as one from a proxy. */
-    readonly retryAfterSeconds: number | null = null,
+    /** See retryTime: set for a refusal without a valid envelope, such as one from a proxy. */
+    readonly notBefore: number | null = null,
   ) {
     super(`${endpoint} (${status}): ${path} ${reason}`);
     this.name = 'ApiDecodeError';
@@ -96,6 +98,8 @@ export class ApiNetworkError extends Error {
   constructor(
     readonly endpoint: string,
     override readonly cause: unknown,
+    /** See retryTime: set when a refusal broke off after its headers. */
+    readonly notBefore: number | null = null,
   ) {
     super(`${endpoint}: network request failed`);
     this.name = 'ApiNetworkError';
@@ -736,6 +740,9 @@ export class ApiClient {
     } catch (error) {
       throw new ApiNetworkError(endpoint, error);
     }
+    // Counted from here, however long the body takes.
+    const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
+    const notBefore = retryTime(response.status, retryAfterSeconds);
 
     // Reading the body is still transport: an abort or a dropped connection
     // mid-body is a (retryable) network failure, not contract drift.
@@ -743,15 +750,14 @@ export class ApiClient {
     try {
       text = await response.text();
     } catch (error) {
-      throw new ApiNetworkError(endpoint, error);
+      throw new ApiNetworkError(endpoint, error, notBefore);
     }
     if (response.ok && call.emptyBody && response.status === call.expect) return undefined as T;
-    const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
     let body: unknown;
     try {
       body = JSON.parse(text);
     } catch {
-      throw new ApiDecodeError(endpoint, response.status, '$', 'is not JSON', retryAfterSeconds);
+      throw new ApiDecodeError(endpoint, response.status, '$', 'is not JSON', notBefore);
     }
 
     if (!response.ok) {
@@ -760,11 +766,20 @@ export class ApiClient {
         envelope = errorEnvelope(body, '$');
       } catch (error) {
         if (error instanceof DecodeIssue)
-          throw new ApiDecodeError(endpoint, response.status, error.path, error.reason, retryAfterSeconds);
+          throw new ApiDecodeError(endpoint, response.status, error.path, error.reason, notBefore);
         throw error;
       }
       const e: ErrorBody = envelope.error;
-      throw new ApiError(e.code, e.message, e.fields, response.status, e.requestId, retryAfterSeconds, endpoint);
+      throw new ApiError(
+        e.code,
+        e.message,
+        e.fields,
+        response.status,
+        e.requestId,
+        retryAfterSeconds,
+        endpoint,
+        notBefore,
+      );
     }
     if (response.status !== call.expect) {
       throw new ApiDecodeError(endpoint, response.status, '$', `status must be ${call.expect}`);
