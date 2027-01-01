@@ -112,7 +112,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public"
@@ -216,7 +229,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           },
           "502": {
             "description": "The upstream request permanently failed.",
@@ -307,7 +333,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -460,6 +499,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -528,7 +595,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -609,7 +689,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -699,7 +792,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -760,7 +866,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -842,7 +961,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -924,7 +1056,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -1021,7 +1166,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -1138,10 +1296,13 @@
                   "pattern": "^[0-9]+$"
                 }
               }
-            }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           },
           "503": {
-            "description": "New-DID admission is exhausted (50 per hour or 1,024 pending snapshot jobs).",
+            "description": "New-DID admission is exhausted, or the process-wide pending write admission limit was reached before dispatch.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1150,6 +1311,9 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/error-queue-full"
+                  },
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
                   }
                 }
               }
@@ -1166,7 +1330,11 @@
                   "service_busy"
                 ]
               }
-            }
+            },
+            "x-error-codes": [
+              "queue_full",
+              "service_busy"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -1231,7 +1399,20 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         },
         "x-auth-mode": "public",
@@ -1454,6 +1635,40 @@
             "x-error-codes": [
               "oauth_upstream"
             ]
+          },
+          "503": {
+            "description": "The process-wide pending write admission limit was reached before dispatch; no auth state was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "service_busy": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  },
+                  "fixture": {
+                    "$ref": "#/components/examples/error-503-service-busy"
+                  }
+                }
+              }
+            },
+            "x-error-codes": [
+              "service_busy"
+            ],
+            "headers": {
+              "Retry-After": {
+                "required": false,
+                "description": "Seconds before retrying when the error code is service_busy.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                },
+                "x-required-for-error-codes": [
+                  "service_busy"
+                ]
+              }
+            }
           }
         }
       }
@@ -1742,6 +1957,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -1837,6 +2080,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -2202,6 +2473,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       },
@@ -2329,6 +2628,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -2508,6 +2835,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       },
@@ -2638,6 +2993,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -2817,6 +3200,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3154,6 +3565,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3502,6 +3941,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3689,6 +4156,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3876,6 +4371,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -3992,6 +4515,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -4108,6 +4659,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -4224,6 +4803,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -4340,6 +4947,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -4545,6 +5180,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -4720,6 +5383,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -5043,6 +5734,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -5242,6 +5961,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       },
@@ -5356,6 +6103,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -5613,6 +6388,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -6046,6 +6849,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -6174,6 +7005,34 @@
                 ]
               }
             }
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
+            ]
           }
         }
       }
@@ -6246,6 +7105,14 @@
                   "type": "string"
                 },
                 "example": "no-store"
+              },
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
               }
             },
             "content": {
@@ -6326,32 +7193,6 @@
             },
             "x-error-codes": [
               "unauthenticated"
-            ]
-          },
-          "429": {
-            "description": "Rate limited",
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string"
-                },
-                "example": "no-store"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "examples": {
-                  "fixture": {
-                    "$ref": "#/components/examples/error-429"
-                  }
-                }
-              }
-            },
-            "x-error-codes": [
-              "rate_limited"
             ]
           }
         },
@@ -6448,6 +7289,34 @@
             },
             "x-error-codes": [
               "validation_failed"
+            ]
+          },
+          "429": {
+            "description": "The request rate limit was exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "examples": {
+                  "fixture": {
+                    "$ref": "#/components/examples/error-429"
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "description": "Seconds until the applicable request or mutation limit admits another request.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9]+$"
+                }
+              }
+            },
+            "x-error-codes": [
+              "rate_limited"
             ]
           }
         },

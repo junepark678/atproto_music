@@ -236,7 +236,7 @@ CONTRACT_VERSION = '1.2.0'
 # The v1.1 entries are frozen in MVP.md and API.md as amended by ADR 0004 §9
 # (A3, A8, A9, A10, N1–N3); ADR 0005 B14 keeps every one of them.
 V11_STATUSES = {
-    ('GET', '/api/v1/cover-art/{releaseMbid}'): {200, 404, 422},
+    ('GET', '/api/v1/cover-art/{releaseMbid}'): {200, 404, 422, 429},
     ('GET', '/health/live'): {200},
     ('GET', '/health/ready'): {200, 503},
     ('GET', '/api/v1/meta'): {200, 429},
@@ -260,51 +260,50 @@ V11_STATUSES = {
 # credential, link and import routes, and the JWKS document.
 V12_STATUSES = {
     ('GET', '/api/v1/users/{did}/now-playing'): {200, 422, 429},
-    ('GET', '/api/v1/feed/now-playing'): {200, 401, 429},
+    ('GET', '/api/v1/feed/now-playing'): {200, 401},
     ('GET', '/oauth/jwks.json'): {200},
-    ('POST', '/api/v1/auth/start'): {200, 400, 403, 413, 422, 429, 502},
+    ('POST', '/api/v1/auth/start'): {200, 400, 403, 413, 422, 429, 502, 503},
     ('GET', '/oauth/callback'): {303, 403, 502},
     ('GET', '/api/v1/auth/session'): {200, 401},
-    ('POST', '/api/v1/auth/logout'): {204, 400, 401, 403, 413},
-    ('DELETE', '/api/v1/account/connection'): {204, 401, 403},
+    ('POST', '/api/v1/auth/logout'): {204, 400, 401, 403, 413, 429},
+    ('DELETE', '/api/v1/account/connection'): {204, 401, 403, 429},
     ('POST', '/api/v1/scrobbles'): {202, 400, 401, 403, 409, 413, 422, 429, 503},
-    ('DELETE', '/api/v1/scrobbles/{id}'): {202, 401, 403, 404, 422, 503},
-    ('PUT', '/api/v1/follows/{did}'): {202, 401, 403, 422, 503},
-    ('DELETE', '/api/v1/follows/{did}'): {202, 401, 403, 422, 503},
-    ('PUT', '/api/v1/loves'): {202, 400, 401, 403, 413, 422, 503},
-    ('DELETE', '/api/v1/loves'): {202, 401, 403, 422, 503},
-    ('PUT', '/api/v1/account/indexing'): {202, 400, 401, 403, 413, 422, 503},
+    ('DELETE', '/api/v1/scrobbles/{id}'): {202, 401, 403, 404, 422, 429, 503},
+    ('PUT', '/api/v1/follows/{did}'): {202, 401, 403, 422, 429, 503},
+    ('DELETE', '/api/v1/follows/{did}'): {202, 401, 403, 422, 429, 503},
+    ('PUT', '/api/v1/loves'): {202, 400, 401, 403, 413, 422, 429, 503},
+    ('DELETE', '/api/v1/loves'): {202, 401, 403, 422, 429, 503},
+    ('PUT', '/api/v1/account/indexing'): {202, 400, 401, 403, 413, 422, 429, 503},
     ('GET', '/api/v1/operations/{id}'): {200, 401, 404},
     ('GET', '/api/v1/account'): {200, 401},
-    ('PATCH', '/api/v1/account'): {200, 400, 401, 403, 409, 413, 422},
+    ('PATCH', '/api/v1/account'): {200, 400, 401, 403, 409, 413, 422, 429},
     ('GET', '/api/v1/account/ignored-listens'): {200, 400, 401, 422},
     ('GET', '/api/v1/account/credentials'): {200, 401},
-    ('POST', '/api/v1/account/app-passwords'): {201, 400, 401, 403, 413, 422},
-    ('DELETE', '/api/v1/account/app-passwords/{id}'): {204, 401, 403, 404},
-    ('POST', '/api/v1/account/listenbrainz-tokens'): {201, 400, 401, 403, 413, 422},
-    ('DELETE', '/api/v1/account/listenbrainz-tokens/{id}'): {204, 401, 403, 404},
-    ('POST', '/api/v1/account/lastfm-apps'): {201, 400, 401, 403, 413, 422},
-    ('DELETE', '/api/v1/account/lastfm-apps/{apiKey}'): {204, 401, 403, 404},
-    ('DELETE', '/api/v1/account/lastfm-sessions/{id}'): {204, 401, 403, 404},
-    ('POST', '/api/v1/lastfm/authorize'): {200, 400, 401, 403, 404, 413, 422},
+    ('POST', '/api/v1/account/app-passwords'): {201, 400, 401, 403, 413, 422, 429},
+    ('DELETE', '/api/v1/account/app-passwords/{id}'): {204, 401, 403, 404, 429},
+    ('POST', '/api/v1/account/listenbrainz-tokens'): {201, 400, 401, 403, 413, 422, 429},
+    ('DELETE', '/api/v1/account/listenbrainz-tokens/{id}'): {204, 401, 403, 404, 429},
+    ('POST', '/api/v1/account/lastfm-apps'): {201, 400, 401, 403, 413, 422, 429},
+    ('DELETE', '/api/v1/account/lastfm-apps/{apiKey}'): {204, 401, 403, 404, 429},
+    ('DELETE', '/api/v1/account/lastfm-sessions/{id}'): {204, 401, 403, 404, 429},
+    ('POST', '/api/v1/lastfm/authorize'): {200, 400, 401, 403, 404, 413, 422, 429},
     ('GET', '/api/v1/links'): {200, 401},
-    ('POST', '/api/v1/links/lastfm/start'): {200, 401, 403, 503},
+    ('POST', '/api/v1/links/lastfm/start'): {200, 401, 403, 429, 503},
     ('GET', '/api/v1/links/lastfm/callback'): {303, 400, 401, 403, 502, 503},
-    ('POST', '/api/v1/links/listenbrainz'): {201, 400, 401, 403, 413, 422, 502},
-    ('PATCH', '/api/v1/links/{id}'): {200, 400, 401, 403, 404, 413, 422},
-    ('DELETE', '/api/v1/links/{id}'): {204, 401, 403, 404},
+    ('POST', '/api/v1/links/listenbrainz'): {201, 400, 401, 403, 413, 422, 429, 502},
+    ('PATCH', '/api/v1/links/{id}'): {200, 400, 401, 403, 404, 413, 422, 429},
+    ('DELETE', '/api/v1/links/{id}'): {204, 401, 403, 404, 429},
     ('GET', '/api/v1/imports'): {200, 401},
-    ('POST', '/api/v1/imports'): {202, 400, 401, 403, 409, 413, 422, 503},
+    ('POST', '/api/v1/imports'): {202, 400, 401, 403, 409, 413, 422, 429, 503},
     ('POST', '/api/v1/imports/upload'): {202, 401, 403, 409, 413, 422, 429, 503, 507},
     ('GET', '/api/v1/imports/{id}'): {200, 401, 404},
-    ('POST', '/api/v1/imports/{id}/cancel'): {200, 401, 403, 404},
-    ('POST', '/api/v1/imports/{id}/resume'): {200, 401, 403, 404},
+    ('POST', '/api/v1/imports/{id}/cancel'): {200, 401, 403, 404, 429},
+    ('POST', '/api/v1/imports/{id}/resume'): {200, 401, 403, 404, 429},
 }
-# The Node bridge can reject any application mutation before dispatch when its
-# process-wide pending-write admission reaches 1,024. Notify keeps queue_full;
-# sign-in start has its own admission policy and is excluded.
+# The Node bridge can reject every application write, including sign-in start,
+# before dispatch when its process-wide pending-write admission reaches 1,024.
 for method, path in tuple(V12_STATUSES):
-    if method in {'POST', 'PUT', 'PATCH', 'DELETE'} and path not in {'/api/v1/auth/start'}:
+    if method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
         V12_STATUSES[(method, path)] = V12_STATUSES[(method, path)] | {503}
 EXPECTED_STATUSES = {**V11_STATUSES, **V12_STATUSES}
 
@@ -322,6 +321,8 @@ REQUIRED_ERROR_CODES = {
     ('POST', '/api/v1/scrobbles', 400): {'idempotency_key_required', 'invalid_idempotency_key'},
     ('POST', '/api/v1/scrobbles', 409): {'idempotency_conflict'},
     ('POST', '/api/v1/scrobbles', 429): {'rate_limited'},
+    ('POST', '/api/v1/notify', 503): {'queue_full', 'service_busy'},
+    ('POST', '/api/v1/auth/start', 503): {'service_busy'},
     ('POST', '/api/v1/auth/start', 403): {'csrf_failed', 'signin_not_allowed'},
     ('POST', '/api/v1/auth/start', 502): {'oauth_upstream'},
     ('GET', '/oauth/callback', 403): {'oauth_binding_mismatch', 'signin_not_allowed'},
@@ -543,9 +544,14 @@ def route_inventory(spec, mvp=None, api=None):
     disposition = found[('GET', '/api/v1/users/{did}/export')]['responses']['200']['headers'].get('Content-Disposition', {})
     require(disposition.get('required') is True and disposition.get('schema') == {'const': 'attachment; filename="music-export.json"'},
             'route_inventory: export must be the music-export.json attachment (A9)')
-    for key in [('POST', '/api/v1/notify'), ('POST', '/api/v1/auth/start'), ('POST', '/api/v1/imports/upload')]:
-        retry = found[key]['responses']['429'].get('headers', {}).get('Retry-After', {})
+    for key, operation in found.items():
+        if '429' not in operation['responses']:
+            continue
+        response = dereference(spec, operation['responses']['429'])
+        retry = dereference(spec, response.get('headers', {}).get('Retry-After', {}))
         require(retry.get('required') is True, f'route_inventory: {key} 429 must declare Retry-After')
+        require('rate_limited' in response.get('x-error-codes', []),
+                f'route_inventory: {key} 429 must declare rate_limited')
     for key in [('GET', '/oauth/callback'), ('GET', '/api/v1/links/lastfm/callback')]:
         location = found[key]['responses']['303'].get('headers', {}).get('Location', {})
         require(location.get('required') is True and 'content' not in found[key]['responses']['303'],
@@ -825,6 +831,11 @@ def session_access(spec):
         if key in WRITE_ROUTES:
             require(202 in statuses and responses['202']['content']['application/json']['schema'] == {'$ref': '#/components/schemas/Accepted'}
                     and 'publication_disabled' in codes(503), f'session_access: write {key} must answer 202 Accepted and 503 publication_disabled')
+        if key[0] in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+            require(503 in statuses and 'service_busy' in codes(503),
+                    f'session_access: application write {key} must answer 503 service_busy')
+        if 429 in statuses:
+            require('rate_limited' in codes(429), f'session_access: {key} 429 must be rate_limited')
     for (method, path, status), required in REQUIRED_ERROR_CODES.items():
         declared = set(found[(method, path)]['responses'][str(status)].get('x-error-codes', []))
         require(required <= declared, f'session_access: {method} {path} {status} must declare error codes {sorted(required - declared)}')
@@ -952,14 +963,20 @@ def response_examples(spec, validator_type, checker, validated, cases=None):
     return total, negative_count, request_count
 
 
+def _check_declared_headers(spec, validator_type, checker, response, headers, key, error_code=None):
+    for name, header in response.get('headers', {}).items():
+        header = dereference(spec, header)
+        conditional = error_code in header.get('x-required-for-error-codes', [])
+        require(not header.get('required') and not conditional or name in headers,
+                f'response_examples: missing {name} for {key}')
+        if name in headers:
+            validate(headers[name], header['schema'], spec, validator_type, checker, f'{key} {name}')
+
+
 def _check_case(spec, validator_type, checker, validated, found, case, key):
     response = dereference(spec, found[key[:2]]['responses'][str(key[2])])
     headers = case.get('headers', {})
-    for name, header in response.get('headers', {}).items():
-        header = dereference(spec, header)
-        require(not header.get('required') or name in headers, f'response_examples: missing {name} for {key}')
-        if name in headers:
-            validate(headers[name], header['schema'], spec, validator_type, checker, f'{key} {name}')
+    _check_declared_headers(spec, validator_type, checker, response, headers, key)
     if 'content' not in response:
         require(case.get('body', 'missing') is None and 'example' not in case, f'response_examples: {key} must have no response body')
         return 0
@@ -986,10 +1003,7 @@ def _check_case(spec, validator_type, checker, validated, found, case, key):
         require(value['error']['code'] in allowed, f'response_examples: {key} fixture code {value["error"]["code"]} is not in x-error-codes {allowed}')
         fixture_codes.add(value['error']['code'])
     envelope = value.get('error') if isinstance(value.get('error'), dict) else {}
-    for name, header in response.get('headers', {}).items():
-        required_codes = header.get('x-required-for-error-codes', [])
-        if envelope.get('code') in required_codes:
-            require(name in headers, f'response_examples: missing conditional {name} for {key}')
+    _check_declared_headers(spec, validator_type, checker, response, headers, key, envelope.get('code'))
     # Deliberately replace a required field with a boolean. Every response
     # must reject this type change, including nested error envelopes.
     corrupt = deepcopy(value)
@@ -1011,6 +1025,15 @@ def _check_case(spec, validator_type, checker, validated, found, case, key):
         if allowed is not None:
             require(value['error']['code'] in allowed, f'response_examples: {key} {example_label} code {value["error"]["code"]} is not in x-error-codes {allowed}')
             fixture_codes.add(value['error']['code'])
+        _check_declared_headers(
+            spec,
+            validator_type,
+            checker,
+            response,
+            variant.get('headers', {}),
+            f'{key} {example_label}',
+            value.get('error', {}).get('code') if isinstance(value.get('error'), dict) else None,
+        )
         corrupt = deepcopy(value)
         corrupt[first] = False
         require(bool(list(schema_validator(spec, media['schema'], validator_type, checker).iter_errors(corrupt))), f'response_examples: alternative wrong field type accepted for {key}')
@@ -1416,6 +1439,14 @@ def prove_failure_detection(spec, validator_type, checker):
     no_key = deepcopy(spec)
     no_key['paths']['/api/v1/scrobbles']['post']['parameters'] = [p for p in no_key['paths']['/api/v1/scrobbles']['post']['parameters']
                                                                   if p != {'$ref': '#/components/parameters/IdempotencyKey'}]
+    no_cover_art_rate = deepcopy(spec)
+    no_cover_art_rate['paths']['/api/v1/cover-art/{releaseMbid}']['get']['responses'].pop('429')
+    no_session_mutation_rate = deepcopy(spec)
+    no_session_mutation_rate['paths']['/api/v1/account/app-passwords']['post']['responses'].pop('429')
+    no_auth_start_busy = deepcopy(spec)
+    no_auth_start_busy['paths']['/api/v1/auth/start']['post']['responses'].pop('503')
+    no_notify_service_busy = deepcopy(spec)
+    no_notify_service_busy['paths']['/api/v1/notify']['post']['responses']['503']['x-error-codes'].remove('service_busy')
     ungated = deepcopy(spec)
     ungated['paths']['/api/v1/follows/{did}']['put']['responses']['503']['x-error-codes'] = ['not_ready']
     no_cancelled = deepcopy(spec)
@@ -1430,6 +1461,10 @@ def prove_failure_detection(spec, validator_type, checker):
             ('JWK with a private member', private_jwk, public_access),
             ('PUT /api/v1/loves without CSRF', no_csrf, session_access),
             ('POST /api/v1/scrobbles without Idempotency-Key', no_key, session_access),
+            ('cover-art 429 removed', no_cover_art_rate, route_inventory),
+            ('session mutation 429 removed', no_session_mutation_rate, route_inventory),
+            ('auth/start 503 removed', no_auth_start_busy, route_inventory),
+            ('notify service_busy answer removed', no_notify_service_busy, session_access),
             ('ungated follow write', ungated, session_access),
             ('Operation without cancelled', no_cancelled, session_access)]:
         try:
@@ -1438,6 +1473,12 @@ def prove_failure_detection(spec, validator_type, checker):
             continue
         raise ContractError('Failure detection did not reject ' + label)
     cases = load_cases()
+    missing_alternative_retry = deepcopy(cases)
+    notify_busy_case = next(
+        case for case in missing_alternative_retry[V11_CASES]
+        if case['method'] == 'POST' and case['path'] == '/api/v1/notify' and case['status'] == 503
+    )
+    notify_busy_case['alternatives'][0]['headers'].pop('Retry-After')
     for label, run in [
             ('following feed without viewer', lambda: query_examples(spec, validator_type, checker, set(), override={'scope': 'following', 'limit': 20})),
             ('stale top-level example file', lambda: example_inventory(spec, set(spec['components']['examples']),
@@ -1448,6 +1489,7 @@ def prove_failure_detection(spec, validator_type, checker):
                 V11_CASES: cases[V11_CASES] + [cases[V12_CASES][-1]], V12_CASES: cases[V12_CASES][:-1]})),
             ('missing v1.2 case', lambda: response_examples(spec, validator_type, checker, set(), cases={
                 V11_CASES: cases[V11_CASES], V12_CASES: [c for c in cases[V12_CASES] if (c['method'], c['path'], c['status']) != ('POST', '/api/v1/imports/upload', 507)]})),
+            ('alternative service_busy without Retry-After', lambda: response_examples(spec, validator_type, checker, set(), cases=missing_alternative_retry)),
             ('signin_not_allowed fixture dropped', lambda: response_examples(spec_without_alternative(spec, '/api/v1/auth/start', 'post', '403', 'signin'),
                                                                              validator_type, checker, set(), cases=cases)),
             ('settings lexicon with tid key', lambda: lexicons({**_lexicon_documents(), 'settings': _mutated_settings('key', 'tid')})),

@@ -27,7 +27,10 @@
     "method": "GET",
     "path": "/api/v1/meta",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -57,7 +60,10 @@
     "method": "GET",
     "path": "/api/v1/resolve",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -87,7 +93,10 @@
     "method": "GET",
     "path": "/api/v1/scrobbles/{id}",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -111,7 +120,10 @@
     "method": "GET",
     "path": "/api/v1/users/{did}/scrobbles",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -135,7 +147,10 @@
     "method": "GET",
     "path": "/api/v1/feed",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -159,7 +174,10 @@
     "method": "GET",
     "path": "/api/v1/users/{did}/profile",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -177,7 +195,10 @@
     "method": "GET",
     "path": "/api/v1/users/{did}/stats",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -201,7 +222,10 @@
     "method": "GET",
     "path": "/api/v1/users/{did}/following",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -225,7 +249,10 @@
     "method": "GET",
     "path": "/api/v1/users/{did}/followers",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -253,7 +280,10 @@
     "method": "GET",
     "path": "/api/v1/users/{did}/export",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "POST",
@@ -285,7 +315,7 @@
     "status": 429,
     "example": "error-429",
     "headers": {
-      "Retry-After": "20"
+      "Retry-After": "60"
     }
   },
   {
@@ -295,7 +325,10 @@
     "example": "error-queue-full",
     "alternatives": [
       {
-        "example": "error-503-service-busy"
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
       }
     ]
   },
@@ -318,7 +351,10 @@
     "method": "GET",
     "path": "/api/v1/records/status",
     "status": 429,
-    "example": "error-429"
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   },
   {
     "method": "GET",
@@ -345,5 +381,14 @@
     "path": "/api/v1/cover-art/{releaseMbid}",
     "status": 422,
     "example": "error-422"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/cover-art/{releaseMbid}",
+    "status": 429,
+    "example": "error-429",
+    "headers": {
+      "Retry-After": "60"
+    }
   }
 ]

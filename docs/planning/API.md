@@ -43,7 +43,7 @@ RecordStatus = {uri: ListenUri, state: "indexed"|"pending"|"absent"|"excluded"|"
 
 Lists use default `limit=20`, maximum 100 and `cursor`. Statistics top lists use default `limit=10`, maximum 100, without cursor. `limit=0`, negative, noninteger or above maximum returns 422; do not silently clamp.
 
-No v1.1 read route reads a session, cookie, CSRF token or Origin header, so no v1.1 read route returns 401 or 403. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16); public v1.1 read responses are byte-identical with and without a session cookie.
+No v1.1 read route uses a session cookie for authorization or to change its resource payload, so no v1.1 read route returns 401 or 403. The Node host may look up the cookie only to choose the rate-limit budget; successful public-read payloads remain byte-identical with or without a session cookie. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16).
 
 ## Endpoints and outcomes
 
@@ -65,7 +65,7 @@ No v1.1 read route reads a session, cookie, CSRF token or Origin header, so no v
 | GET `/api/v1/users/{did}/following` | `limit`, `cursor` | 200 Page<Follow> |
 | GET `/api/v1/users/{did}/followers` | `limit`, `cursor` | 200 Page<Follow> |
 | GET `/api/v1/users/{did}/export` | DID | 200 `{schemaVersion:1,did:DID,exportedAt:timestamp,indexing:Indexing,scrobbles:Scrobble[],follows:Follow[]}`, attachment `music-export.json`, `Cache-Control: no-store`; unknown/inactive 404 (A9, N3) |
-| POST `/api/v1/notify` | NotifyInput, at most 2 KiB | 202 NotifyAccepted; malformed JSON 400, body over 2 KiB 413, unknown field or invalid/unconfigured URI or DID 422, rate limited 429 with `Retry-After`, new-DID admission exhausted 503 `queue_full` (N1) |
+| POST `/api/v1/notify` | NotifyInput, at most 2 KiB | 202 NotifyAccepted; malformed JSON 400, body over 2 KiB 413, unknown field or invalid/unconfigured URI or DID 422, rate limited 429 with `Retry-After`, new-DID admission exhausted 503 `queue_full`, or bridge admission full 503 `service_busy` with `Retry-After` (N1) |
 | GET `/api/v1/records/status` | `uri` | 200 RecordStatus, `Cache-Control: no-store`; invalid URI 422 (N2) |
 
 Disconnect retains only the minimal DID suppression marker needed to prevent automatic reingestion; it does not claim erasure from the external PDS or other services. Export contains the owner's indexed public records and snapshot indexing metadata, with no credentials. See [account control limits](../account-controls.md).
@@ -74,9 +74,9 @@ Disconnect (A10): the owner writes the repo-signed `<prefix>.settings/self` reco
 
 Notify (N1) is an untrusted hint: it can only make the AppView check public signed truth and cannot inject data. `{uri}` must name a record in a configured collection; `{did}` admits an unknown DID, or schedules a snapshot when the last one is over 24 hours old. Limits are 60 requests per minute per client IP (`CF-Connecting-IP`) and 600 per hour per DID; new DIDs enter only through admission (50 per hour, at most 1,024 pending snapshot jobs). A suppressed DID's non-settings hints are accepted with 202 and ignored.
 
-On the Node host, application writes have a process-wide limit of 1,024 unacknowledged HTTP requests. A further write gets 503 `service_busy` with `Retry-After: 1` before its body is consumed or its handler runs. One client can hold at most 128 of them: the signed-in account on `/api/v1/`, otherwise the client IP (the Last.fm and ListenBrainz routes do not read the session cookie). The slot is held through the response and released on completion, error or disconnect. Notify retains its `queue_full` response when its own queue is full; the bridge answers `service_busy` first when write admission is full.
+On the Node host, application writes have a process-wide limit of 1,024 unacknowledged HTTP requests. A further write gets 503 `service_busy` with `Retry-After: 1` before its body is consumed or its handler runs. One client can hold at most 128 of them: the signed-in account on `/api/v1/`, otherwise the client IP (the Last.fm and ListenBrainz routes do not read the session cookie). The slot is held through response `finish` or terminal `close` and released after the handler settles. Notify can answer 503 `queue_full` when new-DID admission is full; the bridge can answer 503 `service_busy` when write admission is full, including on `POST /api/v1/auth/start`.
 
-Application mutations are limited to 60 per fixed minute per authenticated DID across sessions. Anonymous public `/api/v1` reads are limited to 120 per fixed minute per trusted client IP (IPv6 keys use /64). Retry-After is the whole seconds to the next minute boundary. Counters are process-local, expire after a minute idle and retain at most 10,000 keys per counter, evicting the least recently touched key at capacity. Health, OAuth, static assets, Last.fm, ListenBrainz, notify, sign-in start and the admin socket keep their own limits. Public read answers do not depend on cookies; the server checks the session cookie only to choose the signed-in or anonymous budget.
+Application mutations that pass the session and CSRF/Origin checks are limited to 60 per fixed minute per authenticated DID across sessions; a refused session or CSRF check does not consume that budget. Each session mutation can answer 429 `rate_limited` with `Retry-After` before body parsing, session renewal or mutation. Public `/api/v1` reads, including cover art, are limited to 120 per fixed minute per trusted client IP when no valid session is present (IPv6 keys use /64); these 429 answers also include `Retry-After`. It is the public resource payload and authorization that do not depend on cookies; the Node host checks a session only to choose the signed-in or anonymous budget. Retry-After is the whole seconds to the next minute boundary. Counters are process-local, expire after a minute idle and retain at most 10,000 keys per counter, evicting the least recently touched key at capacity. Health, OAuth, static assets, Last.fm, ListenBrainz, notify, sign-in start and the admin socket keep their own limits.
 
 `/api/v1/meta` includes the full frozen shape and advertises only initialized capabilities. Empty global indexing begins as recovering, not a fabricated current state. Unknown collection owner DIDs do not cause unbounded implicit network fetching.
 
@@ -145,7 +145,7 @@ The existing [`link.json`](../../api/examples/v1.2/link.json) fixture shows a cu
 | Route | Auth | Request | Success payload / status |
 | --- | --- | --- | --- |
 | GET `/oauth/jwks.json` | none | none | 200 `{keys: [{kty:"EC", crv:"P-256", x, y, kid, alg:"ES256", use:"sig"}]}`, never `d` (§5.4) |
-| POST `/api/v1/auth/start` | Origin only | `{handle}` | 200 `{authorizeUrl}` and the `__Host-atmusic_oauth` cookie; 403 `csrf_failed` or `signin_not_allowed`, 422 `fields.handle`, 429 (10/min per IP), 502 `oauth_upstream` |
+| POST `/api/v1/auth/start` | Origin only | `{handle}` | 200 `{authorizeUrl}` and the `__Host-atmusic_oauth` cookie; 403 `csrf_failed` or `signin_not_allowed`, 422 `fields.handle`, 429 (10/min per IP), 502 `oauth_upstream`, 503 `service_busy` with `Retry-After` |
 | GET `/oauth/callback` | `__Host-atmusic_oauth` | `state`, `code`, `iss` or `error` | 303 to `/` (or `/signin?error=denied`) with the session cookie; 403 `oauth_binding_mismatch` or `signin_not_allowed`, 502 `oauth_upstream` |
 | GET `/api/v1/auth/session` | session | none | 200 Session; 401 |
 | POST `/api/v1/auth/logout` | session + CSRF | `{everywhere?}` | 204 |
