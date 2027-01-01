@@ -25,13 +25,26 @@ const CALLBACK_TEXT: Readonly<Record<string, string>> = {
 };
 const CALLBACK_FALLBACK = 'Sign-in did not complete. Check your handle and try again.';
 
-/** The same for each status POST /api/v1/auth/start refuses with. */
-const START_TEXT: Readonly<Record<number, string>> = {
-  403: CALLBACK_TEXT.not_allowed!,
-  422: 'No account uses this handle. Check the spelling and try again.',
-  429: 'Too many sign-in attempts. Wait a minute and try again.',
-  502: 'Your account could not be looked up right now. The handle may be correct, so try again in a moment.',
-};
+/**
+ * The same for each refusal of POST /api/v1/auth/start. A 422 is a malformed
+ * handle, one without an account or one its account does not claim, and a 502
+ * is a failed lookup or a failed provider; the code does not say which.
+ */
+function startText({ status, code }: SignInStartError): string | undefined {
+  switch (status) {
+    case 403:
+      if (code === 'signin_not_allowed') return CALLBACK_TEXT.not_allowed;
+      return code === 'csrf_failed' ? 'This page could not start the sign-in. Reload it and try again.' : undefined;
+    case 422:
+      return 'This handle could not be matched to an account. Check the spelling and try again.';
+    case 429:
+      return 'Too many sign-in attempts. Wait a minute and try again.';
+    case 502:
+      return 'Your account or its provider could not be checked right now. The handle may be correct, so try again in a moment.';
+    default:
+      return undefined;
+  }
+}
 
 export default function SignIn() {
   const state = useAppState();
@@ -118,22 +131,20 @@ export default function SignIn() {
       : Object.hasOwn(CALLBACK_TEXT, callbackError)
         ? CALLBACK_TEXT[callbackError]!
         : CALLBACK_FALLBACK;
-  const startStatus =
-    phase.kind === 'error' && phase.error instanceof SignInStartError ? phase.error.status : undefined;
+  const startError = phase.kind === 'error' && phase.error instanceof SignInStartError ? phase.error : null;
   const message =
     phase.kind === 'error'
       ? {
           title: 'Sign-in could not be started',
           message:
-            START_TEXT[startStatus ?? 0] ??
-            (state.reauthRequired.value
+            startError === null && state.reauthRequired.value
               ? 'Allow sign-in popups for this site, then try again.'
-              : 'Check the handle and try again.'),
+              : ((startError && startText(startError)) ?? 'Check the handle and try again.'),
         }
       : recoveryMessage !== null
         ? { title: 'Sign-in did not complete', message: recoveryMessage }
         : null;
-  const fieldError = startStatus === 422;
+  const fieldError = startError?.status === 422;
 
   return (
     <section aria-labelledby="page-title">

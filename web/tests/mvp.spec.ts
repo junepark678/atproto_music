@@ -603,7 +603,9 @@ test('an unknown handle and a replayed callback each explain themselves and let 
   await page.goto('/signin');
   await handle.fill('nobody.test');
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(alert).toContainText('No account uses this handle. Check the spelling and try again.');
+  await expect(alert).toContainText(
+    'This handle could not be matched to an account. Check the spelling and try again.',
+  );
   await expect(handle).toHaveAttribute('aria-invalid', 'true');
   await handle.fill(alice.handle);
   const firstCallback = page.waitForRequest((r) => new URL(r.url()).pathname === '/oauth/callback');

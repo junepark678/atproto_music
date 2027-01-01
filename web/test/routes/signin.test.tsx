@@ -271,17 +271,20 @@ describe('web/test/routes/signin.test.tsx', () => {
     signal,
   }) => {
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/signin');
-    const answers: Array<[number, string, 'true' | null]> = [
-      [422, 'No account uses this handle. Check the spelling and try again.', 'true'],
-      [502, 'Your account could not be looked up right now.', null],
-      [403, 'This account is not allowed to sign in here.', null],
-      [429, 'Too many sign-in attempts.', null],
-      [500, 'Check the handle and try again.', null],
+    const answers: Array<[number, string, string, 'true' | null]> = [
+      [422, 'validation_failed', 'This handle could not be matched to an account. Check the spelling', 'true'],
+      [502, 'oauth_upstream', 'Your account or its provider could not be checked right now.', null],
+      [403, 'signin_not_allowed', 'This account is not allowed to sign in here.', null],
+      [403, 'csrf_failed', 'This page could not start the sign-in. Reload it and try again.', null],
+      [403, 'secret', 'Check the handle and try again.', null],
+      [429, 'rate_limited', 'Too many sign-in attempts.', null],
+      [500, 'secret', 'Check the handle and try again.', null],
     ];
     let starts = 0;
-    vi.stubGlobal('fetch', async () =>
-      Response.json({ error: { code: 'secret', message: 'secret text' } }, { status: answers[starts++]![0] }),
-    );
+    vi.stubGlobal('fetch', async () => {
+      const [status, code] = answers[starts++]!;
+      return Response.json({ error: { code, message: 'secret text' } }, { status });
+    });
     const root = appRoot(signal);
     render(
       <ServicesProvider value={createDefaultServices()}>
@@ -291,11 +294,11 @@ describe('web/test/routes/signin.test.tsx', () => {
     );
     try {
       await settleRouteImport();
-      for (const [index, [status, text, invalid]] of answers.entries()) {
+      for (const [index, [status, code, text, invalid]] of answers.entries()) {
         root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
         await vi.waitFor(() => expect(starts).toBe(index + 1));
         await vi.waitFor(() =>
-          expect(root.querySelector('[role="alert"]')?.textContent, String(status)).toContain(text),
+          expect(root.querySelector('[role="alert"]')?.textContent, `${status} ${code}`).toContain(text),
         );
         expect(root.querySelector('[name="handle"]')?.getAttribute('aria-invalid'), String(status)).toBe(invalid);
         expect(root.textContent).not.toContain('secret');
