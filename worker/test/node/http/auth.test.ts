@@ -1396,16 +1396,42 @@ describe('the auth routes', () => {
     const writesBefore = w.calls.entries.filter((entry) =>
       entry.path.endsWith('/com.atproto.repo.createRecord'),
     ).length;
-    await expect(
-      writer.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
-        method: 'POST',
-        body: JSON.stringify({ repo: ALICE, collection: SCROBBLE, rkey: '3kdisconnect0002', record: {} }),
-      }),
-    ).rejects.toThrow('sign-in required');
+    // Transient, never "sign-in required": that would block the new connection's work until another sign-in.
+    const refused = await new PdsXrpc(writer, w.clock).procedure(
+      'com.atproto.repo.createRecord',
+      { repo: ALICE, collection: SCROBBLE, rkey: '3kdisconnect0002', record: {} },
+      'create',
+    );
+    expect(refused).toMatchObject({ ok: false, failure: { kind: 'transient', code: 'transport_connect' } });
     expect(w.calls.entries.filter((entry) => entry.path.endsWith('/com.atproto.repo.createRecord'))).toHaveLength(
       writesBefore,
     );
     expect((await w.sessionGet(replacement)).status).toBe(200);
+  });
+
+  it('disconnect_effect: a 401 for the old grant does not block the work of a newer connection', async () => {
+    const clock = fixedClock();
+    const token = { ended: false };
+    let connected = true;
+    const writer = sessionWriter(
+      {
+        did: ALICE,
+        // The owner disconnects while the request is at the PDS, which then refuses the old token.
+        fetchHandler: async () => {
+          token.ended = true;
+          return Response.json({ error: 'invalid_token' }, { status: 401 });
+        },
+      },
+      () => connected,
+      token,
+    );
+    const create = () =>
+      new PdsXrpc(writer, clock).procedure('com.atproto.repo.createRecord', { repo: ALICE }, 'create');
+    expect(await create()).toMatchObject({ ok: false, failure: { kind: 'transient', code: 'transport_connect' } });
+    token.ended = false;
+    const withoutNewConnection = create();
+    connected = false;
+    expect(await withoutNewConnection).toMatchObject({ ok: false, failure: { kind: 'reauth' } });
   });
 
   it('disconnect_effect: an expired old writer held at refresh cannot write after disconnect', async () => {

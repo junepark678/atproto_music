@@ -67,6 +67,16 @@ function isReauthError(error: unknown): boolean {
   );
 }
 
+/**
+ * The owner disconnected and signed in again while this writer was held, so its
+ * request was not sent, or was refused. Transient, because asking for another
+ * sign-in would block the new connection's work; the next run takes a writer
+ * from that connection.
+ */
+function superseded(): TransportError {
+  return new TransportError('connect', 'this writer belongs to an earlier connection');
+}
+
 /** Adapts an OAuth session (`{did, fetchHandler}`) to PdsWriter. */
 export function sessionWriter(
   session: {
@@ -82,15 +92,20 @@ export function sessionWriter(
     did: session.did,
     ...(typeof session.tokenSet?.scope === 'string' ? { scope: session.tokenSet.scope } : {}),
     fetchHandler: async (pathname, init) => {
-      if (!connected() || token?.ended) throw new ReauthRequiredError();
+      if (!connected()) throw new ReauthRequiredError();
+      if (token?.ended) throw superseded();
+      const signInRequired = () => (token?.ended && connected() ? superseded() : new ReauthRequiredError());
       try {
-        return await oauthConnectionFlow.run(token ?? { ended: false }, () => session.fetchHandler(pathname, init));
+        const response = await oauthConnectionFlow.run(token ?? { ended: false }, () =>
+          session.fetchHandler(pathname, init),
+        );
+        // The old grant was refused after the request left; the record was not written.
+        if (response.status === 401 && token?.ended) throw signInRequired();
+        return response;
       } catch (error) {
-        if (error instanceof EndedOAuthFlowError) {
-          if (token?.ended || !connected()) throw new ReauthRequiredError();
-          throw new TransportError('connect', 'OAuth refresh was superseded by another connection');
-        }
-        if (isReauthError(error)) throw new ReauthRequiredError();
+        // A live writer can join the refresh of an ended connection.
+        if (error instanceof EndedOAuthFlowError) throw connected() ? superseded() : new ReauthRequiredError();
+        if (isReauthError(error)) throw signInRequired();
         throw error;
       }
     },
