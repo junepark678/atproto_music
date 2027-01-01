@@ -15,6 +15,7 @@
 // call logs and revocations.
 
 import { createHmac } from 'node:crypto';
+import type { DeadlineTimer } from '@atmusic/atproto/net/safe-fetch';
 import { FakeDoh } from '@atmusic/atproto/test-support/fake-doh';
 import { FakeOAuthAs } from '@atmusic/atproto/test-support/fake-oauth-as';
 import { FakePds } from '@atmusic/atproto/test-support/fake-pds';
@@ -100,6 +101,7 @@ interface WorldOptions {
   outbox?: boolean;
   /** Wraps the database compose gets (to record writes). */
   wrapDb?: (db: SqliteDb) => Db;
+  timer?: DeadlineTimer;
 }
 
 interface Body {
@@ -165,6 +167,7 @@ async function world(o: WorldOptions = {}) {
   const auth = await authFeature(secrets, {
     revocations,
     ...(o.signIn === undefined ? {} : { signIn: o.signIn }),
+    ...(o.timer === undefined ? {} : { timer: o.timer }),
   });
   const features: Feature[] = [auth];
   if (o.outbox === true) {
@@ -392,6 +395,13 @@ describe('the auth routes', () => {
     expect(ok.status).toBe(200);
     expect(contract('POST', '/api/v1/auth/start', ok)).toBe('valid');
     expect(ok.headers.get('cache-control')).toBe('no-store');
+    expect(Object.keys(ok.body as Record<string, unknown>)).toEqual(['authorizeUrl']);
+    expect(ok.headers.get('location')).toBeNull();
+    expect(ok.cookies).toHaveLength(1);
+    expect(ok.cookies[0]).toMatch(BINDING_SET);
+    expect(JSON.stringify({ body: ok.body, headers: [...ok.headers], cookies: ok.cookies })).not.toMatch(
+      /verifier|dpopJwk|"d"\s*:/i,
+    );
     const url = new URL((ok.body as { authorizeUrl: string }).authorizeUrl);
     expect(`${url.origin}${url.pathname}`).toBe('https://as.test/oauth/authorize');
     expect(url.searchParams.get('client_id')).toBe(`${TEST_PUBLIC_ORIGIN}/oauth/client-metadata.json`);
@@ -430,6 +440,60 @@ describe('the auth routes', () => {
     // The bucket refills: six seconds later one request is admitted again.
     w.advance(6_000);
     expect((await w.start({ handle: alice.handle })).status).toBe(200);
+    const refused = await world();
+    const refusedAlice = await refused.addUser(ALICE, 'alice');
+    refused.as.failOAuth('/oauth/par', 'invalid_request', 'fixture PAR refusal', 400);
+    const refusedResponse = await read(await refused.start({ handle: refusedAlice.handle }));
+    expect(refusedResponse.status).toBe(502);
+    expect(contract('POST', '/api/v1/auth/start', refusedResponse)).toBe('valid');
+    expect(refusedResponse.body).toMatchObject({ error: { code: 'oauth_upstream' } });
+    expect(refusedResponse.headers.get('location')).toBeNull();
+    expect(refusedResponse.body).not.toHaveProperty('authorizeUrl');
+    expect(refusedResponse.cookies).toEqual([]);
+    expect(refused.count('oauth_states')).toBe(0);
+    expect(refused.count('oauth_sessions')).toBe(0);
+    expect(refused.count('web_sessions')).toBe(0);
+
+    const deadlines: Array<{ ms: number; controller: AbortController }> = [];
+    const timedOut = await world({
+      timer: {
+        timeout(ms) {
+          const controller = new AbortController();
+          deadlines.push({ ms, controller });
+          return controller.signal;
+        },
+      },
+    });
+    const timedOutAlice = await timedOut.addUser(ALICE, 'alice');
+    let releasePar!: () => void;
+    let reachedPar!: () => void;
+    const parReached = new Promise<void>((resolve) => {
+      reachedPar = resolve;
+    });
+    timedOut.state.intercept = (req) =>
+      new URL(req.url).pathname === '/oauth/par'
+        ? new Promise<Response>((resolve) => {
+            releasePar = () => resolve(new Response('', { status: 201 }));
+            reachedPar();
+          })
+        : null;
+    const pending = timedOut.start({ handle: timedOutAlice.handle }).then(read);
+    await parReached;
+    const deadline = deadlines.findLast((entry) => !entry.controller.signal.aborted);
+    expect(deadline?.ms).toBeGreaterThan(0);
+    timedOut.advance(deadline!.ms);
+    deadline!.controller.abort();
+    const timedOutResponse = await pending;
+    expect(timedOutResponse.status).toBe(502);
+    expect(contract('POST', '/api/v1/auth/start', timedOutResponse)).toBe('valid');
+    expect(timedOutResponse.body).toMatchObject({ error: { code: 'oauth_upstream' } });
+    expect(timedOutResponse.headers.get('location')).toBeNull();
+    expect(timedOutResponse.body).not.toHaveProperty('authorizeUrl');
+    expect(timedOutResponse.cookies).toEqual([]);
+    expect(timedOut.count('oauth_states')).toBe(0);
+    expect(timedOut.count('oauth_sessions')).toBe(0);
+    expect(timedOut.count('web_sessions')).toBe(0);
+    releasePar();
   });
 
   it('auth/start refuses a handle the DID document does not claim with 422 before PAR, and answers 502 when the DID document is unreachable', async () => {
@@ -705,6 +769,29 @@ describe('the auth routes', () => {
       expect(secret).toBeTypeOf('string');
       expect(exposed).not.toContain(secret as string);
     }
+    const withoutEndpoint = await world();
+    const noEndpointAlice = await withoutEndpoint.addUser(ALICE, 'alice');
+    withoutEndpoint.as.setMetadata({ revocation_endpoint: null });
+    const oldCookie = await withoutEndpoint.signIn(noEndpointAlice);
+    const noEndpointCsrf = await withoutEndpoint.csrf(oldCookie);
+    const before = withoutEndpoint.as.calls.entries.length;
+    const noEndpointOut = await read(
+      await withoutEndpoint.app.fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        headers: {
+          cookie: `${SESSION_COOKIE}=${oldCookie}`,
+          origin: TEST_PUBLIC_ORIGIN,
+          'x-csrf-token': noEndpointCsrf,
+        },
+      }),
+    );
+    expect(noEndpointOut.status).toBe(204);
+    expect(noEndpointOut.body).toBe('');
+    expect(noEndpointOut.cookies).toEqual([CLEAR_SESSION]);
+    expect((await withoutEndpoint.sessionGet(oldCookie)).status).toBe(401);
+    expect(withoutEndpoint.count('web_sessions')).toBe(0);
+    expect(withoutEndpoint.count('oauth_sessions')).toBe(0);
+    expect(withoutEndpoint.as.calls.entries.slice(before).filter((call) => call.path === '/oauth/revoke')).toEqual([]);
   });
 
   it('GET /oauth/client-metadata.json and /oauth/jwks.json answer with Cache-Control max-age=300 and no Set-Cookie', async () => {

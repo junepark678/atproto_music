@@ -723,12 +723,28 @@ describe('the confidential OAuth client', () => {
       const asSession = w.as.sessions(alice.did)[0]!;
       expect(sessions).toHaveLength(10);
       expect(asSession.refreshCount).toBe(1);
+      expect(
+        w.as.calls.entries
+          .slice(mark)
+          .filter((call) => call.path === '/oauth/token')
+          .map((call) => call.status),
+      ).toEqual([400, 200]);
       expect(w.tokenSuccesses(mark)).toBe(1);
       expect(asSession.accessToken).not.toBe(before);
       expect(w.storedSession(alice.did)?.tokenSet.access_token).toBe(asSession.accessToken);
+      expect(w.as.introspect(before)).toMatchObject({ active: false, reason: 'rotated' });
+      expect(w.as.introspect(asSession.accessToken)).toMatchObject({ active: true, sub: alice.did });
       // Each restored handle must work with the rotated token; the PDS no longer accepts the old access token.
+      const pdsAuthorizations: Array<string | null> = [];
+      w.oauthObserver = (req) => {
+        if (new URL(req.url).pathname.endsWith('/com.atproto.repo.createRecord')) {
+          pdsAuthorizations.push(req.headers.get('authorization'));
+        }
+      };
       const writes = await Promise.all(sessions.map((session, i) => w.writeScrobble(session, i + 1)));
       expect(writes.map((response) => response.status)).toEqual(Array(10).fill(200));
+      expect(pdsAuthorizations).toHaveLength(20);
+      expect(pdsAuthorizations).toEqual(Array(20).fill(`DPoP ${asSession.accessToken}`));
       expect(w.as.sessions(alice.did)[0]!.refreshCount).toBe(1);
       expect(w.as.revocations).toEqual([]);
     });
