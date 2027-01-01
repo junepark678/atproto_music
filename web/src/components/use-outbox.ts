@@ -83,6 +83,9 @@ export function useOutboxOps(
       stopTicker?.();
       stopTicker = null;
     };
+    const start = () => {
+      stopTicker ??= services.ticker.every(OUTBOX_REFRESH_MS, () => refresh());
+    };
     const showLocal = async () => {
       if (!active) return;
       const mine = ++generation;
@@ -90,12 +93,7 @@ export function useOutboxOps(
       if (!active || mine !== generation) return;
       setOps(rows);
       if (document.hidden || !liveRef.current(rows)) pause();
-      else
-        stopTicker ??= services.ticker.every(OUTBOX_REFRESH_MS, () => {
-          // showLocal starts it again once the refresh has ended, however long the server made it wait.
-          pause();
-          refresh();
-        });
+      else start();
     };
     // A failed refresh keeps the last locally available rows.
     const refresh = (returned = false) =>
@@ -108,7 +106,15 @@ export function useOutboxOps(
       if (document.hidden) pause();
     };
     catchUp.current = () => refresh(true);
-    const unsubscribe = outbox.subscribe(() => void showLocal().catch(() => undefined));
+    const unsubscribe = outbox.subscribe(
+      () => void showLocal().catch(() => undefined),
+      () => {
+        // The rhythm goes on from the refresh that really happened.
+        if (stopTicker === null) return;
+        pause();
+        start();
+      },
+    );
     document.addEventListener('visibilitychange', onVisibilityChange);
     // No refresh ends soon in these two cases, and the local rows are there.
     if (document.hidden || outbox.paused) void showLocal().catch(() => undefined);

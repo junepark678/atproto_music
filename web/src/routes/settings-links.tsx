@@ -2,7 +2,7 @@ import type { Did } from '@atmusic/core/api-types';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { addListenbrainzLink, type Link, listLinks, patchLink, startLastfmLink, unlink } from '../api/account';
 import { formatLocalTime, scrubDids } from '../components/format';
-import { waitAfter } from '../components/refresh-lane';
+import { notBefore } from '../components/refresh-lane';
 import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
 import { ActionError, EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
@@ -146,7 +146,7 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
         return null;
       } catch (e) {
         if (started === actions.current.started) setListError(e);
-        return waitAfter(e);
+        return notBefore(e);
       }
     },
     30_000,

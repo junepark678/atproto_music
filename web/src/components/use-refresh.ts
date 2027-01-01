@@ -26,7 +26,7 @@ export function useCatchUp(catchUp: () => void): void {
 /**
  * Reads at once, on every return, and `ms` after the latest read started while
  * the tab is in sight (never when null). Other `inputs` start over. The read
- * answers with its `waitAfter`, also when its answer came too late to show.
+ * answers with its `notBefore`, also when its answer came too late to show.
  * `isLive` tells it whether the answer still has a place: not once the
  * client's epoch has moved, because the lane then reads again (see catchUp).
  */

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { ApiClient } from '../api/client';
 import { formatLocalClock } from './format';
 import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
-import { waitAfter } from './refresh-lane';
+import { notBefore } from './refresh-lane';
 import { PrivatePart } from './session-gate';
 import { usePolledRead } from './use-refresh';
 
@@ -106,7 +106,7 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
           reevaluate();
           setError(true);
         }
-        return waitAfter(cause);
+        return notBefore(cause);
       }
     },
     30_000,
@@ -288,7 +288,7 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
           reevaluate();
           setPollVersion((version) => version + 1);
         }
-        return waitAfter(cause);
+        return notBefore(cause);
       }
     },
     30_000,
