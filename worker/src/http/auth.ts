@@ -83,10 +83,11 @@
 // app of the DID is journaled and deleted, its pending Last.fm desktop tokens
 // and link states are deleted, its linked accounts are journaled and deleted
 // together with their forward rows, its never-sent operations are cancelled
-// (`cancelUnsentForDid`), an `account_disconnect` event is journaled and the
-// account is set `signed_out`. Then the OAuth session is revoked upstream and
-// deleted (journaled as `oauth_session` by the session store). 204 with the
-// cookie cleared. Records on the PDS and the public index are not touched.
+// (`cancelUnsentForDid`), the OAuth grant is deleted, an `account_disconnect`
+// event is journaled and the account is set `signed_out`. After commit, one
+// bounded best-effort upstream revocation uses the captured grant. 204 with
+// the cookie cleared regardless of the provider result. Records on the PDS
+// and the public index are not touched.
 //
 // The v1.2 codes that are not in the frozen v1.1 ErrorCode union
 // (csrf_failed, unauthenticated, signin_not_allowed, oauth_binding_mismatch,
@@ -114,6 +115,7 @@ import { checkOrigin, csrfToken } from '../bff/csrf';
 import { requireSession, type SessionGuardCtx, withSessionCookie } from '../bff/guard';
 import { loadOAuthKeyset, type OAuthKeyset } from '../bff/keyset';
 import { createOAuthService, type OAuthFailureReason, OAuthFlowError, type OAuthService } from '../bff/oauth-client';
+import { type Connection, EndedOAuthFlowError, type NodeSavedSession } from '../bff/oauth-stores';
 import { type SignInPolicy, signInAllowed } from '../bff/reconcile';
 import { clearSessionCookie, createWebSessions, type WebSessions } from '../bff/sessions';
 import { ensureAccount, getAccount, storedVerifiedHandle } from '../credentials/accounts';
@@ -133,6 +135,7 @@ import { json } from './json';
 import { BucketSet, type RateRule } from './limits';
 import { routes as oauthDocsRoutes } from './oauth-docs';
 import { invalidField, readJsonBody } from './params';
+import { SessionEnded, withLiveSession } from './session-write';
 import { CtxWiringError, need, type RequestCtx, type RouteDef } from './types';
 
 // ---------------------------------------------------------------------------
@@ -301,6 +304,7 @@ export function oauthBindingFromCookies(cookieHeader: string | null): string | n
 export interface AuthServices {
   /** The confidential OAuth client (the outbox writers and the keepalive may share it). */
   readonly oauth: OAuthService;
+  drainPendingRevocations(): Promise<void>;
   readonly sessions: WebSessions;
   readonly revocations: Revocations;
   /** ATMUSIC_PUBLIC_ORIGIN. */
@@ -379,6 +383,7 @@ export async function postAuthStart(req: Request, ctx: RequestCtx): Promise<Resp
     });
     return json({ authorizeUrl: started.url.href }, 200, { 'set-cookie': oauthBindingCookie(binding) });
   } catch (error) {
+    if (error instanceof EndedOAuthFlowError) return authErrorResponse('oauth_upstream', ctx.requestId);
     if (!(error instanceof OAuthFlowError)) throw error;
     log.log('warn', 'auth_start_failed', { requestId: ctx.requestId, code: error.code, reason: error.reason });
     switch (error.code) {
@@ -406,16 +411,28 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
   const params = new URL(req.url).searchParams;
   const refuse = (code: AuthErrorCode, page: SignInErrorCode): Response =>
     isPageNavigation(req.headers) ? signInErrorRedirect(page, clear) : authErrorResponse(code, ctx.requestId, clear);
+  /** The account was disconnected, or lost its new session, while this sign-in was finishing. */
+  const ended = (): Response => {
+    log.log('warn', 'oauth_callback_refused', {
+      requestId: ctx.requestId,
+      code: 'oauth_binding_mismatch',
+      reason: 'ended',
+    });
+    return refuse('oauth_binding_mismatch', 'expired');
+  };
 
   let did: string;
   let verifiedHandle: string | null;
+  let connection: Connection;
   let startedFrom: string | null;
   try {
     const result = await auth.oauth.callback(params, { bindingHash: binding === null ? null : hashToken(binding) });
     did = result.did;
     verifiedHandle = result.handle;
+    connection = result.connection;
     startedFrom = result.startedFrom;
   } catch (error) {
+    if (error instanceof EndedOAuthFlowError) return ended();
     if (!(error instanceof OAuthFlowError)) {
       log.log('error', 'oauth_callback_failed', { requestId: ctx.requestId, error: errorName(error) });
       return withCookies(toErrorResponse(error, ctx.requestId), clear);
@@ -436,18 +453,20 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     // The sign-in policy on the session's subject: the new session is revoked and nothing is stored.
     if (!signInAllowed(auth.signIn, did)) {
       log.log('warn', 'oauth_callback_refused', { requestId: ctx.requestId, code: 'signin_not_allowed', did });
-      await auth.oauth.revoke(did);
+      // The policy check that runs on a timer may have signed the account out already.
+      if (!connection.ended) await auth.oauth.revoke(did, {}, connection);
       return refuse('signin_not_allowed', 'not_allowed');
     }
 
     const { db, clock } = deps;
+    if (connection.ended || !auth.oauth.sessionStore.has(did)) return ended();
     ensureAccount({ db, clock }, { did, verifiedHandle });
     const admitted = admit(db, did, 'notify', clock.nowMs());
     if (admitted.status === 'busy') log.log('info', 'signin_admission_deferred', { did, reason: admitted.reason });
     recordSignInHandle(db, did, verifiedHandle, startedFrom);
-    if (admitted.status === 'admitted') await armSnapshot(ctx, log);
     const issued = auth.sessions.create(did);
     log.log('info', 'signed_in', { requestId: ctx.requestId, did, admission: admitted.status });
+    if (admitted.status === 'admitted') void armSnapshot(ctx, log);
     return redirect(SIGNED_IN_LOCATION, [...clear, issued.setCookie]);
   } catch (error) {
     // No session cookie; the login-binding cookie is still cleared.
@@ -563,7 +582,19 @@ export async function postAuthLogout(req: Request, ctx: RequestCtx): Promise<Res
     return toErrorResponse(error, ctx.requestId);
   }
   const { db, clock, log } = need(ctx, 'deps');
-  const deleted = everywhere ? auth.sessions.logoutAll(session.did) : auth.sessions.logout(session.token) ? 1 : 0;
+  let deleted: number;
+  try {
+    deleted = withLiveSession(
+      auth.sessions,
+      req,
+      session,
+      () => (everywhere ? auth.sessions.logoutAll(session.did) : auth.sessions.logout(session.token) ? 1 : 0),
+      db,
+    );
+  } catch (error) {
+    if (error instanceof SessionEnded) return noContent([clearSessionCookie()]);
+    throw error;
+  }
   const outcome = await auth.oauth.revoke(session.did, {
     unless: () => oauthSessionStillNeeded(db, session.did, clock.nowMs()),
   });
@@ -588,15 +619,22 @@ export interface DisconnectReport {
   changed: Record<string, number>;
   /** The cancelled operation ids. */
   cancelled: string[];
+  /** The captured sealed grant, retained only until the upstream revoke attempt. */
+  oauthSession?: NodeSavedSession;
 }
 
 /**
  * The local half of a disconnect (module comment), in one transaction: every
  * deletion is journaled before the transaction commits, so a journal failure
- * rolls everything back.
+ * rolls everything back. The grant is captured for later upstream revocation.
  */
 export function disconnectLocally(
-  deps: { db: Db; revocations: Revocations },
+  deps: {
+    db: Db;
+    revocations: Revocations;
+    disconnectOAuth?: () => { session: NodeSavedSession | undefined; commit: () => void };
+    deletePendingOAuthStates?: (did: string) => number;
+  },
   did: string,
   nowMs: number,
 ): DisconnectReport {
@@ -606,7 +644,15 @@ export function disconnectLocally(
     if (n > 0) changed[table] = (changed[table] ?? 0) + n;
   };
   let cancelled: string[] = [];
+  let oauthSession: NodeSavedSession | undefined;
+  let completeOAuthDisconnect: (() => void) | undefined;
   db.tx(() => {
+    add('oauth_states', deps.deletePendingOAuthStates?.(did) ?? 0);
+    const oauthRows = db.one<{ n: number }>('SELECT count(*) AS n FROM oauth_sessions WHERE did = ?', did)?.n ?? 0;
+    const oauthDisconnect = deps.disconnectOAuth?.();
+    oauthSession = oauthDisconnect?.session;
+    completeOAuthDisconnect = oauthDisconnect?.commit;
+    add('oauth_sessions', oauthRows);
     for (const r of db.all<{ token_hash: ArrayBuffer }>(
       'SELECT token_hash FROM web_sessions WHERE did = ? ORDER BY created_at_ms, token_hash',
       did,
@@ -630,6 +676,7 @@ export function disconnectLocally(
     // Never-sent operations first: cancelling one also deletes its unsent forward rows.
     cancelled = cancelUnsentForDid(db, did, nowMs);
     add('operations', cancelled.length);
+    db.run("UPDATE operations SET state = 'blocked', updated_at_ms = ? WHERE did = ? AND state = 'queued'", nowMs, did);
     for (const r of db.all<{ id: string }>('SELECT id FROM linked_accounts WHERE did = ? ORDER BY id', did)) {
       revocations.record({ kind: 'linked_account', id: r.id, did });
     }
@@ -660,7 +707,8 @@ export function disconnectLocally(
       ).rowsWritten,
     );
   });
-  return { changed, cancelled };
+  completeOAuthDisconnect?.();
+  return { changed, cancelled, oauthSession };
 }
 
 export async function deleteAccountConnection(req: Request, ctx: RequestCtx): Promise<Response> {
@@ -669,15 +717,25 @@ export async function deleteAccountConnection(req: Request, ctx: RequestCtx): Pr
   if (!guard.ok) return guard.response;
   const did = guard.session.did;
   const { db, clock, log } = need(ctx, 'deps');
-  // Local first: nothing of the DID is usable while the upstream revocation awaits the AS.
-  const report = disconnectLocally({ db, revocations: auth.revocations }, did, clock.nowMs());
-  const outcome = await auth.oauth.revoke(did);
+  // Local first: nothing of the DID is usable when the response is sent.
+  const report = disconnectLocally(
+    {
+      db,
+      revocations: auth.revocations,
+      disconnectOAuth: () => auth.oauth.disconnectLocal(did),
+      deletePendingOAuthStates: (accountDid) => auth.oauth.stateStore.deleteDid(accountDid),
+    },
+    did,
+    clock.nowMs(),
+  );
+  auth.oauth.scheduleDisconnectedRevoke(did, report.oauthSession);
   log.log('info', 'account_disconnected', {
     requestId: ctx.requestId,
     did,
     changed: report.changed,
     cancelled: report.cancelled.length,
-    oauth: outcome,
+    localOutcome: 'deleted',
+    upstreamOutcome: 'pending',
   });
   return noContent([clearSessionCookie()]);
 }
@@ -744,6 +802,7 @@ export async function authFeature(secrets: Secrets, options: AuthFeatureOptions)
         });
       const auth: AuthServices = {
         oauth,
+        drainPendingRevocations: () => oauth!.drainPendingRevocations(),
         sessions: createWebSessions({
           db: deps.db,
           clock: deps.clock,

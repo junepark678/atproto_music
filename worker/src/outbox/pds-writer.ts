@@ -30,6 +30,8 @@ import type { Clock } from '@atmusic/core/deps';
 import { isTid } from '@atmusic/core/syntax';
 import { classify, classifyResponse, type WriteOperation } from '@atmusic/core/write-policy';
 import { TokenInvalidError, TokenRefreshError, TokenRevokedError } from '@atproto/oauth-client-node';
+import { type Connection, EndedOAuthFlowError, oauthConnectionFlow } from '../bff/oauth-stores';
+import { TransportError } from '../node/pinned-transport';
 import { WRITE_COST } from './budget';
 
 /** policyFetch caps for PdsWriter requests (bound by the composition, N2-03/N4-01). */
@@ -65,20 +67,41 @@ function isReauthError(error: unknown): boolean {
   );
 }
 
+/**
+ * The owner disconnected and signed in again while this writer was held, so its
+ * request was not sent, or was refused. Transient, because asking for another
+ * sign-in would block the new connection's work; the next run takes a writer
+ * from that connection.
+ */
+function superseded(): TransportError {
+  return new TransportError('connect', 'this writer belongs to an earlier connection');
+}
+
 /** Adapts an OAuth session (`{did, fetchHandler}`) to PdsWriter. */
-export function sessionWriter(session: {
-  readonly did: string;
-  readonly tokenSet?: { readonly scope?: string };
-  fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
-}): PdsWriter {
+export function sessionWriter(
+  session: {
+    readonly did: string;
+    readonly connection: Connection;
+    fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
+  },
+  connected: () => boolean = () => true,
+): PdsWriter {
+  const token = session.connection;
   return {
     did: session.did,
-    ...(typeof session.tokenSet?.scope === 'string' ? { scope: session.tokenSet.scope } : {}),
     fetchHandler: async (pathname, init) => {
+      if (!connected()) throw new ReauthRequiredError();
+      if (token?.ended) throw superseded();
+      const signInRequired = () => (token?.ended && connected() ? superseded() : new ReauthRequiredError());
       try {
-        return await session.fetchHandler(pathname, init);
+        const response = await oauthConnectionFlow.run(token, () => session.fetchHandler(pathname, init));
+        // The old grant was refused after the request left; the record was not written.
+        if (response.status === 401 && token?.ended) throw signInRequired();
+        return response;
       } catch (error) {
-        if (isReauthError(error)) throw new ReauthRequiredError();
+        // A live writer can join the refresh of an ended connection.
+        if (error instanceof EndedOAuthFlowError) throw connected() ? superseded() : new ReauthRequiredError();
+        if (isReauthError(error)) throw signInRequired();
         throw error;
       }
     },

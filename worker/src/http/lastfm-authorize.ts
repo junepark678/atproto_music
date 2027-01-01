@@ -44,7 +44,7 @@ import type { Feature } from '../node/compose';
 import { errorResponse, toErrorResponse } from './error';
 import { json } from './json';
 import { readJsonBody } from './params';
-import { SessionEnded, writeInLiveSession } from './session-write';
+import { SessionEnded, withLiveSession } from './session-write';
 import { need, type RequestCtx, type RouteDef } from './types';
 
 /** The SPA approval page (@atmusic/core/spa-routes, web N5). */
@@ -171,14 +171,20 @@ async function authorize(req: Request, ctx: RequestCtx): Promise<Response> {
   try {
     const input = parseAuthorizeInput(await readJsonBody(req, AUTHORIZE_MAX_BODY_BYTES));
     const m = need(ctx, 'deps');
-    response = writeInLiveSession(m.db, services.sessions, req, session, () => {
-      if (input.token !== undefined) {
-        const result = authorizeToken(m, { did: session.did, apiKey: input.apiKey, token: input.token });
-        return result.ok ? json({ token: input.token }) : errorResponse('not_found', undefined, ctx.requestId);
-      }
-      const result = createAuthorizedToken(m, { did: session.did, apiKey: input.apiKey });
-      return result.ok ? json({ token: result.value.token }) : errorResponse('not_found', undefined, ctx.requestId);
-    });
+    response = withLiveSession(
+      services.sessions,
+      req,
+      session,
+      () => {
+        if (input.token !== undefined) {
+          const result = authorizeToken(m, { did: session.did, apiKey: input.apiKey, token: input.token });
+          return result.ok ? json({ token: input.token }) : errorResponse('not_found', undefined, ctx.requestId);
+        }
+        const result = createAuthorizedToken(m, { did: session.did, apiKey: input.apiKey });
+        return result.ok ? json({ token: result.value.token }) : errorResponse('not_found', undefined, ctx.requestId);
+      },
+      m.db,
+    );
   } catch (error) {
     if (error instanceof SessionEnded) return sessionErrorResponse('unauthenticated', ctx.requestId);
     response = toErrorResponse(error, ctx.requestId);

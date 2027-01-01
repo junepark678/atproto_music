@@ -80,6 +80,7 @@ export interface EnqueueLoveArgs {
   input: unknown;
   origin: Origin;
   kick?: () => void;
+  beforeCommit?: () => void;
 }
 
 /** Persists a `love.put` (and, for live origins, its forward rows). */
@@ -94,6 +95,7 @@ export async function enqueueLove(m: ModuleDeps, args: EnqueueLoveArgs): Promise
   const prepared = await prepare(record);
   const now = m.clock.nowMs();
   const operation = m.db.tx(() => {
+    args.beforeCommit?.();
     // A fresh explicit API love is a new user intent and supersedes prior
     // unlove tombstones. Imported/pulled loves cannot clear them.
     if (args.origin !== 'import')
@@ -169,7 +171,14 @@ function displayFailure(field: 'artist' | 'track', value: unknown): ValidationFa
 /** Persists a `love.delete` of every love matching (artist, track), and its forward rows for live origins. */
 export async function enqueueUnlove(
   m: ModuleDeps,
-  args: { did: string; artist: string; track: string; origin: Origin; kick?: () => void },
+  args: {
+    did: string;
+    artist: string;
+    track: string;
+    origin: Origin;
+    kick?: () => void;
+    beforeCommit?: () => void;
+  },
 ): Promise<EnqueueResult> {
   const prefix = m.config.prefix;
   if (prefix === null) throw new RangeError('the namespace gate is closed: no lexicon prefix');
@@ -181,6 +190,7 @@ export async function enqueueUnlove(
   const prepared = await prepare(intent);
   const now = m.clock.nowMs();
   const operation = m.db.tx(() => {
+    args.beforeCommit?.();
     const [artistKeyValue, trackKeyValue] = trackKey(intent.artist, intent.track);
     const mbids = m.db.all<{ recording_mbid: string | null }>(
       'SELECT recording_mbid FROM loves WHERE did=? AND artist_key=? AND track_key=?',

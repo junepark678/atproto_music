@@ -168,8 +168,9 @@ export function requireSession(
 
 /** `response` with the session's renewal Set-Cookie appended, when it was renewed. */
 export function withSessionCookie(response: Response, session: Pick<WebSession, 'renewCookie'>): Response {
-  if (session.renewCookie === null) return response;
+  const cookie = session.renewCookie;
+  if (cookie === null) return response;
   const headers = new Headers(response.headers);
-  headers.append('set-cookie', session.renewCookie);
+  headers.append('set-cookie', cookie);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
