@@ -20,7 +20,7 @@ import {
 } from 'node:fs';
 import * as http from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import * as sqlite from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { type FixtureTransport, routerTransport } from '@atmusic/atproto/test-support/router-transport';
@@ -536,6 +536,8 @@ describe('backups', () => {
     const restoreState = join(restoreRoot, 'state');
     mkdirSync(restoreState, { recursive: true, mode: 0o700 });
     const fakeBin = join(restoreRoot, 'bin');
+    // The child's PATH is this directory alone. A separator in it would add others, and a real systemctl.
+    expect(fakeBin).not.toContain(delimiter);
     mkdirSync(fakeBin, { recursive: true, mode: 0o700 });
     const fakeSystemctl = join(fakeBin, 'systemctl');
     const systemctlCallsFile = join(restoreRoot, 'systemctl-calls');

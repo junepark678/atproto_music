@@ -1618,9 +1618,15 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
     await w.signIn();
     const secondId = await submit('After Backup', 'restore-after-backup');
     const beforeKill = await w.inspect();
-    const pdsWritesBeforeKill = w.pds.calls
-      .filter({ nsid: 'com.atproto.repo.createRecord' })
-      .map(({ status, did }) => ({ status, did }));
+    // Every create request, refused ones too, and the receipts of both listens.
+    const pdsWrites = () =>
+      w.pds.calls.filter({ nsid: 'com.atproto.repo.createRecord' }).map(({ status, did }) => ({ status, did }));
+    const receipts = (snapshot: Awaited<ReturnType<typeof w.inspect>>) =>
+      snapshot.operations
+        ?.filter((row) => row.id === firstId || row.id === secondId)
+        .map(({ id, state, attempts, rkey, result_cid }) => ({ id, state, attempts, rkey, result_cid }))
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const pdsWritesBeforeKill = pdsWrites();
     expect(pdsWritesBeforeKill.map(({ status }) => status)).toEqual([503, 401, 200, 200]);
     const remoteBeforeRestore = await w.repo.list(SCROBBLE);
     expect(remoteBeforeRestore).toHaveLength(2);
@@ -1629,10 +1635,7 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
       'After Backup',
     ]);
     expect((await w.inspect()).operations?.find((row) => row.id === secondId)?.state).toBe('succeeded');
-    const receiptsBeforeKill = beforeKill.operations
-      ?.filter((row) => row.id === firstId || row.id === secondId)
-      .map(({ id, state, attempts, rkey, result_cid }) => ({ id, state, attempts, rkey, result_cid }))
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const receiptsBeforeKill = receipts(beforeKill);
     expect(receiptsBeforeKill).toHaveLength(2);
     expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
 
@@ -1679,15 +1682,8 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
     expect(restoredBeforeReplay.scrobbles?.some((row) => row.did === ALICE && row.track === 'After Backup')).toBe(
       false,
     );
-    const pdsWritesAfterRestore = w.pds.calls
-      .filter({ nsid: 'com.atproto.repo.createRecord' })
-      .map(({ status, did }) => ({ status, did }));
-    expect(pdsWritesAfterRestore).toEqual(pdsWritesBeforeKill);
-    const receiptsAfterRestore = restoredBeforeReplay.operations
-      ?.filter((row) => row.id === firstId || row.id === secondId)
-      .map(({ id, state, attempts, rkey, result_cid }) => ({ id, state, attempts, rkey, result_cid }))
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    expect(receiptsAfterRestore).toEqual(receiptsBeforeKill);
+    expect(pdsWrites()).toEqual(pdsWritesBeforeKill);
+    expect(receipts(restoredBeforeReplay)).toEqual(receiptsBeforeKill);
     expect((await w.send('GET', '/api/v1/auth/session')).status).toBe(200);
     expect((await w.sendAs('GET', '/api/v1/auth/session', revokedSession)).status).toBe(401);
     expect(await w.repo.list(SCROBBLE)).toEqual(remoteBeforeRestore);
@@ -1710,8 +1706,6 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
         ) && snapshot.users?.some((row) => row.did === ALICE && row.indexing_state === 'current') === true,
     );
     const restored = await w.inspect();
-    expect(restored.operations?.find((row) => row.id === firstId)?.state).toBe('succeeded');
-    expect(restored.operations?.find((row) => row.id === secondId)?.state).toBe('succeeded');
     const oauth = restored.oauth_sessions?.find((row) => row.did === ALICE);
     expect(oauth).toBeTruthy();
     const box = createBox(parseSecrets(testSecretsDocument()).encryptionKeys, seededRandom(0x108));
@@ -1765,7 +1759,9 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
     expect((await w.send('GET', `/api/v1/users/${BOB}/scrobbles?limit=10`)).body.items).toHaveLength(1);
     expect(restored.ingest_checkpoint?.[0]?.cursor).toBe(afterBackupEvent.seq);
     expect(restored.ingest_checkpoint?.[0]?.cursor).toBeGreaterThan(checkpointBeforeBackup);
-    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.createRecord', status: 200 })).toBe(2);
+    // The replay indexed both listens without sending or changing either again.
+    expect(pdsWrites()).toEqual(pdsWritesBeforeKill);
+    expect(receipts(await w.inspect())).toEqual(receiptsBeforeKill);
     expect(w.as.revocations).toHaveLength(1);
     expect(restoreOutput.join('')).toContain('atmusic restore:');
     expect(await w.stop('SIGTERM')).toEqual({ code: 0, signal: null });
