@@ -92,7 +92,15 @@ test('retrying a scrobble whose accepted response was lost repeats its key and p
   await expect(status).toHaveAttribute('data-tone', 'pending');
   expect(await published('Unfinished Sympathy')).toEqual([]);
 
+  // On the PDS, while the index has confirmed nothing: published, not yet a success.
+  const recordStatus = '**/api/v1/records/status**';
+  await page.route(recordStatus, (route) => route.abort());
   await resumeNodePump();
+  await expect(status).toHaveText('Scrobble published to your PDS; waiting for the index', { timeout: 60_000 });
+  await expect(status).toHaveAttribute('data-tone', 'pending');
+  expect(await published('Unfinished Sympathy')).toHaveLength(1);
+
+  await page.unroute(recordStatus);
   await expect(status).toHaveText('Indexed: visible in your public history', { timeout: 60_000 });
   await expect(status).toHaveAttribute('data-tone', 'success');
   await expect(submission).toHaveCount(1);
