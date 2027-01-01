@@ -3,6 +3,7 @@
 // driver because the Node OAuth exchange is server-side.
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { canonicalDigest } from '@atmusic/core/canonical';
 import { cryptoRandom, systemClock } from '@atmusic/core/deps';
 import { collectionsFor } from '@atmusic/core/namespace';
@@ -10,11 +11,13 @@ import { newTid } from '@atmusic/core/record-key';
 import { buildScrobbleRecord, validateScrobbleRecord } from '@atmusic/core/scrobble';
 import { parseRecordUri } from '@atmusic/core/syntax';
 import type { Browser, Page } from '@playwright/test';
+import Ajv2020 from 'ajv/dist/2020.js';
 import {
   checkIdentityPds,
   ENV,
   expect,
   field,
+  GateFailure,
   httpJson,
   IDENTITY_REQS,
   JETSTREAM_REQ,
@@ -122,6 +125,7 @@ export interface IngestDependencies {
     options: { after: string; timeoutMs?: number },
   ): ReturnType<typeof verifyAbsent>;
   now(): Date;
+  monotonicNow(): number;
   sleep(ms: number): Promise<void>;
   checkIdentityPds(did: string, pds: string, timeoutMs?: number): Promise<unknown>;
 }
@@ -190,6 +194,7 @@ const dependencies: IngestDependencies = {
       timer: deadlineTimer(performance.now() + (options.timeoutMs ?? 15_000)),
     }),
   now: () => new Date(),
+  monotonicNow: () => performance.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   checkIdentityPds: (did, pds, timeoutMs = 15_000) =>
     checkIdentityPds(did, pds, { timer: deadlineTimer(performance.now() + timeoutMs) }),
@@ -473,6 +478,40 @@ async function recordStatus(page: Page, uri: string, timeoutMs = 30_000): Promis
   return (response.json ?? {}) as Record<string, unknown>;
 }
 
+const openapi = JSON.parse(readFileSync(new URL('../../api/openapi.yaml', import.meta.url), 'utf8')) as {
+  components: object;
+};
+const isRecordStatus = new Ajv2020({ strict: false, validateFormats: false })
+  .addSchema({ $id: 'openapi', components: openapi.components })
+  .compile<Record<string, unknown>>({ $ref: 'openapi#/components/schemas/RecordStatus' });
+
+/**
+ * Waits until the app says `uri` is indexed. Only valid answers that arrive
+ * before the deadline count as "not indexed"; anything else is its own failure.
+ */
+export async function pollRecordIndex(
+  uri: string,
+  timeoutMs: number,
+  getStatus: (timeoutMs: number) => Promise<unknown>,
+  monotonicNow: () => number,
+  sleep: (ms: number) => Promise<void>,
+): Promise<Record<string, unknown>> {
+  const deadline = monotonicNow() + timeoutMs;
+  let notIndexed = false;
+  while (monotonicNow() < deadline) {
+    const status = await getStatus(Math.min(30_000, Math.ceil(deadline - monotonicNow())));
+    if (!isRecordStatus(status) || status.uri !== uri) throw new Error(`${uri}: malformed record status response`);
+    if (status.state === 'indexed') return status;
+    if (status.state === 'excluded') throw new Error(`${uri}: app excluded the record`);
+    const remaining = deadline - monotonicNow();
+    if (remaining <= 0) break;
+    notIndexed = true;
+    await sleep(Math.min(1_000, Math.ceil(remaining)));
+  }
+  if (!notIndexed) throw new Error(`${uri}: no valid record status received before the deadline`);
+  throw new NotIndexedError(`${uri} was not indexed within ${timeoutMs / 1000} s`);
+}
+
 function opUpdatedAtMs(operation: Record<string, unknown>, uri: string): number {
   const raw = field<string>(operation, 'updatedAt');
   const parsed = typeof raw === 'string' ? Date.parse(raw) : Number.NaN;
@@ -486,6 +525,9 @@ function timestampMs(value: string, uri: string): number {
   return parsed;
 }
 
+/** The record never reached the index before the deadline, as opposed to any other failure while waiting. */
+class NotIndexedError extends GateFailure {}
+
 async function awaitIndexed(
   page: Page,
   written: Written,
@@ -495,20 +537,18 @@ async function awaitIndexed(
   expectedRecord?: object,
 ) {
   const deadline = performance.now() + timeoutMs;
-  const done = await pollUntil(
-    async () => {
-      const remaining = remainingMs(deadline);
-      const status = await recordStatus(page, written.uri, Math.min(30_000, remaining));
-      return field<string>(status, 'state') === 'indexed' ? status : null;
-    },
-    { timeoutMs, intervalMs: 1_000 },
+  const done = await pollRecordIndex(
+    written.uri,
+    timeoutMs,
+    (budget) => recordStatus(page, written.uri, budget),
+    deps.monotonicNow,
+    deps.sleep,
   );
-  expect(done !== null, `${written.uri} was not indexed within ${timeoutMs / 1000} s after its operation succeeded`);
   const indexedObservedAt = deps.now().getTime();
   const parsed = parseRecordUri(written.uri);
   expect(parsed !== null, `malformed record URI ${written.uri}`);
   const proof = await deps.verifyRecordAt(parsed.did, parsed.collection, parsed.rkey, remainingMs(deadline));
-  const statusCid = field<string>(done.value, 'cid');
+  const statusCid = field<string>(done, 'cid');
   expect(proof.state === 'present', `${written.uri} was indexed but its PDS proof is absent`);
   expect(
     written.cid === statusCid && statusCid === proof.cid,
@@ -552,7 +592,7 @@ async function awaitIndexed(
       : { pdsWriteCid: written.cid, pdsWriteCompletedAt: receipt.completedAt }),
     statusCid,
     indexedCid: statusCid,
-    indexedRevision: field(done.value, 'revision') ?? null,
+    indexedRevision: field(done, 'revision') ?? null,
     verifiedCid: proof.cid,
     verifiedRev: proof.rev,
     verifiedCommitCid: proof.commitCid,
@@ -859,10 +899,18 @@ export async function runNodeIngest(
     results.deleteReconcile = deleteReconcile;
     results.indexingLag =
       'local publish lag uses succeeded operation.updatedAt; external PDS publish uses the createRecord answer timestamp. Both are approximate wall-clock intervals to first indexed status observation, including poll delay and clock skew.';
-  } catch {
+  } catch (error) {
     // Playwright errors can contain OAuth callback URLs with code/state/request_uri.
     // Keep evidence limited to a safe phase label, never raw browser text.
     context.fail(`Node ingest failed during ${phase}`);
+    if (phase === 'PDS B scrobble indexing' && error instanceof NotIndexedError) {
+      results.coverageFailure = {
+        outcome: 'indexing_unavailable',
+        did: didB,
+        reason: 'not_indexed_before_deadline',
+        appCreateCallsForDid: records.filter((record) => record.via === 'app' && record.did === didB).length,
+      };
+    }
   } finally {
     // Resolve accepted app operations once more before recording them as unresolved.
     if (page !== null) {
@@ -978,7 +1026,7 @@ export async function runNodeIngest(
         context.fail(`delete outcome remains unresolved for ${record.uri}`);
       }
     }
-    for (const record of records.filter((item) => item.via === 'pdsB' && item.cid === undefined && item.rkey)) {
+    for (const record of records.filter((item) => item.via === 'pdsB' && !item.owned && item.rkey)) {
       try {
         if (pdsSession === null || record.requestBody === undefined) {
           context.fail('PDS B recovery prerequisites unavailable; the expected subject may require operator cleanup');
@@ -1022,21 +1070,58 @@ export async function runNodeIngest(
       }
     }
     if (page !== null && pds.length === 2) {
-      for (const record of records.filter(
+      const eligible = records.filter(
         (item) => !item.deleted && !item.deleteAttempted && item.uri !== null && item.owned,
-      )) {
-        try {
-          const uri = record.uri;
-          if (uri === null) continue;
-          if (record.via === 'app') {
-            if (appSession === null) {
-              context.fail(`cleanup delete failed for ${uri}: app session unavailable`);
-              continue;
+      );
+      const started: Array<{ record: RecordIntent; deletionId?: string; deleteAt?: string }> = [];
+      // Dispatch every conditional delete before spending the reserve on any
+      // operation polling or absence proof, so one slow app reconciliation
+      // cannot strand the independent PDS record.
+      await Promise.all(
+        eligible.map(async (record) => {
+          try {
+            const uri = record.uri;
+            if (uri === null) return;
+            if (record.via === 'app') {
+              if (appSession === null) {
+                context.fail(`cleanup delete failed for ${uri}: app session unavailable`);
+                return;
+              }
+              record.deleteAttempted = true;
+              const deletionId = await localDelete(
+                page!,
+                appSession.csrfToken,
+                uri,
+                Math.min(cleanupBudgetMs(), 15_000),
+              );
+              record.deleteOperationId = deletionId;
+              started.push({ record, deletionId });
+            } else {
+              if (pdsSession === null) {
+                context.fail(`cleanup delete failed for ${uri}: PDS B session unavailable`);
+                return;
+              }
+              if (!record.cid) {
+                context.fail(`cleanup delete for ${uri} has no verified CID for conditional deletion`);
+                return;
+              }
+              record.deleteAttempted = true;
+              await pdsDelete(deps, pds[1]!.endpoint, pdsSession, uri, record.cid, Math.min(cleanupBudgetMs(), 15_000));
+              started.push({ record, deleteAt: deps.now().toISOString() });
             }
+          } catch {
+            context.fail(`cleanup delete failed for ${record.uri ?? 'unknown URI'}`);
             record.deleteAttempted = true;
-            const deletionId = await localDelete(page, appSession.csrfToken, uri, Math.min(cleanupBudgetMs(), 15_000));
-            record.deleteOperationId = deletionId;
-            const deletion = await operationUntilSucceeded(page, deletionId, Math.min(cleanupBudgetMs(), 15_000));
+          }
+        }),
+      );
+      for (const item of started) {
+        const { record } = item;
+        const uri = record.uri;
+        if (uri === null) continue;
+        try {
+          if (item.deletionId !== undefined) {
+            const deletion = await operationUntilSucceeded(page, item.deletionId, Math.min(cleanupBudgetMs(), 15_000));
             record.deleted = true;
             delete record.deleteOperationId;
             if (record.presentRev) {
@@ -1051,34 +1136,23 @@ export async function runNodeIngest(
               record.reconciled = true;
             }
           } else {
-            if (pdsSession === null) {
-              context.fail(`cleanup delete failed for ${uri}: PDS B session unavailable`);
-              continue;
-            }
-            if (!record.cid) {
-              context.fail(`cleanup delete for ${uri} has no verified CID for conditional deletion`);
-              continue;
-            }
-            record.deleteAttempted = true;
-            await pdsDelete(deps, pds[1]!.endpoint, pdsSession, uri, record.cid, Math.min(cleanupBudgetMs(), 15_000));
             record.deleted = true;
             if (record.presentRev) {
               const parsed = parseRecordUri(uri);
               if (parsed === null) {
                 context.fail(`cleanup absence verification for ${uri} has a malformed URI`);
-                continue;
+              } else {
+                const absence = await deps.verifyAbsent(parsed.did, parsed.collection, parsed.rkey, {
+                  after: record.presentRev,
+                  timeoutMs: Math.min(cleanupBudgetMs(), 15_000),
+                });
+                expect(absence.rev > record.presentRev, 'cleanup absence proof is stale');
+                record.reconciled = true;
               }
-              const absence = await deps.verifyAbsent(parsed.did, parsed.collection, parsed.rkey, {
-                after: record.presentRev,
-                timeoutMs: Math.min(cleanupBudgetMs(), 15_000),
-              });
-              expect(absence.rev > record.presentRev, 'cleanup absence proof is stale');
-              record.reconciled = true;
             }
           }
         } catch {
           context.fail(`cleanup delete failed for ${record.uri ?? 'unknown URI'}`);
-          record.deleteAttempted = true;
         }
       }
     }

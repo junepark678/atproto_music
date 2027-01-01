@@ -28,6 +28,7 @@ export const ERROR_CODES = [
   'payload_too_large', // 413: request body over its cap (notify: 2 KiB)
   'validation_failed', // 422: query or body field invalid; `fields` names it (no clamping)
   'identity_mismatch', // 422: resolve found a handle whose two directions disagree
+  'csrf_failed', // 403: mutation Origin or CSRF validation failed
   'rate_limited', // 429: per-IP or per-DID bucket exhausted; Retry-After is set
   'service_busy', // 503: process-wide pending write admission is full
   'internal_error', // 500
@@ -49,6 +50,7 @@ export const DEFAULT_STATUS: Readonly<Record<ErrorCode, number>> = {
   payload_too_large: 413,
   validation_failed: 422,
   identity_mismatch: 422,
+  csrf_failed: 403,
   rate_limited: 429,
   service_busy: 503,
   internal_error: 500,

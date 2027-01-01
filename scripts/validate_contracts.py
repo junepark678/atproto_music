@@ -714,9 +714,8 @@ def error_code_controls(spec):
         ('idempotency_conflict missing from the v1.2 vocabulary', None, None,
          {code: status for code, status in V12_ERROR_CODES.items() if code != 'idempotency_conflict'},
          "v1.2/error-409-idempotency.json uses 'idempotency_conflict', which neither errors.ts nor the v1.2 vocabulary defines"),
-        ('csrf_failed defined in errors.ts with status 400', None,
-         replaced("  'bad_request', //", "  'csrf_failed', //\n  'bad_request', //").replace('  bad_request: 400,\n', '  csrf_failed: 400,\n  bad_request: 400,\n', 1),
-         None, 'errors.ts serves the v1.2 code csrf_failed as 400, but the contract says 403'),
+        ('csrf_failed given DEFAULT_STATUS 400', None, replaced('  csrf_failed: 403,', '  csrf_failed: 400,'), None,
+         'errors.ts serves the v1.2 code csrf_failed as 400, but the contract says 403'),
     ]
     for label, mutated_cases, mutated_text, vocabulary, expected in controls:
         try:

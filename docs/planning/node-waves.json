@@ -894,6 +894,7 @@
     "tests": [
      "worker/test/node/http/writes.test.ts › POST /api/v1/scrobbles with Idempotency-Key returns 202 Operation; the same key and body returns the same operation; a different body is 409 idempotency_conflict; no key is 400",
      "worker/test/node/http/writes.test.ts › no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled",
+     "worker/test/node/http/writes.test.ts › a listen already accepted under one Idempotency-Key and re-sent under another is 422 and leaves the second key unbound",
      "worker/test/node/http/writes.test.ts › DELETE /api/v1/scrobbles/{id} of another DID's record is 404 and of an own record is 202 scrobble.delete",
      "worker/test/node/http/writes.test.ts › PUT/DELETE follows, PUT/DELETE loves and PUT account/indexing each return 202 with the matching operation kind",
      "worker/test/node/http/writes.test.ts › GET /api/v1/operations/{id} is 200 for its owner and 404 for any other session",
@@ -1090,8 +1091,12 @@
      "worker/test/node/run.test.ts › without --init a missing ATMUSIC_DB exits 78 and creates no file; with --init the file is created and migrated",
      "worker/test/node/run.test.ts › with NODE_OPTIONS or NODE_TLS_REJECT_UNAUTHORIZED in the injected environment run() exits 78 naming it before opening the database",
      "worker/test/node/run.test.ts › after run() starts, a call to globalThis.fetch rejects with TransportError unpinned_fetch and the composed app still serves /health/ready",
-     "worker/test/node/shutdown.test.ts › SIGTERM closes the listener, lets an in-flight request finish within the injected drain window, closes Jetstream with 1000, closes the database and calls exit(0)",
-     "worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, the database is closed and exit(0) is called; the production drain window is 25 s",
+     "worker/test/node/shutdown.test.ts › drain_success: SIGTERM closes the listener, lets an in-flight write finish, and all three acknowledged writes remain after reopening the same database",
+     "worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, reports unfinished durable write operations, closes the database and exits; reopening the same database preserves the queued hint and operation; the production drain window is 25 s",
+     "worker/test/node/shutdown.test.ts › a failed unfinished-write count is logged as null and does not interrupt server, database, or exit shutdown steps",
+     "worker/test/node/outbox/recovery.test.ts › drain_timeout_before_send closes the listener and restart completes one durable PDS write",
+     "worker/test/node/outbox/recovery.test.ts › drain_timeout_after_remote_commit closes the listener and restart completes one durable PDS write",
+     "worker/test/node/shutdown.test.ts › harness_isolation starts two composed listeners with separate databases and keeps their durable writes isolated",
      "worker/test/node/admin-socket.test.ts › GET /admin/status over the 0600 unix socket returns adminStatus with backup age and queue depths; POST /admin/backup creates a backup",
      "worker/test/node/backup.test.ts › a backup is written by node:sqlite backup() as .tmp, passes integrity_check in a worker thread on the copy, is renamed to atmusic-YYYYMMDDTHHMMZ.db with mode 0600 and recorded in backup_runs",
      "worker/test/node/backup.test.ts › after 40 simulated days, retention keeps exactly 7 daily and 4 weekly files and never deletes a pre_migration copy",
@@ -1105,6 +1110,8 @@
      "scripts/test/build-server.test.ts › build-server writes worker/dist/node/main.mjs, `node main.mjs --check-config` with a test config exits 0, and `node main.mjs --version` prints the git sha recorded at build time",
      "scripts/test/build-server.test.ts › main.mjs started with ATMUSIC_PUBLIC_ORIGIN=http://127.0.0.1:1, or with LASTFM_API_ROOT=https://127.0.0.1/, exits 78 even with every test variable set",
      "scripts/test/build-server.test.ts › the bundled main.mjs started with --init on a temporary state directory answers /health/ready, then on SIGTERM sends STOPPING=1 and exits 0 within 30 s",
+     "scripts/test/build-server.test.ts › packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM",
+     "scripts/test/build-server.test.ts › packaged_bind_retry: an occupied port is reported as EADDRINUSE and the smoke harness retries on a free one",
      "scripts/test/build-server.test.ts › --e2e builds worker/dist/node/e2e.mjs from a given entry and exits 2 when the entry is missing",
      "scripts/test/node-recovery.test.ts › oauth_refresh_recovery: rotated refresh credentials and the same app-session cookie survive a child-process restart",
      "scripts/test/build-server.test.ts › a second main.mjs on the same database exits 75 database_locked after the production busy timeout even with a different ATMUSIC_ADMIN_SOCKET, and a stale socket file is replaced",
@@ -1429,7 +1436,7 @@
      "worker/test/bench/read-models.bench.test.ts › the benchmark report records node and sqlite versions and has no workerd, wrangler or vitestPlugin field",
      "scripts/test/benchmark-read-models.test.ts › accepts the exact 2-vCPU/2-GiB host and paced 30 s + 60 s request schedule",
      "scripts/test/benchmark-read-models.test.ts › rejects unbounded resources, unpaced requests, the wrong counts, duration, errors, and report verdict",
-     "scripts/test/benchmark-read-models.test.ts › rejects fractional CPU quotas and malformed cgroup values",
+     "scripts/test/benchmark-read-models.test.ts › fails closed when a limit file below the root is missing or malformed",
      "scripts/test/benchmark-read-models.test.ts › uses the tightest current or ancestor cgroup limit and fails closed when hierarchy data is missing"
     ]
    },
@@ -1536,6 +1543,7 @@
     "description": "ADR 0005 §5.9. Remove @atproto/oauth-client-browser and regenerate the lockfile.\n\n**Deleted:**\n- web/src/oauth/* — and its importers change here: web/src/main.tsx (imports ./oauth/types and globs ./oauth/session.ts at :10 and :14) boots web/src/session/client.ts instead, and web/src/state/store.ts (:13 imports PdsSession from ../oauth/types) holds the server Session DTO {did, handle, username, csrfToken, status, expiresAt} in place of PdsSession, so tsc -b stays green;\n- web/src/outbox/* except overlay.ts;\n- routes/callback.tsx.\n\n**Added:**\n- the session client (csrfToken; credentials same-origin);\n- writes with Idempotency-Key, and operation and record-status polling into the overlay;\n- migration.ts, which deletes the legacy atmusic* IndexedDB databases;\n- screens /settings/links, /settings/imports (progress, ETA, cancel), /settings/credentials (secret shown once) and /lastfm/authorize.\n\n**Config:** spa-routes drops /oauth/callback and adds the new routes. gen-config imports CLIENT_NAME from packages/core/src/client-name.ts (N2-03), stops emitting oauth/client-metadata.json, sets connect-src 'self', and takes PUBLIC_ORIGIN and LEXICON_PREFIX from --origin/--prefix or config/atmusic.env.example instead of worker/wrangler.jsonc.\n\n**Tests:** web/test/oauth and web/test/outbox are deleted. ts-case-map.json and node-port-inventory.json remap their cases to the N2-03, N2-04, N2-05 and N3-01 tests.",
     "tests": [
      "web/test/session/client.test.ts › getSession caches csrfToken; every mutation sends X-CSRF-Token with same-origin credentials; 401 shows signed-out and reauth_required shows the re-sign-in banner",
+     "web/test/api/node-client.test.ts › propagates missing-CSRF 403 csrf_failed without retrying the mutation",
      "web/test/session/client.test.ts › accepts reauth_required DTOs but blocks writes except sign-out",
      "web/test/routes/scrobble.test.tsx › submitting the form posts with a fresh Idempotency-Key and shows queued, published, then indexed from operation and record-status polling",
      "web/test/routes/settings.test.tsx › the links, imports and credentials screens render server state; a created secret is shown once and gone after navigation",

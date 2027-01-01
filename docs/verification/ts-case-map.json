@@ -37,6 +37,9 @@
     {
       "case": "M1.1.2/unicode_limits",
       "target": "packages/core/test/scrobble.test.ts › validation.json vectors match Rust verdicts and reasons",
+      "also": [
+        "packages/core/test/scrobble.test.ts › buildScrobbleRecord rejects unknown input fields"
+      ],
       "note": "The W0-03 description of validation.json lists the 256/257-scalar, 1,024-byte and trim-to-empty vectors."
     },
     {
@@ -122,15 +125,16 @@
     },
     {
       "case": "M1.2.3/packaged_http",
-      "target": "worker/test/node/compose.test.ts › /api/, /health/, /oauth/, /2.0 and /1/ reach the router even when a same-named file exists in dist; other misses get the assetMiss JSON 404",
+      "target": "scripts/test/build-server.test.ts › packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM",
       "also": [
+        "scripts/test/build-server.test.ts › packaged_bind_retry: an occupied port is reported as EADDRINUSE and the smoke harness retries on a free one",
         "worker/test/http/health-meta.test.ts › live 200; ready 503 when index reports too_new; meta capabilities omit publication without owned prefix"
       ],
-      "note": "The musl smoke harness is dropped (ADR 0004 §9.3); live, ready, root asset and unknown-API behaviour are asserted on the Worker."
+      "note": "The Node process migrates before it listens, so an uninitialised process never serves; 503 is asserted at the health route."
     },
     {
       "case": "M1.2.3/packaged_shutdown",
-      "target": "scripts/test/build-server.test.ts › the bundled main.mjs started with --init on a temporary state directory answers /health/ready, then on SIGTERM sends STOPPING=1 and exits 0 within 30 s"
+      "target": "scripts/test/build-server.test.ts › packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM"
     },
     {
       "case": "M1.3.1/unique_record",
@@ -245,12 +249,14 @@
     },
     {
       "case": "M1.4.3/harness_isolation",
-      "target": "worker/test/harness › rows written under one DO name are absent under another DO name and in another test file",
-      "note": "A18: isolated workerd storage per test file and a unique DO name per test replace the port-0 harness."
+      "target": "worker/test/node/shutdown.test.ts › harness_isolation starts two composed listeners with separate databases and keeps their durable writes isolated",
+      "also": [
+        "worker/test/harness › rows written under one DO name are absent under another DO name and in another test file"
+      ]
     },
     {
       "case": "M1.4.3/drain_success",
-      "target": "worker/test/node/shutdown.test.ts › SIGTERM closes the listener, lets an in-flight request finish within the injected drain window, closes Jetstream with 1000, closes the database and calls exit(0)",
+      "target": "worker/test/node/shutdown.test.ts › drain_success: SIGTERM closes the listener, lets an in-flight write finish, and all three acknowledged writes remain after reopening the same database",
       "note": "ADR 0005 §3.10 restores the SIGTERM drain that ADR 0004 §9.3 dropped (N3-07); durability across a restart is close-and-reopen of the same database file plus a recomposed app (N4-03).",
       "also": [
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume"
@@ -258,7 +264,11 @@
     },
     {
       "case": "M1.4.3/drain_timeout",
-      "target": "worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, the database is closed and exit(0) is called; the production drain window is 25 s"
+      "target": "worker/test/node/outbox/recovery.test.ts › drain_timeout_before_send closes the listener and restart completes one durable PDS write",
+      "also": [
+        "worker/test/node/outbox/recovery.test.ts › drain_timeout_after_remote_commit closes the listener and restart completes one durable PDS write",
+        "worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, reports unfinished durable write operations, closes the database and exits; reopening the same database preserves the queued hint and operation; the production drain window is 25 s"
+      ]
     },
     {
       "case": "M2.1.1/round_trip",
@@ -479,20 +489,25 @@
     },
     {
       "case": "M3.1.1/key_validation",
-      "target": "worker/test/node/http/writes.test.ts › an Idempotency-Key of 129 characters or containing a character outside [A-Za-z0-9._~-] is 400 invalid_idempotency_key"
+      "target": "worker/test/node/http/writes.test.ts › an Idempotency-Key of 129 characters or containing a character outside [A-Za-z0-9._~-] is 400 invalid_idempotency_key",
+      "also": [
+        "worker/test/node/http/writes.test.ts › POST /api/v1/scrobbles with Idempotency-Key returns 202 Operation; the same key and body returns the same operation; a different body is 409 idempotency_conflict; no key is 400"
+      ]
     },
     {
       "case": "M3.1.1/retry_collision",
-      "target": "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
+      "target": "worker/test/node/http/writes.test.ts › POST /api/v1/scrobbles with Idempotency-Key returns 202 Operation; the same key and body returns the same operation; a different body is 409 idempotency_conflict; no key is 400",
       "also": [
+        "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
         "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome"
       ],
-      "note": "A11: a changed payload at the same rkey is the client-side terminal remote_record_conflict instead of 409."
+      "note": "The server answers a changed payload under the same key with 409. The recovery tests cover the other collision, a different record already at the allocated rkey (A11)."
     },
     {
       "case": "M3.1.1/owner_and_validation",
       "target": "web/test/routes/scrobble.test.tsx › invalid input shows field errors and does not create a scrobble operation",
       "also": [
+        "worker/test/node/http/writes.test.ts › no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled",
         "packages/core/test/scrobble.test.ts › buildScrobbleRecord rejects unknown input fields"
       ],
       "note": "The owner is the authenticated PDS repository (A2)."
@@ -504,7 +519,10 @@
     {
       "case": "M3.1.2/visibility",
       "target": "worker/test/read/history.test.ts › r08 deleted never appears; lookup of r08 is 404",
-      "note": "A12: a pending record exists only in the SPA outbox, so the index never holds it."
+      "also": [
+        "worker/test/node/http/writes.test.ts › public v1.1 read responses are byte-identical with and without the owner's session cookie"
+      ],
+      "note": "A pending create is an operation, not an index row, so no public read returns it."
     },
     {
       "case": "M3.1.2/lookup_and_limits",
@@ -595,6 +613,7 @@
       "case": "M3.3.1/hide_immediately",
       "target": "worker/test/read/feed.test.ts › a durable local delete hides a scrobble while queued, running, blocked, or failed, but cancellation restores visibility",
       "also": [
+        "worker/test/node/http/writes.test.ts › an HTTP delete failure hides the local record while reporting failure without claiming remote absence",
         "worker/test/read/feed.test.ts › a succeeded PDS delete remains hidden by its swap CID until absence proof, without hiding a recreated CID",
         "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it",
         "worker/test/node/outbox/delete.test.ts › cancelling an unsent delete intent invalidates the public statistics version"
@@ -652,12 +671,17 @@
     },
     {
       "case": "M3.4.1/validation_matrix",
-      "target": "web/test/routes/scrobble.test.tsx › invalid input shows field errors and does not create a scrobble operation"
+      "target": "web/test/routes/scrobble.test.tsx › invalid input shows field errors and does not create a scrobble operation",
+      "also": [
+        "worker/test/node/http/writes.test.ts › no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled"
+      ]
     },
     {
       "case": "M3.4.1/same_time_distinct",
       "target": "worker/test/write/apply-record.test.ts › two records with identical track and listenedAt under different rkeys are two rows and two listens",
       "also": [
+        "worker/test/node/http/writes.test.ts › a listen already accepted under one Idempotency-Key and re-sent under another is 422 and leaves the second key unbound",
+        "worker/test/node/journey/scrobbler-journey.test.ts › that scrobble is forwarded exactly once to fake Last.fm and to fake ListenBrainz, and a resend changes nothing",
         "packages/core/test/record-key.test.ts › TIDs are monotonic and valid for fixed clock and seeded random"
       ]
     },
@@ -859,12 +883,12 @@
     },
     {
       "case": "M4.4.1/coverage_failure",
-      "target": "worker/test/acceptance/federation.test.ts › an external commit omitted by configured Jetstream DID coverage remains unindexed without a gap signal",
+      "target": "scripts/test/node-ingest.test.ts › coverage claim with an unindexed independent write fails with named evidence and cleans up PDS B",
       "also": [
-        "scripts/test_live_evidence.py › A complete PDS-compat preflight with no Jetstream coverage evidence is blocked offline",
-        "npx tsx scripts/live/pds_compat_check.ts (no env) › exits nonzero with blocked and lists missing names"
+        "scripts/test/node-ingest.test.ts › missing Jetstream coverage reference blocks before any write or browser launch",
+        "worker/test/acceptance/federation.test.ts › an external commit omitted by configured Jetstream DID coverage remains unindexed without a gap signal"
       ],
-      "note": "The deterministic integration fixture excludes Carol from Jetstream replay/live delivery and proves the XRPC commit remains unindexed with no runtime coverage-gap signal; this absence is why configured coverage remains a fail-closed operator prerequisite. The offline preflight regression and live runner do not validate an actual live coverage claim."
+      "note": "The Node gate driver uses fake browser/PDS dependencies. Controlled-clock poll tests cover the sub-millisecond deadline and late HTTP 500 boundaries; malformed and excluded status responses fail immediately. The full driver proves missing coverage fails with schema-v3 indexing_unavailable evidence only after valid not-indexed answers, zero app create calls for the PDS B DID, and cleanup dispatches the PDS B delete while the app A delete remains pending. The driver cannot identify whether a record that appears before the deadline arrived by Jetstream, notify, or snapshot; the existing omission fixture documents that runtime limitation."
     },
     {
       "case": "M4.4.2/convergence",
@@ -1244,7 +1268,7 @@
       "also": [
         "scripts/test/benchmark-read-models.test.ts › accepts the exact 2-vCPU/2-GiB host and paced 30 s + 60 s request schedule",
         "scripts/test/benchmark-read-models.test.ts › rejects unbounded resources, unpaced requests, the wrong counts, duration, errors, and report verdict",
-        "scripts/test/benchmark-read-models.test.ts › rejects fractional CPU quotas and malformed cgroup values",
+        "scripts/test/benchmark-read-models.test.ts › fails closed when a limit file below the root is missing or malformed",
         "scripts/test/benchmark-read-models.test.ts › uses the tightest current or ancestor cgroup limit and fails closed when hierarchy data is missing"
       ],
       "note": "The --require-visible-profile option checks only the paced schedule and visible 2-vCPU/2-GiB cgroup limits; it does not verify host-level effective limits or operator attestation. A constrained run plus separately reviewed host-resource attestation is still required for M6.2.3 acceptance."
@@ -1376,7 +1400,10 @@
     },
     {
       "case": "M7.1.2/csrf_client",
-      "target": "web/test/session/client.test.ts › getSession caches csrfToken; every mutation sends X-CSRF-Token with same-origin credentials; 401 shows signed-out and reauth_required shows the re-sign-in banner"
+      "target": "web/test/session/client.test.ts › getSession caches csrfToken; every mutation sends X-CSRF-Token with same-origin credentials; 401 shows signed-out and reauth_required shows the re-sign-in banner",
+      "also": [
+        "web/test/api/node-client.test.ts › propagates missing-CSRF 403 csrf_failed without retrying the mutation"
+      ]
     },
     {
       "case": "M7.1.2/session_loss",
