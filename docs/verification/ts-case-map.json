@@ -1523,6 +1523,7 @@
       "target": "web/test/routes/profile.test.tsx › following another person stays pending until the index confirms it, and a failed unfollow keeps the follow and can be retried",
       "also": [
         "web/tests/publishing.spec.ts › a follow waits for its confirmation, and a refused unfollow keeps it and can be retried",
+        "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack",
         "web/test/routes/profile.test.tsx › follow is confirmed only after indexing and a failed unfollow never claims removal",
         "worker/test/node/outbox/follows.test.ts › follow rkey is f+hex(sha256(subject)); unfollow deletes every matching listed record and keeps unrelated ones; PUT, DELETE, PUT run in order"
       ]
