@@ -355,7 +355,7 @@ async function controlBorderContrast(page: Page): Promise<Array<{ control: strin
         contrast(borderTopColor, backgroundColor),
         contrast(borderTopColor, surfaceBehind(element)),
       );
-      return { control: element.id, ratio: Math.round(ratio * 100) / 100 };
+      return { control: element.id, ratio };
     });
   });
 }
@@ -380,7 +380,7 @@ test('form controls keep a 3:1 border and pass axe in light and dark mode', asyn
       const controls = await controlBorderContrast(page);
       expect(controls.length, path).toBeGreaterThan(1);
       for (const { control, ratio } of controls)
-        expect(ratio, `${path} ${colorScheme} #${control}`).toBeGreaterThanOrEqual(3);
+        expect(ratio, `${path} ${colorScheme} #${control} has ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(3);
 
       const input = page.locator('#control-in-card');
       const border = () => input.evaluate((element) => getComputedStyle(element).borderTopColor);
