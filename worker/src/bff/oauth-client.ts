@@ -612,6 +612,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   const makeClient = (): NodeOAuthClient =>
     new NodeOAuthClient({
       ...options,
+      fetch: options.fetch, // named for the bundle check, which doesn't look inside a spread
       authorizationServerMetadataCache: new ClockTtlStore<AsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
       protectedResourceMetadataCache: new ClockTtlStore<RsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
       dpopNonceCache,
