@@ -72,6 +72,22 @@ test('creating an app password, linking ListenBrainz with a fake token, and star
   await expect(page.getByRole('status')).toHaveText('Authorization denied. This application was not given access.');
 });
 
+test('a time zone chosen signed out survives a reload and reaches the other open tab', async ({ page, context }) => {
+  const other = await context.newPage();
+  for (const tab of [page, other]) {
+    await tab.goto('/settings');
+    await expect(tab.getByLabel('Display time zone')).toHaveValue('auto');
+    await expect(tab.getByText(/^Now: .* UTC$/)).toBeVisible();
+  }
+  await page.getByLabel('Display time zone').selectOption('Asia/Kolkata');
+  for (const tab of [page, other]) {
+    await expect(tab.getByLabel('Display time zone')).toHaveValue('Asia/Kolkata');
+    await expect(tab.getByText(/^Now: .* GMT\+5:30$/)).toBeVisible();
+  }
+  await page.reload();
+  await expect(page.getByLabel('Display time zone')).toHaveValue('Asia/Kolkata');
+});
+
 test('a new app password survives another read of the same session and is gone after a new sign-in', async ({
   page,
   context,
