@@ -20,6 +20,24 @@ Deployment values: the public origin `https://music.214510.xyz` (so the OAuth `c
 - `loginctl enable-linger` for your user, so the user manager (and atmusic) starts at boot without a login. It is allowed for yourself without authentication on this host (polkit `set-self-linger`).
 - A way for public traffic to reach the port: [exposure.md](exposure.md) (Cloudflare Tunnel recommended).
 
+### Outbound connections
+
+The server opens these connections itself. A firewall that filters outbound traffic must allow them; all use TLS on port 443. The host's own DNS must work too: every connection looks its name up there, and connects only to a public address.
+
+| Destination | For | Setting |
+|---|---|---|
+| `plc.directory` | `did:plc` identities | fixed |
+| `cloudflare-dns.com` | DNS over HTTPS: handle records, and an extra address check before identity documents and repository data are fetched | fixed |
+| Any public host | each user's PDS and its sign-in server, `did:web` documents and `/.well-known/atproto-did` | chosen by the accounts that are signed in or indexed; private, loopback and link-local addresses, IP literals and other ports are refused |
+| `jetstream.us-east.bsky.network`, `jetstream.us-west.bsky.network` (WebSocket) | new records | `JETSTREAM_URLS` |
+| `relay1.us-east.bsky.network` | finding accounts that have music records | `RELAY_URL` |
+| `ws.audioscrobbler.com` | Last.fm linking, forwarding and imports | `LASTFM_API_ROOT` |
+| `api.listenbrainz.org` | ListenBrainz linking, forwarding and imports | `LISTENBRAINZ_API_ROOT` |
+| `musicbrainz.org` | recording metadata | `MUSICBRAINZ_API_ROOT`, `MUSICBRAINZ_ENABLED` |
+| `coverartarchive.org`, `archive.org` and its subdomains | cover art | `COVER_ART_ARCHIVE_ROOT` |
+
+Visitors need a public DNS name with a valid HTTPS certificate for the origin in `ATMUSIC_PUBLIC_ORIGIN`: other servers fetch the sign-in metadata from it. [exposure.md](exposure.md) covers that, and the connection `cloudflared` opens. Updates also need `github.com`, `api.github.com` and `registry.npmjs.org`.
+
 ## First install
 
 1. **Configuration.** `install -d -m 0700 ~/.config/atmusic`, copy `config/atmusic.env.example` to `~/.config/atmusic/atmusic.env`, and set at least `ATMUSIC_CLIENT_IP_HEADER` (per [exposure.md](exposure.md)), `ATMUSIC_SIGNIN_DIDS` (your DID: sign-in is an allowlist by default), `LEXICON_PREFIX`, `JETSTREAM_URLS` and `RELAY_URL`. `ATMUSIC_PUBLIC_ORIGIN` and `ATMUSIC_LISTEN` come from the unit.
