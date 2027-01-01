@@ -1329,6 +1329,7 @@
      "worker/test/node/journey/import-journey.test.ts › closing and reopening the database and recomposing the app mid-journey loses and duplicates nothing",
      "worker/test/node/journey/import-journey.test.ts › meta.capabilities lists writes, lastfm, listenbrainz, imports and forwarding with the Last.fm key, and omits forwarding without it",
      "worker/test/node/journey/secret-logs.test.ts › no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run",
+     "worker/test/node/journey/secret-logs.test.ts › keeps marked OAuth codes and tokens, session cookies, Last.fm keys and track names out of captured process logs",
      "worker/test/node/journey/secret-logs.test.ts › with sessions, sk values, app passwords, ListenBrainz tokens and linked credentials seeded, no public /api/v1, /2.0 or /1 response body in the journeys contains any of those values",
      "worker/test/node/features.test.ts › every outbound consumer of the production composition receives the injected spy transport, and leaving it out of any one consumer makes the test fail",
      "worker/test/node/features.test.ts › the production features register the six extension timers in EXTENSION_TIMER_NAMES order and run reconcileSignInPolicy once at startup before listen",

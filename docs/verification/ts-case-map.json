@@ -1200,8 +1200,9 @@
     },
     {
       "case": "M6.2.2/log_redaction",
-      "target": "worker/test/composition/logging.test.ts › captured logs and error bodies contain no CURSOR_KEY or bearer marker and logs contain no track-title marker",
+      "target": "worker/test/node/journey/secret-logs.test.ts › keeps marked OAuth codes and tokens, session cookies, Last.fm keys and track names out of captured process logs",
       "also": [
+        "worker/test/composition/logging.test.ts › captured logs and error bodies contain no CURSOR_KEY or bearer marker and logs contain no track-title marker",
         "worker/test/node/journey/secret-logs.test.ts › no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run",
         "worker/test/node/journey/secret-logs.test.ts › with sessions, sk values, app passwords, ListenBrainz tokens and linked credentials seeded, no public /api/v1, /2.0 or /1 response body in the journeys contains any of those values"
       ],

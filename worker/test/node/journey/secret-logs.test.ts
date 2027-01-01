@@ -247,6 +247,38 @@ function leaks(secrets: Map<string, string>, text: string): string[] {
 }
 
 describe('secrets in logs and bodies', () => {
+  it('keeps marked OAuth codes and tokens, session cookies, Last.fm keys and track names out of captured process logs', async () => {
+    const { w, alice } = await startWorld();
+    const markers = [
+      'MARKED_OAUTH_CODE_102_A7F1',
+      'MARKED_ACCESS_TOKEN_102_B8E2',
+      'MARKED_REFRESH_TOKEN_102_C9D3',
+      'MARKED_SESSION_COOKIE_102_D0A4',
+      'MARKED_LASTFM_SESSION_KEY_102_E1B5',
+      'MARKED_LASTFM_SIGNATURE_102_F2C6',
+      'MARKED_TRACK_NAME_102_G3D7',
+    ];
+
+    await w.send('GET', `/oauth/callback?code=${markers[0]}&state=marked-state-102`);
+    await w.send('GET', '/1/validate-token', { headers: { authorization: `Bearer ${markers[1]}` } });
+    await w.send('POST', '/oauth/token', { form: { grant_type: 'refresh_token', refresh_token: markers[2]! } });
+    await w.send('GET', '/api/v1/meta', { headers: { cookie: `__Host-atmusic_session=${markers[3]}` } });
+    await w.send('GET', `/2.0/?method=user.getInfo&sk=${markers[4]}&api_sig=${markers[5]}&api_key=${PANO}&format=json`);
+    const session = await w.signIn(alice);
+    const written = await w.send('POST', '/api/v1/scrobbles', {
+      as: session,
+      body: { artist: 'Marked Artist', track: markers[6], listenedAt: '2026-01-15T11:50:00Z' },
+      headers: { 'idempotency-key': 'marked-log-redaction-102' },
+    });
+    expect(written.status).toBe(202);
+
+    expect(w.seen.length).toBeGreaterThanOrEqual(markers.length);
+    for (const marker of markers) {
+      expect(w.log.lines.join('\n')).not.toContain(marker);
+      expect(w.seen.map((answer) => answer.text).join('\n')).not.toContain(marker);
+    }
+  }, 120_000);
+
   it('no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run', async () => {
     const run = await journeys();
     const { w, secrets } = run;
