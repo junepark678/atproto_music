@@ -859,12 +859,12 @@
     },
     {
       "case": "M4.4.1/coverage_failure",
-      "target": "worker/test/acceptance/federation.test.ts › an external commit omitted by configured Jetstream DID coverage remains unindexed without a gap signal",
+      "target": "scripts/test/node-ingest.test.ts › coverage claim with an unindexed independent write fails with named evidence and cleans up PDS B",
       "also": [
-        "scripts/test_live_evidence.py › A complete PDS-compat preflight with no Jetstream coverage evidence is blocked offline",
-        "npx tsx scripts/live/pds_compat_check.ts (no env) › exits nonzero with blocked and lists missing names"
+        "scripts/test/node-ingest.test.ts › missing Jetstream coverage reference blocks before any write or browser launch",
+        "worker/test/acceptance/federation.test.ts › an external commit omitted by configured Jetstream DID coverage remains unindexed without a gap signal"
       ],
-      "note": "The deterministic integration fixture excludes Carol from Jetstream replay/live delivery and proves the XRPC commit remains unindexed with no runtime coverage-gap signal; this absence is why configured coverage remains a fail-closed operator prerequisite. The offline preflight regression and live runner do not validate an actual live coverage claim."
+      "note": "The Node gate driver uses fake browser/PDS dependencies. Controlled-clock poll tests cover the sub-millisecond deadline and late HTTP 500 boundaries; malformed and excluded status responses fail immediately. The full driver proves missing coverage fails with schema-v3 indexing_unavailable evidence only after valid not-indexed answers, zero app create calls for the PDS B DID, and cleanup dispatches the PDS B delete while the app A delete remains pending. The driver cannot identify whether a record that appears before the deadline arrived by Jetstream, notify, or snapshot; the existing omission fixture documents that runtime limitation."
     },
     {
       "case": "M4.4.2/convergence",
