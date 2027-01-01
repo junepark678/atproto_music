@@ -7,6 +7,12 @@ import { describe, expect, it } from 'vitest';
 
 const workflow = readFileSync(fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url)), 'utf8');
 
+it('does not keep the retired Rust tag-triggered release workflow', () => {
+  expect(() =>
+    readFileSync(fileURLToPath(new URL('../../.github/workflows/release.yml', import.meta.url)), 'utf8'),
+  ).toThrow();
+});
+
 function job(name: string): string {
   const found = new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z][a-z-]*:|$(?![\\s\\S]))`, 'm').exec(workflow);
   if (found === null) throw new Error(`missing CI job ${name}`);

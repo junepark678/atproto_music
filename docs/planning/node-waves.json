@@ -557,7 +557,8 @@
      "worker/test/node/bff/client-metadata.test.ts › the metadata for https://music.214510.xyz equals the ADR 0005 §5.3 document with client_name AT Protocol Music and the four repo: scopes, and jwks.json has no private member",
      "worker/test/node/bff/client-metadata.test.ts › transition:generic is appended only with ATMUSIC_OAUTH_TRANSITION_GENERIC=1",
      "worker/test/node/bff/oauth-client.test.ts › authorize then callback against the fake AS stores a session for the DID; the assertion has iss=sub=client_id, aud=issuer, a unique jti and kid k1",
-     "worker/test/node/bff/oauth-client.test.ts › a replay is refused, state remains valid for denial handling at 599999 ms and expires at 600000 ms",
+     "worker/test/node/bff/oauth-client.test.ts › a callback at 599999 ms succeeds once, replay is refused, and state expires at 600000 ms",
+     "worker/test/node/bff/oauth-client.test.ts › refuses a handle the fresh DID document does not claim before storing state or sending PAR; an unreachable DID document is an upstream error",
      "worker/test/node/bff/oauth-client.test.ts › a callback whose sub resolves to a PDS with a different authorization server is rejected and the token is revoked",
      "worker/test/node/bff/oauth-client.test.ts › two independent OAuth/PDS fixtures accept only tokens issued by their own server",
      "worker/test/node/bff/oauth-client.test.ts › invalid_grant on refresh deletes the session and marks the account reauth_required; a TransportError keeps the session",
@@ -838,8 +839,10 @@
     "description": "ADR 0005 §5.3, §5.6, §5.7. auth/start enforces exactly one Origin, applies the sign-in policy to the handle-resolved DID, and sets `__Host-atmusic_oauth` (32 random bytes, HttpOnly, Secure, SameSite=Lax, Path=/ because the __Host- prefix requires it, Max-Age=600), passing its SHA-256 to N2-03. The callback requires the cookie, clears it, applies the sign-in policy to the session sub (403 signin_not_allowed: the session is revoked upstream and nothing is stored), then calls `admit(db, did, 'notify', now)`; queue_full is left to the import timer and the outbox (ADR §5.7, §11.2). These routes self-register as RouteDef[] and are wired in N4-01. Tests mount them with test/node/support/app.ts against fake-oauth-as, fake-pds and fake-plc.\n\n**Round 2.** `DELETE /api/v1/account/connection` (cookie plus CSRF, ADR §5.7): revoke and delete the OAuth session upstream, delete every web session, Last.fm session, app password, ListenBrainz token and issued app of the DID, delete its linked accounts (their forward rows cascade), cancel its not-yet-sent operations, journal every deletion, set signed_out, clear the cookie, 204. The callback maps a binding-check identity error to 502 oauth_upstream without revoking (N2-03).",
     "tests": [
      "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start {handle} returns an authorizeUrl at the fake AS; a malformed handle is 422 fields.handle; the 11th request in a minute from one IP is 429",
+     "worker/test/node/http/auth.test.ts › auth/start refuses a handle the DID document does not claim with 422 before PAR, and answers 502 when the DID document is unreachable",
      "worker/test/node/http/auth.test.ts › GET /oauth/callback sets the session cookie, creates the account and 303s to /; error=access_denied 303s to /signin?error=denied with no cookie",
      "worker/test/node/http/auth.test.ts › GET /api/v1/auth/session returns did, handle, username, csrfToken and status, or 401 without a cookie",
+     "worker/test/node/http/auth.test.ts › GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry",
      "worker/test/node/http/auth.test.ts › POST /api/v1/auth/logout requires CSRF, clears the cookie, deletes the session and revokes upstream when no protocol credential remains",
      "worker/test/node/http/auth.test.ts › revocation HTTP 500 still invalidates local sessions, clears cookies and logs no upstream secrets",
      "worker/test/node/http/auth.test.ts › GET /oauth/client-metadata.json and /oauth/jwks.json answer with Cache-Control max-age=300 and no Set-Cookie",
@@ -1082,6 +1085,7 @@
      "worker/test/node/backup.test.ts › a backup is written by node:sqlite backup() as .tmp, passes integrity_check in a worker thread on the copy, is renamed to atmusic-YYYYMMDDTHHMMZ.db with mode 0600 and recorded in backup_runs",
      "worker/test/node/backup.test.ts › after 40 simulated days, retention keeps exactly 7 daily and 4 weekly files and never deletes a pre_migration copy",
      "worker/test/node/backup.test.ts › startup with a pending migration writes a pre-migration backup before migrating",
+     "worker/test/node/backup.test.ts › a failing startup migration leaves its pre-migration backup readable and the live database present and unchanged",
      "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check",
      "worker/test/node/backup.test.ts › with free space below the database size plus ATMUSIC_MIN_FREE_BYTES the backup writes no file, records a failed backup_runs row with error low_disk, and adminStatus reports it",
      "worker/test/node/backup.test.ts › a completed backup truncates revocations.log to the events newer than the oldest backup file in the directory",
@@ -1643,6 +1647,7 @@
     "scripts/test/node-oauth.test.ts › with every ATMUSIC_LIVE_* unset it exits 2 with a blocked document naming the missing variables and makes no network request",
      "worker/test/node/bff/devenv-oauth.test.ts › exchanges a confidential grant, writes and deletes through the PDS, and observes upstream revocation",
      "scripts/live/devenv_oauth_check.ts › without an https test origin it exits 2 blocked; the document names the prerequisite",
+     "scripts/test_live_evidence.py › test_node_requires_independent_commit_hash_and_gate_binding",
      "scripts/test_live_evidence.py › evidence records are accepted only for the current Node bundle SHA-256 and a failed gate is never classified as passed",
      "scripts/live/ssrf_probe.ts › --emit-probe writes a Node probe script and prints no wrangler command; no file under scripts/live mentions wrangler"
     ]

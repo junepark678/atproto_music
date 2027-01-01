@@ -526,6 +526,15 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         handle = normalizeHandleInput(input);
         did = await deps.identity.resolveHandle(handle);
       }
+      if (o.allow && !o.allow(did)) {
+        throw new OAuthFlowError('signin_not_allowed', 'the sign-in policy refuses this DID');
+      }
+      if (handle !== null) {
+        const identity = await deps.identity.resolveDid(did, { fresh: true, resolvedFrom: handle });
+        if (identity.handle !== handle) {
+          throw new OAuthFlowError('handle_unresolved', 'the DID document does not claim the handle');
+        }
+      }
     } catch (error) {
       if (error instanceof OAuthFlowError) throw error;
       if (isIdentityError(error, 'invalid_handle'))
@@ -534,7 +543,6 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         throw new OAuthFlowError('handle_unresolved', 'the handle does not resolve', { cause: error });
       throw new OAuthFlowError('oauth_upstream', 'handle resolution failed', { cause: error });
     }
-    if (o.allow && !o.allow(did)) throw new OAuthFlowError('signin_not_allowed', 'the sign-in policy refuses this DID');
 
     // Capabilities first: an AS without PAR or S256 PKCE is refused before any state exists.
     let metadata: Awaited<ReturnType<NodeOAuthClient['oauthResolver']['resolveFromIdentity']>>['metadata'];
