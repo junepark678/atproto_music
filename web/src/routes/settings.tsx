@@ -379,9 +379,6 @@ function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void
   const [confirming, setConfirming] = useState(false);
   const [sending, setSending] = useState(false);
   const [failure, setFailure] = useState<{ error: unknown } | null>(null);
-  /** The server said so since the question was opened. */
-  const [hidden, setHidden] = useState(false);
-  const prefix = state.meta.value?.lexiconPrefix ?? null;
   const started = useRef(false);
   const opened = useRef(false);
   const openRef = useRef<HTMLButtonElement>(null);
@@ -393,22 +390,6 @@ function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void
     else if (opened.current) openRef.current?.focus();
     opened.current = confirming;
   }, [confirming]);
-  // What the page knows of the setting may be from before another tab changed it or the index applied it, and a
-  // profile that is not found may only be waiting for its first snapshot.
-  useEffect(() => {
-    setHidden(false);
-    if (!confirming || prefix === null) return;
-    let live = true;
-    state.api.recordStatus(`at://${did}/${collectionsFor(prefix).settings}/self`).then(
-      (status) => {
-        if (live) setHidden(status.indexing.state === 'suppressed');
-      },
-      () => undefined,
-    );
-    return () => {
-      live = false;
-    };
-  }, [state, did, prefix, confirming]);
   // The button lost the focus while it was disabled.
   useLayoutEffect(() => {
     if (failure !== null) confirmRef.current?.focus();
@@ -458,18 +439,11 @@ function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void
             One that it has started can still finish if you sign in again. What is left of an unfinished import stays
             stored here and can also continue then.
           </p>
-          {hidden ? (
-            <p>
-              Your scrobbles, follows and loves remain in your repository as public records. This site does not show
-              them, because indexing is turned off for your account.
-            </p>
-          ) : (
-            <p>
-              Your scrobbles, follows and loves remain in your repository as public records, and this site keeps showing
-              them unless you have stopped indexing. To hide them here as well, cancel and stop indexing first, because
-              removing access signs you out. Then open this question again: it tells you once they are hidden.
-            </p>
-          )}
+          <p>
+            Your scrobbles, follows and loves remain in your repository as public records, and this site keeps showing
+            them unless you have stopped indexing. To hide them here as well, cancel, stop indexing and wait until that
+            is saved. Removing access signs you out and drops a change that has not been sent.
+          </p>
           <p>Your account provider may still list this app afterwards; you can remove it there.</p>
           {failure !== null ? (
             <ErrorState title="It is not confirmed that access was removed." error={failure.error} />
