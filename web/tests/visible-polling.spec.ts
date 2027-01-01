@@ -203,6 +203,240 @@ test('a failed check keeps private content hidden, and a retry shows only the ac
   await expect(page.locator('#credential-label')).toHaveCount(0);
 });
 
+/** Alice's follow of bob, a scrobble and a change to an indexed one, all still on their way. */
+const operations = (network: ReturnType<typeof readNetwork>) => {
+  const { did } = account(network, 'alice');
+  const scrobble = `at://${did}/${network.prefix}.scrobble`;
+  const row = { did, state: 'queued', dueAt: 1, attempts: 1, notified: true, polls: 0, createdAt: 1, updatedAt: 1 };
+  return [
+    { ...row, id: 'op-1', seq: 1, kind: 'follow_create', uri: 'at://f', subject: account(network, 'bob').did },
+    {
+      ...row,
+      id: 'op-2',
+      seq: 2,
+      kind: 'scrobble_create',
+      uri: `${scrobble}/pending`,
+      record: { artist: 'Nobody', track: 'Pending Track', listenedAt: '2026-01-15T11:00:00Z' },
+    },
+    { ...row, id: 'op-3', seq: 3, kind: 'scrobble_create', uri: `${scrobble}/own`, state: 'published' },
+  ];
+};
+
+/** Answers the public reads as `viewer` gets them: only alice sees her unshared track and what her friends play. */
+async function stubPublicReads(page: Page, viewer: { name: 'alice' | 'carol' | null }) {
+  const network = readNetwork();
+  const byDid = new Map(network.accounts.map((who) => [who.did, who]));
+  const at = '2026-01-15T12:00:00Z';
+  const started = Date.now() - 5_405_000;
+  const indexing = { state: 'current', caughtUp: true, lastIndexedAt: at, lagSeconds: 0 };
+  const scrobble = (name: 'alice' | 'bob', rkey: string, track: string) => ({
+    uri: `at://${account(network, name).did}/${network.prefix}.scrobble/${rkey}`,
+    cid: 'bafyreieogjytekr7rpqty3rtkfjjglj35ub2ipqjh6ftn7rbxwqe5242jq',
+    did: account(network, name).did,
+    handle: account(network, name).handle,
+    revision: '3mfixture',
+    artist: 'Somebody',
+    track,
+    listenedAt: at,
+    createdAt: at,
+    indexedAt: at,
+  });
+  const playing = (track: string, shared?: boolean) => ({
+    artist: 'Nobody',
+    track,
+    // Early in a minute, so that the time it has played reads the same throughout a test.
+    startedAt: new Date(started).toISOString(),
+    updatedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    source: 'listenbrainz',
+    ...(shared === undefined ? {} : { shared }),
+  });
+  const own = scrobble('alice', 'own', 'Own Track');
+  const answer = (path: string) => {
+    const user = byDid.get(decodeURIComponent(/^\/api\/v1\/users\/([^/]+)\//.exec(path)?.[1] ?? ''));
+    const serverTime = new Date().toISOString();
+    const isAlice = viewer.name === 'alice';
+    const page = (items: unknown[]) => ({ items, nextCursor: null, asOf: at, indexing });
+    if (path === '/api/v1/feed') return page([own, scrobble('bob', 'public', 'Public Track')]);
+    if (path === '/api/v1/feed/now-playing') {
+      const { did, handle } = account(network, 'bob');
+      return { items: isAlice ? [{ did, handle, nowPlaying: playing('Friend Track') }] : [], serverTime };
+    }
+    if (path.startsWith('/api/v1/operations/')) return null;
+    if (path.endsWith('/now-playing'))
+      return {
+        nowPlaying: isAlice && user?.name === 'alice' ? playing('Unshared Track', false) : null,
+        serverTime,
+      };
+    if (path.endsWith('/scrobbles'))
+      return page(user?.name === 'alice' ? [own] : [scrobble('bob', 'public', 'Public Track')]);
+    if (path.endsWith('/following')) return page([]);
+    if (path.endsWith('/stats'))
+      return {
+        did: user?.did,
+        window: 'all',
+        asOf: at,
+        totalScrobbles: 0,
+        distinctArtists: 0,
+        distinctTracks: 0,
+        topArtists: [],
+        topTracks: [],
+        topAlbums: [],
+      };
+    if (path.endsWith('/profile'))
+      return {
+        did: user?.did,
+        handle: user?.handle,
+        joinedAt: at,
+        indexedAt: at,
+        totalScrobbles: 1,
+        followerCount: 0,
+        followingCount: 0,
+        indexing,
+      };
+    return undefined;
+  };
+  await page.route(/\/api\/v1\/(feed|users|operations)\b/, (route) => {
+    const json = answer(new URL(route.request().url()).pathname);
+    if (json === undefined) return route.continue();
+    const headers = viewer.name === null ? {} : { [SESSION_DID_HEADER]: account(network, viewer.name).did };
+    return json === null ? route.fulfill({ status: 503 }) : route.fulfill({ headers, json });
+  });
+}
+
+/** What assistive technology gets from the page. */
+async function exposed(page: Page) {
+  const lines = (await page.locator('body').ariaSnapshot()).split('\n');
+  const main = lines.findIndex((line) => line.startsWith('- main'));
+  return { header: lines.slice(0, main).join('\n'), main: lines.slice(main).join('\n') };
+}
+const RETRY = [
+  '  - alert:',
+  '    - paragraph: Your sign-in could not be checked.',
+  '    - paragraph: What belongs to your account stays hidden until it can be.',
+  '    - button "Try again"',
+];
+const publicLayout = (page: Page) =>
+  page.evaluate(() => ({
+    scroll: window.scrollY,
+    boxes: [...document.querySelectorAll('header, h1, h2, .tabs, .scrobble-row, .load-more, .stats, footer')].map(
+      (element) => JSON.stringify(element.getBoundingClientRect()),
+    ),
+  }));
+
+const PRIVATE_TEXT = [
+  'Unshared Track',
+  'Only you can see this',
+  'Friend Track',
+  'Not in the index yet',
+  'Pending Track',
+  'waiting for the index',
+  'queued',
+  'Delete',
+];
+for (const [name, path, mine] of [
+  ['the feed', () => '/feed', ['Unshared Track', 'Friend Track', 'waiting for the index', 'Delete']],
+  [
+    'one’s own profile',
+    () => `/u/${account(readNetwork(), 'alice').did}`,
+    ['Unshared Track', 'Pending Track', 'waiting for the index', 'Delete'],
+  ],
+  ['another profile', () => `/u/${account(readNetwork(), 'bob').did}`, ['Follow queued']],
+] as const)
+  test(`on ${name}, only what everyone may see stays in sight until the session is confirmed`, async ({
+    browser,
+    context,
+    page,
+  }) => {
+    const network = readNetwork();
+    const carol = await cookiesOf(browser, 'carol');
+    const stranger = await (await browser.newContext(contextOptions)).newPage();
+    await stubPublicReads(stranger, { name: null });
+    await stranger.goto(path());
+    await expect(stranger.locator('.scrobble-row').last()).toBeVisible();
+    await expect(stranger.getByText('Loading')).toHaveCount(0);
+    await stranger.evaluate(() => document.querySelector('[data-state="signin-required"]')?.remove());
+    const everyone = (await exposed(stranger)).main;
+    await stranger.context().close();
+
+    await context.addCookies(await cookiesOf(browser, 'alice'));
+    const viewer: Parameters<typeof stubPublicReads>[1] = { name: 'alice' };
+    await stubPublicReads(page, viewer);
+    await page.addInitScript(
+      ([key, rows]) => sessionStorage.setItem(key!, rows!),
+      [`atmusic:server-operations:${account(network, 'alice').did}`, JSON.stringify(operations(network))],
+    );
+    await page.goto(path());
+    for (const text of mine) await expect(page.getByText(text).first()).toBeVisible();
+    await expect(page.locator('.session-identity')).toHaveText('Signed in as @alice.test');
+    await expect(page.getByText(/Loading|could not be loaded/)).toHaveCount(0);
+    const confirm = page.getByRole('button', { name: 'Confirm delete' });
+    const deletable = (mine as readonly string[]).includes('Delete');
+    if (deletable) {
+      await page.getByRole('button', { name: 'Delete “Own Track”' }).click();
+      await confirm.focus();
+    }
+    const before = { exposed: await exposed(page), layout: await publicLayout(page) };
+    const expectBack = async () => {
+      await expect(page.locator('.session-identity')).toBeVisible();
+      if (deletable) await expect(confirm).toBeFocused();
+      expect({ exposed: await exposed(page), layout: await publicLayout(page) }).toEqual(before);
+    };
+    /** Returns to the tab and names the private text drawn in any frame from then on. */
+    const watchReturn = () =>
+      page.evaluate(
+        ([did, ...words]) => {
+          const drawn = new Set<string>();
+          Object.assign(window, { drawn });
+          const frame = () => {
+            const main = document.querySelector('main')!.innerText;
+            for (const word of words) if (main.includes(word)) drawn.add(word);
+            const header = document.querySelector('header')!;
+            if (header.innerText.includes('@alice.test')) drawn.add('handle');
+            const link = header.querySelector(`[href="/u/${did}"]`);
+            if (link !== null && getComputedStyle(link).visibility === 'visible') drawn.add('profile link');
+            requestAnimationFrame(frame);
+          };
+          document.dispatchEvent(new Event('visibilitychange'));
+          requestAnimationFrame(frame);
+        },
+        [account(network, 'alice').did, ...PRIVATE_TEXT],
+      );
+    const drawn = () => page.evaluate(() => [...(window as unknown as { drawn: Set<string> }).drawn]);
+    const expectPublicOnly = async (notice: string[] = []) => {
+      const now = await exposed(page);
+      expect(now.main).toBe(everyone.replace('- main:', ['- main:', ...notice].join('\n')));
+      for (const word of ['alice', 'My profile', 'Settings', 'Add scrobble']) expect(now.header).not.toContain(word);
+      expect(await drawn()).toEqual([]);
+    };
+
+    let answer = await holdSessionChecks(page);
+    await watchReturn();
+    await expect(page.locator('.session-identity')).toBeHidden();
+    await expectPublicOnly();
+    expect(await publicLayout(page)).toEqual(before.layout);
+    answer();
+    await expectBack();
+
+    answer = await holdSessionChecks(page);
+    await watchReturn();
+    answer(503);
+    const retry = page.getByRole('button', { name: 'Try again' });
+    await expect(retry).toBeInViewport();
+    await expectPublicOnly(RETRY);
+    await retry.click();
+    await expectBack();
+
+    answer = await holdSessionChecks(page);
+    await context.addCookies(carol);
+    viewer.name = 'carol';
+    await watchReturn();
+    answer();
+    await expect(page.locator('.session-identity')).toHaveText('Signed in as @carol.test');
+    await page.waitForTimeout(300);
+    expect(await drawn()).toEqual([]);
+  });
+
 test('the click that focuses a window in sight is kept, and sent only once its session is confirmed', async ({
   browser,
   context,
