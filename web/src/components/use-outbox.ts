@@ -102,11 +102,10 @@ export function useOutboxOps(
     // A failed refresh keeps the last locally available rows. Only one
     // showLocal waits at a time: changed rows announce themselves.
     const refresh = (returned = false) => {
-      const refreshed = outbox.refresh(returned);
+      const refreshed = outbox.refresh(returned).catch(() => undefined);
       if (waiting) return;
       waiting = true;
       refreshed
-        .catch(() => undefined)
         .then(() => {
           waiting = false;
           return showLocal();
