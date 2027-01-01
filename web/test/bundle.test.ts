@@ -43,13 +43,18 @@ it('the built SPA contains no @atproto/oauth-client code, no PDS hostname and no
   expect(bundle).not.toMatch(/indexedDB\s*\.\s*open/);
 });
 
-it('the built SPA never uses local storage, takes no build-time environment value and names no API on another origin', () => {
+it('the built SPA never uses local storage, takes no build-time value and contains no API key or address on another origin', () => {
   const { source, bundle } = texts();
+  const build = ['index.html', 'vite.config.ts'].map((path) => readFileSync(join(webRoot, path), 'utf8')).join('\n');
   expect(source).not.toContain('localStorage');
   expect(bundle).not.toContain('localStorage');
-  // A secret could only reach the bundle through a value read while building.
-  expect(source).not.toMatch(/import\.meta\.env|process\.env/);
-  // XML namespaces, a link to a recording page and a library's error text. Every request is same-origin.
+  // The ways Vite can copy a value of the build machine into the app.
+  expect(source + build).not.toMatch(/import\.meta\.env|process\.env|loadEnv|%VITE_|\bdefine:/);
+  // Last.fm API keys and shared secrets are 32 hex digits; our own keys are longer.
+  expect(bundle).not.toMatch(/\b[0-9a-f]{32,}\b/i);
+  // XML namespaces, links to MusicBrainz pages and a library's error text. The app can't call another
+  // origin anyway: `connect-src 'self'` (scripts/test/gen-config.test.ts).
+  const known = ['http://www.w3.org', 'https://github.com', 'https://musicbrainz.org'];
   const origins = new Set(bundle.match(/(?:https?|wss?):\/\/[a-z0-9.-]+/gi));
-  expect([...origins].sort()).toEqual(['http://www.w3.org', 'https://github.com', 'https://musicbrainz.org']);
+  expect([...origins].filter((origin) => !known.includes(origin))).toEqual([]);
 });

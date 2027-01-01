@@ -22,12 +22,12 @@ Deployment values: the public origin `https://music.214510.xyz` (so the OAuth `c
 
 ### Outbound connections
 
-The server opens these connections itself. A firewall that filters outbound traffic must allow them; all use TLS on port 443.
+The server opens these connections itself. A firewall that filters outbound traffic must allow them; all use TLS on port 443. The host's own DNS must work too: every connection looks its name up there, and connects only to a public address.
 
 | Destination | For | Setting |
 |---|---|---|
 | `plc.directory` | `did:plc` identities | fixed |
-| `cloudflare-dns.com` | DNS over HTTPS: handle records, and the address check before a user-chosen host is contacted | fixed |
+| `cloudflare-dns.com` | DNS over HTTPS: handle records, and an extra address check before identity documents and repository data are fetched | fixed |
 | Any public host | each user's PDS and its sign-in server, `did:web` documents and `/.well-known/atproto-did` | chosen by the accounts that are signed in or indexed; private, loopback and link-local addresses, IP literals and other ports are refused |
 | `jetstream.us-east.bsky.network`, `jetstream.us-west.bsky.network` (WebSocket) | new records | `JETSTREAM_URLS` |
 | `relay1.us-east.bsky.network` | finding accounts that have music records | `RELAY_URL` |
