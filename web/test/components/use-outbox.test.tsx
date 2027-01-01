@@ -1,10 +1,11 @@
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { expect, it, vi } from 'vitest';
-import type { OutboxService } from '../../src/components/outbox-service';
+import { afterEach, expect, it, vi } from 'vitest';
+import { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import { useOutboxOps } from '../../src/components/use-outbox';
 import type { OutboxOperation } from '../../src/outbox/overlay';
+import type { Session } from '../../src/session/client';
 
 const pending: OutboxOperation = {
   id: 'op-1',
@@ -20,6 +21,85 @@ const pending: OutboxOperation = {
   createdAt: Date.now(),
   updatedAt: Date.now(),
 };
+
+const session: Session = {
+  did: pending.did as Session['did'],
+  handle: 'alice.test',
+  username: 'alice',
+  csrfToken: 'csrf',
+  status: 'active',
+  expiresAt: '2026-12-01T00:00:00Z',
+};
+const uri = `at://${session.did}/com.example.atmusic.scrobble/r01`;
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
+
+/** A real outbox with one queued row, a ticker driven by the test, and every server read held until answered. */
+function harness() {
+  let hidden = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  sessionStorage.setItem(`atmusic:server-operations:${session.did}`, JSON.stringify([pending]));
+  const reads: { path: string; answer: (body: object) => void }[] = [];
+  vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+    const { promise, resolve } = Promise.withResolvers<Response>();
+    reads.push({
+      path: new URL(String(input), 'https://music.test').pathname,
+      answer: (body) => resolve(Response.json(body)),
+    });
+    return promise;
+  });
+  const tickers = new Set<() => void>();
+  const services = {
+    ticker: {
+      every: (_ms: number, tick: () => void) => {
+        tickers.add(tick);
+        return () => tickers.delete(tick);
+      },
+    },
+  } as unknown as ScreenServices;
+  const outbox = new OutboxService(session, 'com.example.atmusic');
+  function Probe() {
+    const ops = useOutboxOps(outbox);
+    return <output>{ops?.map((op) => op.state).join() ?? 'loading'}</output>;
+  }
+  return {
+    reads,
+    tickers,
+    operation: (state: 'queued' | 'succeeded') => ({
+      id: 'op-1',
+      kind: 'scrobble.create',
+      origin: 'web',
+      state,
+      attempts: 1,
+      ...(state === 'succeeded' ? { uri } : {}),
+      createdAt: '2026-01-15T12:00:00Z',
+      updatedAt: '2026-01-15T12:00:00Z',
+    }),
+    mount() {
+      const root = document.createElement('div');
+      render(
+        <ServicesProvider value={services}>
+          <Probe />
+        </ServicesProvider>,
+        root,
+      );
+      return root;
+    },
+    show(visible: boolean) {
+      hidden = !visible;
+      document.dispatchEvent(new Event('visibilitychange'));
+    },
+    tick() {
+      for (const tick of [...tickers]) tick();
+    },
+  };
+}
+const operationPath = '/api/v1/operations/op-1';
+const statusPath = '/api/v1/records/status';
+
+afterEach(() => {
+  delete (document as { hidden?: boolean }).hidden;
+  sessionStorage.clear();
+});
 
 it('keeps hidden local outbox updates local, catches up on visibility, and cleans up', async () => {
   let hidden = true;
@@ -98,4 +178,98 @@ it('never starts a ticker when the initial refresh finishes after unmount', asyn
   pendingRefresh.resolve();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(every).not.toHaveBeenCalled();
+});
+
+it('ticks while active, stops when hidden, catches up once on return, and stops on a terminal state', async () => {
+  const h = harness();
+  const root = h.mount();
+  await settle();
+  expect(h.reads.map((read) => read.path)).toEqual([operationPath]);
+  h.reads[0]!.answer(h.operation('queued'));
+  await settle();
+  expect(root.textContent).toBe('queued');
+  expect(h.tickers.size).toBe(1);
+
+  h.tick();
+  h.tick();
+  await settle();
+  expect(h.reads).toHaveLength(2);
+  h.reads[1]!.answer(h.operation('queued'));
+  await settle();
+
+  h.show(false);
+  expect(h.tickers.size).toBe(0);
+  await settle();
+  expect(h.reads).toHaveLength(2);
+
+  h.show(true);
+  await settle();
+  expect(h.reads).toHaveLength(3);
+  h.reads[2]!.answer(h.operation('succeeded'));
+  await settle();
+  expect(h.reads[3]?.path).toBe(statusPath);
+  h.reads[3]!.answer({ uri, state: 'indexed' });
+  await settle();
+  expect(root.textContent).toBe('indexed');
+  expect(h.tickers.size).toBe(0);
+  expect(h.reads).toHaveLength(4);
+  await act(() => render(null, root));
+});
+
+it('shares one operation read across a remount so an older answer cannot revert a confirmed row', async () => {
+  const h = harness();
+  const first = h.mount();
+  await settle();
+  expect(h.reads).toHaveLength(1);
+  await act(() => render(null, first));
+  const second = h.mount();
+  await settle();
+  expect(h.reads).toHaveLength(1);
+
+  h.reads[0]!.answer(h.operation('succeeded'));
+  await settle();
+  expect(h.reads.map((read) => read.path)).toEqual([operationPath, statusPath]);
+  h.reads[1]!.answer({ uri, state: 'indexed' });
+  await settle();
+  expect(second.textContent).toBe('indexed');
+  await act(() => render(null, second));
+});
+
+it('starts no record-status read after the tab hides during an operation read', async () => {
+  const h = harness();
+  const root = h.mount();
+  await settle();
+  h.show(false);
+  h.reads[0]!.answer(h.operation('succeeded'));
+  await settle();
+  expect(h.reads.map((read) => read.path)).toEqual([operationPath]);
+  expect(root.textContent).toBe('published');
+  expect(h.tickers.size).toBe(0);
+
+  h.show(true);
+  await settle();
+  expect(h.reads.map((read) => read.path)).toEqual([operationPath, operationPath]);
+  h.reads[1]!.answer(h.operation('succeeded'));
+  await settle();
+  h.reads[2]!.answer({ uri, state: 'indexed' });
+  await settle();
+  expect(root.textContent).toBe('indexed');
+  await act(() => render(null, root));
+});
+
+it('reads once more after a read that was already in flight when the tab returned', async () => {
+  const h = harness();
+  const root = h.mount();
+  await settle();
+  h.show(false);
+  h.show(true);
+  await settle();
+  expect(h.reads).toHaveLength(1);
+  h.reads[0]!.answer(h.operation('queued'));
+  await settle();
+  expect(h.reads).toHaveLength(2);
+  h.reads[1]!.answer(h.operation('queued'));
+  await settle();
+  expect(h.reads).toHaveLength(2);
+  await act(() => render(null, root));
 });

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
 import { scrubDids } from '../components/format';
+import { RefreshLane } from '../components/refresh-lane';
 import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import type { Session } from '../session/client';
@@ -35,91 +36,60 @@ function ImportPanel({ expectedDid, canManage }: { expectedDid: Session['did']; 
   const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const generation = useRef(0);
-  const refreshing = useRef(false);
-  const catchUp = useRef(false);
-  const refreshRef = useRef<(manual?: boolean) => Promise<void>>(() => Promise.resolve());
-  const refresh = (manual = false) => {
-    const mine = generation.current;
-    if (document.hidden && !manual) return Promise.resolve();
-    if (refreshing.current) {
-      catchUp.current = true;
-      return Promise.resolve();
-    }
-    refreshing.current = true;
-    return listImports()
-      .then(
-        ({ items }) => {
-          if (mine !== generation.current) return;
-          setJobs(items);
+  // Bumped when this account can no longer act, so a late mutation leaves the form alone.
+  const epoch = useRef(0);
+  const lane = useMemo(
+    () =>
+      new RefreshLane(async () => {
+        try {
+          setJobs((await listImports()).items);
           setError(null);
-        },
-        (e: unknown) => {
-          if (mine === generation.current) setError(e);
-        },
-      )
-      .finally(() => {
-        if (mine !== generation.current) return;
-        refreshing.current = false;
-        if (catchUp.current && !document.hidden) {
-          catchUp.current = false;
-          void refreshRef.current();
+        } catch (e) {
+          setError(e);
         }
-      });
-  };
-  refreshRef.current = refresh;
+      }),
+    [],
+  );
   useEffect(() => {
     setBusy(false);
-    const mine = generation.current;
     const onVisibility = () => {
-      if (document.hidden) catchUp.current = false;
-      else void refreshRef.current();
+      if (!document.hidden) void lane.next();
     };
     document.addEventListener('visibilitychange', onVisibility);
-    void refreshRef.current();
+    void lane.next();
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
-      if (generation.current === mine) {
-        generation.current += 1;
-        refreshing.current = false;
-      }
-      catchUp.current = false;
+      epoch.current += 1;
+      lane.cancel();
     };
-  }, [canManage]);
+  }, [canManage, lane]);
   const polling = jobs?.some((job) => active(job) && job.state !== 'paused');
   useEffect(() => {
     if (!polling) return;
     let timer: number | undefined;
-    const stop = () => {
-      if (timer !== undefined) window.clearInterval(timer);
-      timer = undefined;
+    const sync = () => {
+      window.clearInterval(timer);
+      timer = document.hidden ? undefined : window.setInterval(() => void lane.poll(), 2500);
     };
-    const start = () => {
-      if (timer === undefined && !document.hidden)
-        timer = window.setInterval(() => {
-          if (!refreshing.current) void refreshRef.current();
-        }, 2500);
-    };
-    const onVisibility = () => (document.hidden ? stop() : start());
-    start();
-    document.addEventListener('visibilitychange', onVisibility);
+    sync();
+    document.addEventListener('visibilitychange', sync);
     return () => {
-      stop();
-      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
     };
-  }, [polling]);
+  }, [polling, lane]);
   const run = async (fn: () => Promise<unknown>) => {
     if (!canManage) return;
-    const mine = generation.current;
+    const mine = epoch.current;
     setBusy(true);
     setError(null);
     try {
       await fn();
-      if (mine === generation.current) await refreshRef.current(true);
+      if (mine === epoch.current) await lane.next();
     } catch (e) {
-      if (mine === generation.current) setError(e);
+      if (mine === epoch.current) setError(e);
     } finally {
-      if (mine === generation.current) setBusy(false);
+      if (mine === epoch.current) setBusy(false);
     }
   };
   const upload = async (event: Event) => {
@@ -136,9 +106,7 @@ function ImportPanel({ expectedDid, canManage }: { expectedDid: Session['did']; 
       <h1 id="page-title">Import listening history</h1>
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing imports.</p>}
-      {error && (
-        <ErrorState title="Imports could not be updated." error={error} onRetry={() => refreshRef.current(true)} />
-      )}
+      {error && <ErrorState title="Imports could not be updated." error={error} onRetry={() => void lane.next()} />}
       <section aria-labelledby="account-import-title">
         <h2 id="account-import-title">Import from an account</h2>
         {canManage ? (

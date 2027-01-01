@@ -76,73 +76,40 @@ export function useOutboxOps(
     if (outbox === null) return;
     let active = true;
     let generation = 0;
-    let refreshing = false;
-    let catchUpQueued = false;
     let stopTicker: (() => void) | null = null;
-    const syncTicker = (rows: readonly OutboxOperation[]) => {
-      const wanted = liveRef.current(rows) && !document.hidden;
-      if (wanted && stopTicker === null) {
-        stopTicker = services.ticker.every(OUTBOX_REFRESH_MS, () => {
-          if (!refreshing) reload(true);
-        });
-      }
-      if (!wanted && stopTicker !== null) {
-        stopTicker();
-        stopTicker = null;
-      }
+    const pause = () => {
+      stopTicker?.();
+      stopTicker = null;
     };
-    const publishLocal = async (mine: number) => {
+    const showLocal = async () => {
+      if (!active) return;
+      const mine = ++generation;
       const rows = await outbox.list();
       if (!active || mine !== generation) return;
       setOps(rows);
-      syncTicker(rows);
+      if (document.hidden || !liveRef.current(rows)) pause();
+      else stopTicker ??= services.ticker.every(OUTBOX_REFRESH_MS, () => refresh());
     };
-    const reload = (remote: boolean): void => {
-      if (!active) return;
-      if (refreshing && remote) {
-        if (!document.hidden) catchUpQueued = true;
-        return;
-      }
-      if (!remote) {
-        void publishLocal(generation).catch(() => undefined);
-        return;
-      }
-      const mine = ++generation;
-      refreshing = true;
-      void (async () => {
-        try {
-          if (!document.hidden) await outbox.refresh();
-          if (active) await publishLocal(mine);
-        } catch {
-          // Keep the last locally available rows when the server is unavailable.
-        } finally {
-          refreshing = false;
-          if (active && catchUpQueued && !document.hidden) {
-            catchUpQueued = false;
-            reload(true);
-          }
-        }
-      })();
-    };
+    // A failed refresh keeps the last locally available rows.
+    const refresh = (fresh = false) =>
+      void outbox
+        .refresh(fresh)
+        .catch(() => undefined)
+        .then(showLocal)
+        .catch(() => undefined);
     const onVisibilityChange = () => {
-      if (!document.hidden) reload(true);
-      else {
-        catchUpQueued = false;
-        stopTicker?.();
-        stopTicker = null;
-      }
+      if (document.hidden) pause();
+      else refresh(true);
     };
-    const unsubscribe = outbox.subscribe(() => reload(false));
+    const unsubscribe = outbox.subscribe(() => void showLocal().catch(() => undefined));
     document.addEventListener('visibilitychange', onVisibilityChange);
-    reload(true);
+    if (document.hidden) void showLocal().catch(() => undefined);
+    else refresh();
     return () => {
       active = false;
-      generation += 1;
       unsubscribe();
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      stopTicker?.();
-      stopTicker = null;
-      catchUpQueued = false;
+      pause();
     };
   }, [outbox, services]);
 

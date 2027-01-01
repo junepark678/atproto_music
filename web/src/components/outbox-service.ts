@@ -4,6 +4,7 @@ import { createWriteIntent, getOperation, type ServerOperation, type WriteIntent
 import type { OutboxOperation } from '../outbox/overlay';
 import type { Session } from '../session/client';
 import { sessionFetch } from '../session/client';
+import { RefreshLane } from './refresh-lane';
 
 type Listener = () => void;
 function localKind(kind: ServerOperation['kind']): OutboxOperation['kind'] {
@@ -29,6 +30,8 @@ export class OutboxService {
   #controllers = new Set<AbortController>();
   #sequence = 0;
   #stopped = false;
+  // Screens come and go while the service stays, so the service owns the overlap guard.
+  #refreshes = new RefreshLane(() => this.#readOperations());
   #pendingScrobble: { body: string; intent: WriteIntent } | null = null;
 
   constructor(session: Session, prefix: string) {
@@ -57,6 +60,7 @@ export class OutboxService {
   }
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#refreshes.cancel();
     for (const controller of this.#controllers) controller.abort();
     this.#controllers.clear();
   }
@@ -109,7 +113,12 @@ export class OutboxService {
     );
   }
 
-  async refresh(): Promise<void> {
+  /** Joins the refresh in flight; `fresh` waits for one that starts after this call. */
+  refresh(fresh = false): Promise<void> {
+    return fresh ? this.#refreshes.next() : this.#refreshes.poll();
+  }
+
+  async #readOperations(): Promise<void> {
     if (this.#stopped) return;
     const before = new Map(this.#rows.map((row) => [row.id, this.#refreshKey(row)]));
     const pending = this.#rows.filter(
@@ -137,7 +146,7 @@ export class OutboxService {
               // the completion signal for these settings writes.
               row.state = 'indexed';
               row.dueAt = null;
-            } else if (row.uri) {
+            } else if (row.uri && !document.hidden) {
               try {
                 const status = await sessionFetch(`/api/v1/records/status?uri=${encodeURIComponent(row.uri)}`, {
                   credentials: 'same-origin',
