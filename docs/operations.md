@@ -101,7 +101,7 @@ On **compromise**, remove the key at once (steps 5 only): every session bound to
 
 ## Upgrades and rollback
 
-Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. This is a generic local-host runbook, not deployment authorization: the current [M6 deployment safety plan](verification/milestones/m6-deployment-plan.md) is **NO-GO**, and its gates override these steps. A link-switch rollback is only appropriate after the exact prior release identity is retained and independently verified, compatibility with the migrated schema is demonstrated for that release, the operator approves, and restart/health checks are part of the approved procedure. The additive-migration policy alone does not prove compatibility for every prior release. If compatibility or recovery is uncertain, stop; never restore a backup as routine code rollback. Details: [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback).
+Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. Every green commit on `master` is deployed by `atmusic-deploy.timer`. To roll back, stop the timer, point `~/.local/lib/atmusic/current` back to the retained release, restart `atmusic` and check `/health/ready`. Never restore a backup to roll back code. See [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback).
 
 ## Restore is disaster recovery
 
@@ -109,7 +109,7 @@ Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scri
 
 ## Gentoo notes
 
-- Node uses the system SQLite (`dev-db/sqlite` 3.54.x) through `node:sqlite`. After `emerge -u` of `net-libs/nodejs` or `dev-db/sqlite`, restart the service (`systemctl --user restart atmusic`); a running process keeps the old libraries mapped.
+- Node uses the system SQLite (`dev-db/sqlite` 3.55.0) through `node:sqlite`. After `emerge -u` of `net-libs/nodejs` or `dev-db/sqlite`, restart the service (`systemctl --user restart atmusic`); a running process keeps the old libraries mapped.
 - Pin versions with `/etc/portage/package.mask` (for example `>=net-libs/nodejs-27`) until a release is tested against them. The build pins its own toolchain expectations (`.nvmrc`, `engines.node >=26.12.0`).
 - `ExecStart=` uses `/usr/bin/node`; an eselect'ed or slotted Node elsewhere needs a drop-in with its own `ExecStart=`.
 

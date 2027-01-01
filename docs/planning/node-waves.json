@@ -1078,6 +1078,7 @@
      "worker/test/node/backup.test.ts › a backup is written by node:sqlite backup() as .tmp, passes integrity_check in a worker thread on the copy, is renamed to atmusic-YYYYMMDDTHHMMZ.db with mode 0600 and recorded in backup_runs",
      "worker/test/node/backup.test.ts › after 40 simulated days, retention keeps exactly 7 daily and 4 weekly files and never deletes a pre_migration copy",
      "worker/test/node/backup.test.ts › startup with a pending migration writes a pre-migration backup before migrating",
+     "worker/test/node/backup.test.ts › a failing startup migration leaves its pre-migration backup readable and the live database present and unchanged",
      "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check",
      "worker/test/node/backup.test.ts › with free space below the database size plus ATMUSIC_MIN_FREE_BYTES the backup writes no file, records a failed backup_runs row with error low_disk, and adminStatus reports it",
      "worker/test/node/backup.test.ts › a completed backup truncates revocations.log to the events newer than the oldest backup file in the directory",

@@ -16,7 +16,7 @@ Deployment values: the public origin `https://music.214510.xyz` (so the OAuth `c
 
 ## Prerequisites
 
-- Gentoo with systemd 261, `net-libs/nodejs` 26.12.x (`/usr/bin/node`; node:sqlite links against the system `dev-db/sqlite` 3.54.x), git and npm.
+- Gentoo with systemd 261, `net-libs/nodejs` 26.12.x (`/usr/bin/node`; node:sqlite links against the system `dev-db/sqlite` 3.55.0), git and npm.
 - `loginctl enable-linger` for your user, so the user manager (and atmusic) starts at boot without a login. It is allowed for yourself without authentication on this host (polkit `set-self-linger`).
 - A way for public traffic to reach the port: [exposure.md](exposure.md) (Cloudflare Tunnel recommended).
 
@@ -54,7 +54,7 @@ Startup exits 78 (configuration, never restarted) naming the variable that is wr
 
 ## Upgrades and rollback
 
-This is a generic local-host runbook, not deployment authorization. The current [M6 deployment safety plan](../verification/milestones/m6-deployment-plan.md) is **NO-GO**; do not apply these commands to production unless every plan gate is satisfied and the owner/operator explicitly approves the exact target and impact.
+For a manual upgrade, stop `atmusic-deploy.timer` first. The production timer otherwise deploys every green `master` commit automatically.
 
 ```sh
 cd <checkout> && git fetch && git checkout <new sha>
@@ -66,7 +66,20 @@ curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
 
 `npm ci` never runs inside the sandboxed unit. A migration, if any, runs at the next start, after a pre-migration backup, while systemd extends the start timeout (`TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC`).
 
-**Conditional rollback (never a routine restore):** a link switch and restart are appropriate only when the exact prior release is retained and independently verified, compatibility of the specific migrated database/schema with that release has been demonstrated, the operator approves, and the restart is followed by the approved health checks. General additive-migration policy does not prove that every previous release can run against every later schema. Only after those checks, create a private temporary directory under `~/.local/lib/atmusic` (for example, `rollback_dir=$(mktemp -d "$HOME/.local/lib/atmusic/.rollback.XXXXXXXX")`), place a relative symlink `releases/<old sha>` at `$rollback_dir/current`, then run `mv -Tf "$rollback_dir/current" "$HOME/.local/lib/atmusic/current"` and remove the now-empty `$rollback_dir`. Follow with `systemctl --user restart atmusic` and health verification. Do not reuse a fixed `current.tmp` pathname. If release identity, schema compatibility, target ownership, or recovery is uncertain, stop and use an owner-approved recovery decision; restoring a backup as routine code rollback could bring back revoked credentials, reuse rotated refresh tokens, or lose acknowledged scrobbles ([backup.md](../backup.md#restore-is-disaster-recovery-only)).
+**Rollback:** stop `atmusic-deploy.timer`, then switch the link back and restart:
+
+```sh
+systemctl --user stop atmusic-deploy.timer
+rollback_dir="$(mktemp -d "$HOME/.local/lib/atmusic/.rollback.XXXXXXXX")"
+ln -s 'releases/<old sha>' "$rollback_dir/current"
+mv -Tf "$rollback_dir/current" "$HOME/.local/lib/atmusic/current"
+rmdir "$rollback_dir"
+systemctl --user restart atmusic
+curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
+systemctl --user start atmusic-deploy.timer
+```
+
+ADR 0005 §14.3 defines rollback as a link switch and restart. Never restore a backup to roll back code.
 
 Old releases can be removed with `git -C <checkout> worktree remove ~/.local/lib/atmusic/releases/<sha>` once you no longer want to roll back to them.
 
