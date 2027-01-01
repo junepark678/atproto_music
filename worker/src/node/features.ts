@@ -504,6 +504,7 @@ export async function productionFeatures(options: ProductionFeatureOptions): Pro
 
   const sessionsFeature: Feature = {
     name: 'web-sessions',
+    lookupSession: (cookieHeader) => webSessions().lookupCookieHeader(cookieHeader),
     services(ctx) {
       context = ctx;
       sessions = createWebSessions({ db: ctx.deps.db, clock: ctx.deps.clock, random: ctx.deps.random, revocations });

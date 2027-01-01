@@ -449,7 +449,15 @@ it('every typed JSON api/examples response decodes and a changed field type is r
         expect(fixture.mediaType).toMatch(/^image\/(jpeg|png|webp)$/);
         expect(fixture.base64).toBe('AQID');
       } else {
-        expect(fixture.error?.code).toBe(c.status === 404 ? 'not_found' : 'validation_failed');
+        const expectedCode: Record<number, string> = {
+          404: 'not_found',
+          422: 'validation_failed',
+          429: 'rate_limited',
+          502: 'upstream_error',
+          503: 'service_busy',
+        };
+        expect(expectedCode[c.status], `unexpected cover-art error status ${c.status}`).toBeDefined();
+        expect(fixture.error?.code).toBe(expectedCode[c.status]);
       }
       decoded++;
       continue;
@@ -499,7 +507,7 @@ it('every typed JSON api/examples response decodes and a changed field type is r
     }
   }
   expect(decoded).toBe(RESPONSE_CASES.length);
-  expect(decoded).toBe(54);
+  expect(decoded).toBe(55);
   expect(rejected).toBeGreaterThan(300);
 });
 

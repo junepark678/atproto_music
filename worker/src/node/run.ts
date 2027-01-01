@@ -600,6 +600,8 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
     publicOrigin: config.publicOrigin,
     listen: target,
     handler: composed.handler,
+    writeClient: composed.writeClient,
+    onWriteClientError: composed.onWriteClientError,
     random,
   });
   const tracker = trackRequests(server.server);

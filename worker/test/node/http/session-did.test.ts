@@ -121,6 +121,16 @@ it('names the signed-in account on every answer of every session route, refusals
   expect(named(disconnected)).toEqual([asBob.did, 'no-store']);
 });
 
+it('names the account that is over its write limit', async () => {
+  const { w, alice } = await startWorld();
+  const as = await w.signIn(alice);
+  const write = () => w.send('POST', '/api/v1/account/app-passwords', { as, body: {} });
+  for (let i = 0; i < 60; i++) expect((await write()).status).toBe(422);
+  const limited = await write();
+  expect(limited.status).toBe(429);
+  expect(named(limited)).toEqual([ALICE, 'no-store']);
+});
+
 it('names nobody on a public answer, whose caching a session cookie does not change', async () => {
   const { w, alice } = await startWorld();
   const as = await w.signIn(alice);
