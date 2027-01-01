@@ -7,6 +7,7 @@ import SettingsLinks from '../../src/routes/settings-links';
 import type { Session } from '../../src/session/client';
 import { AppStateContext, createAppState } from '../../src/state/store';
 import { signIn, stubServer, watchReturns } from '../cookie-session';
+import { settle } from '../settle';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -846,4 +847,58 @@ it('marks permanent invalid payload forwarding errors on active links as Error',
   } finally {
     view.unmount();
   }
+});
+
+it('never leaves an unsent change, or the message of an earlier one, on the page as saved', async () => {
+  const turns = () => act(settle);
+  const reads: PromiseWithResolvers<Response>[] = [];
+  const patches: PromiseWithResolvers<Response>[] = [];
+  stubServer((_input, init: RequestInit = {}) => {
+    const held = Promise.withResolvers<Response>();
+    (init.method === 'PATCH' ? patches : reads).push(held);
+    return held.promise;
+  });
+  const failed = () => Response.json({ error: 'failed' }, { status: 503 });
+  const { root, unmount } = await mount();
+  await turns();
+  reads[0]!.resolve(Response.json({ items: [link({ forwardNowPlaying: false })] }));
+  await turns();
+  const box = () =>
+    [...root.querySelectorAll('label')]
+      .find((label) => label.textContent?.trim() === 'Send now playing')!
+      .querySelector('input')!;
+  const toggle = async () => {
+    box().checked = !box().checked;
+    box().dispatchEvent(new Event('change', { bubbles: true }));
+    await turns();
+  };
+  const SAVED = 'ListenBrainz sync settings updated.';
+
+  // The list read after the accepted change fails, so only the answer to the change itself confirms it.
+  await toggle();
+  expect(box().checked).toBe(true);
+  patches[0]!.resolve(Response.json(link({ forwardNowPlaying: true })));
+  await turns();
+  reads[1]!.resolve(failed());
+  await turns();
+  expect(box().checked).toBe(true);
+  expect(root.textContent).toContain(SAVED);
+
+  await toggle();
+  expect(box().checked).toBe(false);
+  expect(box().closest('fieldset')!.disabled).toBe(true);
+  expect.soft(root.textContent).not.toContain(SAVED);
+  patches[1]!.resolve(failed());
+  await turns();
+  expect(box().checked).toBe(true);
+  reads[2]!.resolve(failed());
+  await turns();
+  const dismiss = [...root.querySelectorAll('button')].find((button) => button.textContent === 'Dismiss')!;
+  await act(() => dismiss.click());
+  await turns();
+  expect(root.textContent).not.toContain('could not be updated');
+  expect(box().checked).toBe(true);
+  expect(box().closest('fieldset')!.disabled).toBe(false);
+  expect(root.textContent).not.toContain(SAVED);
+  unmount();
 });

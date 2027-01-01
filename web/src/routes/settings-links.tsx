@@ -9,6 +9,8 @@ import { usePolledRead } from '../components/use-refresh';
 import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
+type SettingsPatch = Parameters<typeof patchLink>[1];
+
 const serviceName = (service: Link['service']) => (service === 'lastfm' ? 'Last.fm' : 'ListenBrainz');
 
 function syncStatus(link: Link) {
@@ -112,7 +114,10 @@ export default function SettingsLinks() {
 function SessionLinks({ session, expectedDid }: { session: Session; expectedDid: Did }) {
   const state = useAppState();
   const [isCurrentSession] = useState(() => sessionGuard(state));
+  /** As the server last confirmed them. */
   const [links, setLinks] = useState<Link[] | null>(null);
+  /** The change being sent, which shows only until its request settles. */
+  const [change, setChange] = useState<{ id: string; patch: SettingsPatch } | null>(null);
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [listError, setListError] = useState<unknown>(null);
@@ -153,6 +158,7 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
     const isLatest = () => isHere() && mine === actions.current.started;
     setBusy(true);
     setActionError(null);
+    setMessage('');
     try {
       const result = await request();
       if (isLatest()) accept(result);
@@ -160,7 +166,10 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
       if (isLatest()) setActionError(e);
     } finally {
       actions.current.pending--;
-      if (isLatest()) setBusy(false);
+      if (isLatest()) {
+        setBusy(false);
+        setChange(null);
+      }
       if (isHere() && actions.current.pending === 0) void lane.next();
     }
   }
@@ -191,22 +200,8 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
       },
     );
   }
-  function changeSetting(link: Link, patch: Parameters<typeof patchLink>[1]) {
-    setLinks(
-      (current) =>
-        current?.map((item) =>
-          item.id === link.id
-            ? {
-                ...item,
-                ...(patch.forwardScrobbles === undefined ? {} : { forwardScrobbles: patch.forwardScrobbles }),
-                ...(patch.forwardNowPlaying === undefined ? {} : { forwardNowPlaying: patch.forwardNowPlaying }),
-                ...(item.sync && patch.pullEnabled !== undefined
-                  ? { sync: { ...item.sync, pullEnabled: patch.pullEnabled } }
-                  : {}),
-              }
-            : item,
-        ) ?? current,
-    );
+  function changeSetting(link: Link, patch: SettingsPatch) {
+    setChange({ id: link.id, patch });
     void act(
       () => patchLink(link.id, patch, expectedDid),
       (updated) => {
@@ -245,6 +240,7 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
       ) : (
         <ul class="link-card-list">
           {links.map((link) => {
+            const shown = change?.id === link.id ? change.patch : {};
             const name = serviceName(link.service);
             const status = syncStatus(link);
             const syncedAt = lastSynced(link);
@@ -252,7 +248,7 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
             const lastError = link.sync?.lastError ?? link.lastError;
             const holdMessage = link.sync?.holdReason ? holdWords(link.sync.holdReason, name) : undefined;
             const backfillError = backfill?.lastError ? errorWords(backfill.lastError, name, true) : undefined;
-            const pullEnabled = link.sync?.pullEnabled ?? true;
+            const pullEnabled = shown.pullEnabled ?? link.sync?.pullEnabled ?? true;
             return (
               <li key={link.id} class="link-card">
                 <div class="link-card-heading">
@@ -292,7 +288,7 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
                   <legend>Sync settings</legend>
                   <label>
                     <input
-                      checked={link.forwardScrobbles}
+                      checked={shown.forwardScrobbles ?? link.forwardScrobbles}
                       onChange={(event) =>
                         changeSetting(link, {
                           forwardScrobbles: (event.currentTarget as HTMLInputElement).checked,
@@ -304,7 +300,7 @@ function SessionLinks({ session, expectedDid }: { session: Session; expectedDid:
                   </label>
                   <label>
                     <input
-                      checked={link.forwardNowPlaying}
+                      checked={shown.forwardNowPlaying ?? link.forwardNowPlaying}
                       onChange={(event) =>
                         changeSetting(link, {
                           forwardNowPlaying: (event.currentTarget as HTMLInputElement).checked,
