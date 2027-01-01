@@ -3,7 +3,7 @@ import type { APIRequestContext, Page } from '@playwright/test';
 import { account, authorizeOnFixtureAs, type E2eAccount, pdsListRecords, readNetwork } from '../../scripts/e2e/dev-env';
 import { E2E_LISTENBRAINZ_TOKEN, E2E_LISTENBRAINZ_USER } from '../../scripts/e2e/fixture-world';
 import { toLocalInput } from '../src/components/format';
-import { expect, pauseNodePump, resumeNodePump, test } from './fixtures';
+import { expect, pauseNodePump, resumeNodePump, signIn, test } from './fixtures';
 
 let carol: E2eAccount;
 
@@ -102,14 +102,7 @@ test('a new app password survives another read of the same session and is gone o
   context,
 }) => {
   test.setTimeout(90_000);
-  const signIn = async (tab: typeof page) => {
-    await tab.goto('/signin');
-    await tab.getByLabel('Your handle').fill(carol.handle);
-    await tab.getByRole('button', { name: 'Sign in' }).click();
-    await authorizeOnFixtureAs(tab, carol);
-    await tab.waitForURL((url) => url.pathname === '/feed');
-  };
-  await signIn(page);
+  await signIn(page, carol);
   const secret = page.getByRole('textbox', { name: 'App password' });
   const create = async (label: string) => {
     await page.getByLabel('Label', { exact: true }).first().fill(label);
@@ -135,11 +128,11 @@ test('a new app password survives another read of the same session and is gone o
   await expect(secret).toHaveCount(0);
   await expect(page.getByText(labels[0])).toHaveCount(0);
 
-  await signIn(other);
+  await signIn(other, carol);
   await expect(page.getByText(labels[0])).toBeVisible();
   await create(labels[1]);
   await context.clearCookies();
-  await signIn(other);
+  await signIn(other, carol);
   await expect(secret).toHaveCount(0);
 
   for (const label of labels) {
@@ -147,18 +140,6 @@ test('a new app password survives another read of the same session and is gone o
     await expect(page.getByText(label)).toHaveCount(0);
   }
 });
-
-async function signInAs(page: Page, who: E2eAccount): Promise<void> {
-  await page.goto('/signin');
-  await page.getByLabel('Your handle').fill(who.handle);
-  // The suite can use up the ten sign-in attempts a minute, so a refused one is repeated.
-  await expect(async () => {
-    await page.getByLabel('Your handle').press('Enter');
-    await page.waitForURL((url) => url.pathname !== '/signin', { timeout: 5_000 });
-  }).toPass({ timeout: 60_000 });
-  await authorizeOnFixtureAs(page, who);
-  await expect(page.locator('.session-identity .handle')).toHaveText(`@${who.handle}`);
-}
 
 /** How many scrobbles the index has for an account, which it may first learn of from the sign-in. */
 async function indexedCount(request: APIRequestContext, who: E2eAccount): Promise<number | undefined> {
@@ -194,7 +175,7 @@ test.describe('the owner’s controls (#115)', () => {
         tracks.includes(String(record.value.track)),
       );
     const stored = (tab: Page) => tab.evaluate(() => Object.keys(sessionStorage));
-    await signInAs(page, carol);
+    await signIn(page, carol);
     await publish(page, 'Stays Public', 'indexed');
     const [record] = await records('Stays Public');
     expect(record).toBeDefined();
@@ -243,7 +224,7 @@ test.describe('the owner’s controls (#115)', () => {
 
     // A new sign-in does not bring the dropped scrobble back.
     await resumeNodePump();
-    await signInAs(page, carol);
+    await signIn(page, carol);
     await publish(page, 'After Return', 'indexed');
     expect((await records('Stays Public', 'Never Sent', 'After Return')).map((r) => r.value.track).sort()).toEqual([
       'After Return',
@@ -257,7 +238,7 @@ test.describe('the owner’s controls (#115)', () => {
     request,
   }) => {
     const alice = account(readNetwork(), 'listener-alice');
-    await signInAs(page, alice);
+    await signIn(page, alice);
     const inPds = await pdsListRecords(alice, `${readNetwork().prefix}.scrobble`);
     expect(inPds.length).toBeGreaterThan(0);
     await expect.poll(() => indexedCount(request, alice), { timeout: 60_000 }).toBe(inPds.length);
@@ -313,14 +294,14 @@ test.describe('the owner’s controls (#115)', () => {
       (await pdsListRecords(alice, `${net.prefix}.scrobble`)).find((candidate) => candidate.uri === uri);
     const before = await record();
     expect(before).toBeDefined();
-    await signInAs(page, alice);
+    await signIn(page, alice);
     await expect.poll(() => indexedCount(request, alice), { timeout: 60_000 }).toBeGreaterThan(0);
     await page.goto(`/u/${alice.did}`);
     await expect(row(page).getByRole('button', { name: /^Delete/ })).toBeVisible();
 
     const second = await browser.newContext();
     const bobs = await second.newPage();
-    await signInAs(bobs, bob);
+    await signIn(bobs, bob);
     await bobs.goto(`/u/${alice.did}`);
     await expect(row(bobs)).toBeVisible();
     await expect(bobs.getByRole('button', { name: /^Delete/ })).toHaveCount(0);

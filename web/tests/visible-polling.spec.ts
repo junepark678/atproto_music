@@ -1,20 +1,12 @@
 import { SESSION_DID_HEADER } from '@atmusic/core/api-types';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { chromium } from '@playwright/test';
-import { account, authorizeOnFixtureAs, type E2eAccount, portsFromEnv, readNetwork } from '../../scripts/e2e/dev-env';
+import { account, portsFromEnv, readNetwork } from '../../scripts/e2e/dev-env';
 import { E2E_LISTENBRAINZ_USER } from '../../scripts/e2e/fixture-world';
-import { expect, test } from './fixtures';
+import { expect, signIn, test } from './fixtures';
 
 const DRAFT = 'alice-draft';
 const contextOptions = { baseURL: 'https://music.e2e.test', ignoreHTTPSErrors: true, timezoneId: 'UTC' };
-
-async function signIn(page: Page, who: E2eAccount): Promise<void> {
-  await page.goto('/signin');
-  await page.getByLabel('Your handle').fill(who.handle);
-  await page.getByRole('button', { name: 'Sign in' }).click();
-  await authorizeOnFixtureAs(page, who);
-  await page.waitForURL((url) => url.pathname === '/feed');
-}
 
 const history = (page: Page) => page.getByText(`for ${E2E_LISTENBRAINZ_USER}`).first();
 
