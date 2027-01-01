@@ -83,7 +83,10 @@ function instantOf(local: string, timeZone: string): number {
   const offsetAt = (ms: number) => Date.parse(`${toLocalInput(ms, timeZone)}Z`) - ms;
   const withOffsetBefore = asUtc - offsetAt(asUtc - DAY_MS);
   const withOffsetAfter = asUtc - offsetAt(asUtc + DAY_MS);
-  const shown = [withOffsetBefore, withOffsetAfter].filter((ms) => toLocalInput(ms, timeZone) === local);
+  // (The day after the last four-digit year has no offset that this can read.)
+  const shown = [withOffsetBefore, withOffsetAfter].filter(
+    (ms) => !Number.isNaN(ms) && toLocalInput(ms, timeZone) === local,
+  );
   return shown.length > 0 ? Math.min(...shown) : withOffsetBefore;
 }
 

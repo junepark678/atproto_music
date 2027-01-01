@@ -124,6 +124,17 @@ describe('web/test/components/local-time.test.ts', () => {
     expect(formInput(form).input.listenedAt).toBe('2026-10-25T00:30:00Z');
   });
 
+  it.each(['0002-01-15T11:00:00', '9999-12-31T23:30:00', '2026-13-01T00:00:00'])(
+    'refuses %s without failing, as while a year is being typed',
+    (typed) => {
+      for (const zone of ['America/New_York', 'UTC', 'Asia/Tokyo']) {
+        const form = { ...values(typed), timeZone: zone };
+        expect(validateForm(form, 'com.example.atmusic', clock).listenedAt).toBeDefined();
+        expect(() => convertLocalInput(typed, zone, 'Europe/Berlin')).not.toThrow();
+      }
+    },
+  );
+
   it('converts a typed time between zones and leaves an unfinished one alone', () => {
     expect(convertLocalInput('2026-01-15T11:00:00', 'UTC', 'America/New_York')).toBe('2026-01-15T06:00:00');
     expect(convertLocalInput('2026-01-15T11:00', 'UTC', 'Asia/Kolkata')).toBe('2026-01-15T16:30:00');
