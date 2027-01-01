@@ -146,7 +146,7 @@ function rootRmProbe(owner: OwnedIngestTestOwner, root: () => string | undefined
     },
     track(path: string, operation: Promise<void>) {
       state.operation = operation;
-      owner.trackOperation('owned-root rm ' + path, operation);
+      owner.trackOperation(`owned-root rm ${path}`, operation);
     },
     succeeded() {
       state.succeeded = true;
@@ -348,6 +348,7 @@ function mockDependencies(
     wrongPdsCreateUri?: boolean;
     mismatchIdentity?: boolean;
     stallStatus?: boolean;
+    neverIndexPdsB?: boolean;
     malformedAppAck?: boolean;
     wrongProofRecord?: boolean;
     appProofMismatch?: boolean;
@@ -446,7 +447,7 @@ function mockDependencies(
           return {
             status: 200,
             json: {
-              state: recordStates.get(uri) ?? 'indexed',
+              state: options.neverIndexPdsB && uri === externalUri ? 'pending' : (recordStates.get(uri) ?? 'indexed'),
               cid: uri === URI_A ? CID_A : CID_B,
               revision: REV_PRESENT,
             },
@@ -563,20 +564,57 @@ function mockDependencies(
   return { deps, browserCalls, browserRequests, state, deletePosts: () => ({ appDeletePosts, pdsDeletePosts }) };
 }
 
-test('zero-network preflight blocks and names missing Node inputs', async () => {
+test('missing Jetstream coverage reference blocks before any write or browser launch', async () => {
   const capture = ioCapture();
-  const run = vi.fn(spec.run);
-  expect(await runNodeGate({ ...spec, run }, {}, capture.io)).toBe(2);
+  const { deps, browserCalls, deletePosts } = mockDependencies();
+  const env = { ...goodEnv };
+  delete env[ENV.jetstreamCoverageRef];
+  const run = vi.fn((context: NodeGateContext) => runNodeIngest(context, deps));
+  expect(await runNodeGate({ ...spec, run }, env, capture.io)).toBe(2);
   const evidence = JSON.parse(capture.output().stdout) as { result: string; missing: string[] };
   expect(evidence.result).toBe('blocked');
-  expect(evidence.missing).toEqual(
-    expect.arrayContaining([
-      expect.stringContaining(NODE_ENV.origin),
-      expect.stringContaining(ENV.didA),
-      expect.stringContaining(NODE_INGEST_ENV.appPasswordB),
-    ]),
-  );
+  expect(evidence.missing.some((item) => item.includes(ENV.jetstreamCoverageRef))).toBe(true);
   expect(run).not.toHaveBeenCalled();
+  expect(browserCalls.launched).toBe(0);
+  expect(deletePosts()).toEqual({ appDeletePosts: 0, pdsDeletePosts: 0 });
+});
+
+test('coverage claim with an unindexed independent write fails with named evidence and cleans up PDS B', async () => {
+  const { deps, browserCalls, browserRequests, deletePosts } = mockDependencies({ neverIndexPdsB: true });
+  const capture = ioCapture();
+  const ingestSpec = { ...spec, run: (context: NodeGateContext) => runNodeIngest(context, deps) };
+  const env = { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' };
+
+  expect(await runNodeGate(ingestSpec, env, capture.io)).toBe(1);
+
+  const evidence = JSON.parse(capture.output().stdout) as {
+    schemaVersion: number;
+    result: string;
+    subjects: Array<{ did: string; uri: string | null; unresolved?: boolean }>;
+    results: { coverageFailure?: Record<string, unknown> };
+    cleanup: string;
+    failures: string[];
+  };
+  expect(evidence.schemaVersion).toBe(3);
+  expect(evidence.result).toBe('failed');
+  expect(evidence.results.coverageFailure).toEqual({
+    outcome: 'indexing_unavailable',
+    did: DID_B,
+    reason: 'not_indexed_before_deadline',
+    appCreateCallsForDid: 0,
+  });
+  expect(evidence.failures).toContain('Node ingest failed during PDS B scrobble indexing');
+  const externalSubject = evidence.subjects.find((subject) => subject.did === DID_B);
+  expect(externalSubject).toMatchObject({
+    uri: expect.stringMatching(new RegExp(`^at://${DID_B}/`)),
+    unresolved: false,
+  });
+  expect(
+    browserRequests.filter((request) => request.path === '/api/v1/scrobbles' && request.method === 'POST'),
+  ).toHaveLength(1);
+  expect(browserCalls.launched).toBe(1);
+  expect(deletePosts()).toMatchObject({ appDeletePosts: 1, pdsDeletePosts: 1 });
+  expect(evidence.cleanup).toContain(`${externalSubject?.uri} deleted and reconciled absent (pdsB)`);
 });
 
 test.each([undefined, '', '60'])(
@@ -644,6 +682,7 @@ test('mocked app UI and PDS flow emits verifier-compatible CID and absence field
     indexedCid: CID_B,
     verifiedCid: CID_B,
   });
+  expect(result.results.coverageFailure).toBeUndefined();
   expect(result.results.deleteReconcile).toEqual([
     expect.objectContaining({ uri: URI_A, via: 'app', absentVerified: true, method: 'exclusionProof' }),
     expect.objectContaining({ via: 'pdsB', absentVerified: true, method: 'exclusionProof' }),

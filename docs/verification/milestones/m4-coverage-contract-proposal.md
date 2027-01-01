@@ -1,6 +1,6 @@
 # M4 #83 coverage-failure contract proposal — review only
 
-**Status: draft / owner review required / not published.** This note reconciles existing #83 wording with the accepted Jetstream/current-proof architecture. It does **not** amend GitHub, ADRs, issue state, runtime behavior, or the accepted architecture. All M4 issues remain open; M7 is excluded.
+**Decision:** The harness carries the coverage failure requirement. `current` means reconciled to the last observed signed state.
 
 ## Scope and evidence
 

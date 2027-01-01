@@ -493,6 +493,7 @@ async function awaitIndexed(
   timeoutMs: number,
   deps: IngestDependencies,
   expectedRecord?: object,
+  onIndexedObserved?: () => void,
 ) {
   const deadline = performance.now() + timeoutMs;
   const done = await pollUntil(
@@ -504,6 +505,7 @@ async function awaitIndexed(
     { timeoutMs, intervalMs: 1_000 },
   );
   expect(done !== null, `${written.uri} was not indexed within ${timeoutMs / 1000} s after its operation succeeded`);
+  onIndexedObserved?.();
   const indexedObservedAt = deps.now().getTime();
   const parsed = parseRecordUri(written.uri);
   expect(parsed !== null, `malformed record URI ${written.uri}`);
@@ -653,6 +655,7 @@ export async function runNodeIngest(
   let page: Page | null = null;
   let appSession: BrowserSession | null = null;
   let pdsSession: PdsSession | null = null;
+  let pdsBIndexedObserved = false;
   let phase = 'PDS identity checks';
   try {
     pds.push(await deps.pdsInfo(endpointA, context.get(ENV.pdsAImplementation), phaseBudgetMs()));
@@ -810,6 +813,9 @@ export async function runNodeIngest(
       phaseBudgetMs(),
       deps,
       intendedRecord,
+      () => {
+        pdsBIndexedObserved = true;
+      },
     );
     results.externalPublish = externalIndexed;
     externalRecord.presentRev = String(externalIndexed.verifiedRev);
@@ -863,6 +869,14 @@ export async function runNodeIngest(
     // Playwright errors can contain OAuth callback URLs with code/state/request_uri.
     // Keep evidence limited to a safe phase label, never raw browser text.
     context.fail(`Node ingest failed during ${phase}`);
+    if (phase === 'PDS B scrobble indexing' && !pdsBIndexedObserved) {
+      results.coverageFailure = {
+        outcome: 'indexing_unavailable',
+        did: didB,
+        reason: 'not_indexed_before_deadline',
+        appCreateCallsForDid: 0,
+      };
+    }
   } finally {
     // Resolve accepted app operations once more before recording them as unresolved.
     if (page !== null) {
@@ -978,7 +992,7 @@ export async function runNodeIngest(
         context.fail(`delete outcome remains unresolved for ${record.uri}`);
       }
     }
-    for (const record of records.filter((item) => item.via === 'pdsB' && item.cid === undefined && item.rkey)) {
+    for (const record of records.filter((item) => item.via === 'pdsB' && !item.owned && item.rkey)) {
       try {
         if (pdsSession === null || record.requestBody === undefined) {
           context.fail('PDS B recovery prerequisites unavailable; the expected subject may require operator cleanup');
