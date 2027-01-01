@@ -191,7 +191,7 @@
     },
     {
       "case": "M1.3.4/queue_full",
-      "target": "worker/test/node/http-bridge.test.ts › admits exactly 1,024 pending writes, refuses the next before dispatch, keeps reads live, and accepts a retry after acknowledgement",
+      "target": "worker/test/node/http-bridge.test.ts › holds write slots until handlers settle and returns protocol overload envelopes",
       "also": [
         "worker/test/ingest/notify.test.ts › did notify for unknown DID admits snapshot; busy → 503 queue_full"
       ],
@@ -1151,8 +1151,9 @@
     },
     {
       "case": "M6.2.1/body_boundary",
-      "target": "worker/test/ingest/notify.test.ts › 2,048-byte body reaches the parser and 2,049-byte body → 413 with no DB change",
+      "target": "worker/test/node/http-bridge.test.ts › body_boundary: exactly 65,536 bytes reach the handler; 65,537 returns 413 before mutation",
       "also": [
+        "worker/test/ingest/notify.test.ts › 2,048-byte body reaches the parser and 2,049-byte body → 413 with no DB change",
         "worker/test/http/params.test.ts › body over cap → 413; malformed JSON → 400",
         "worker/test/ingest/notify.test.ts › foreign collection or bad URI → 422; oversize → 413; unknown field → 422",
         "worker/test/node/http-bridge.test.ts › a body over the route cap gets 413 after at most cap+1 bytes read; a client abort fires the handler AbortSignal"
@@ -1161,8 +1162,9 @@
     },
     {
       "case": "M6.2.1/rate_boundary",
-      "target": "worker/test/node/rate-limits.test.ts › allows 120 public reads per trusted IP, refuses 121 with the exact window remainder, ignores spoofed forwarding headers, and rolls over exactly",
+      "target": "worker/test/node/rate-limits.test.ts › allows 120 anonymous public reads per trusted IP, refuses 121 with exact remainder, and rolls over",
       "also": [
+        "worker/test/node/rate-limits.test.ts › keeps signed-in reads out of the IP budget and shares 60 mutations per DID across sessions",
         "worker/test/http/limits.test.ts › bucket refills exactly with injected clock; 61st request in a minute is limited",
         "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start {handle} returns an authorizeUrl at the fake AS; a malformed handle is 422 fields.handle; the 11th request in a minute from one IP is 429",
         "worker/test/node/http/writes.test.ts › a listen over the daily listen cap is 429 rate_limited with Retry-After until the oldest live listen leaves the 24 h window, writes nothing and leaves the Idempotency-Key unbound"
@@ -1171,13 +1173,14 @@
     },
     {
       "case": "M6.2.1/bounded_state",
-      "target": "worker/test/node/rate-limits.test.ts › keeps the fixed-window map at 10,000 entries and expires idle keys",
+      "target": "worker/test/node/rate-limits.test.ts › keeps the map bounded and expires idle IPs at the HTTP boundary",
       "also": [
+        "worker/test/node/rate-limits.test.ts › expires old entries from the LRU head without scanning live entries",
         "worker/test/http/limits.test.ts › 10,001 distinct IP keys keep BucketSet at its cap and expired buckets are evicted",
         "worker/test/node/limits-node.test.ts › a per-IP BucketSet with onFull evict-lru and 10,000 live keys admits a new key by evicting the least recently used one; the default refuse mode still answers retryAfter for a new key",
         "worker/test/node/client-ip.test.ts › CF-Connecting-IP is honoured only in cf-connecting-ip mode and only from a peer in ATMUSIC_TRUSTED_PROXIES; otherwise the peer address is used"
       ],
-      "note": "The Node fixed-window map is bounded at 10,000 keys; new keys evict the least recently touched entry and idle entries expire after one window."
+      "note": "10,001 distinct client keys traverse the real HTTP listener; the earliest key is evicted and idle entries expire at the fixed-window boundary."
     },
     {
       "case": "M6.2.2/metrics_auth",

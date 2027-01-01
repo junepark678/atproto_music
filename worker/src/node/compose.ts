@@ -65,6 +65,7 @@ import { type Clock, cryptoRandom, type Random, systemClock } from '@atmusic/cor
 import type { BackupPort, CoreExtension } from '../app/host';
 import { createLogger, errorName, IndexCore } from '../app/index-core';
 import type { AppServices } from '../app/services';
+import type { WebSession } from '../bff/sessions';
 import type { Logger, ModuleDeps } from '../do/contracts';
 import type { Db } from '../do/db';
 import type { ConnectJetstream } from '../do/ingest/jetstream-socket';
@@ -123,6 +124,8 @@ export interface Feature {
   services?(context: FeatureContext): Partial<AppServices>;
   /** Called on every readiness check. */
   readiness?(): FeatureReadiness;
+  /** Read-only cookie lookup for dispatcher rate-limit identity. */
+  lookupSession?(cookieHeader: string | null): WebSession | null;
 }
 
 export interface ComposeOptions {
@@ -463,6 +466,7 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
       log,
       random,
       rateNow: () => clock.nowMs(),
+      lookupSession: features.find((feature) => feature.lookupSession)?.lookupSession,
     });
 
     // 5. Start, last: everything that can refuse the composition has run.

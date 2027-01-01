@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
+import { ApiError } from '../api/client';
 import { scrubDids } from '../components/format';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import { useAppState } from '../state/store';
@@ -17,11 +18,16 @@ export default function SettingsImports() {
   const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const refresh = async () => {
+  const retryAfterAt = useRef(0);
+  const refresh = async (automatic = false) => {
+    if (automatic && Date.now() < retryAfterAt.current) return;
     try {
       setJobs((await listImports()).items);
       setError(null);
     } catch (e) {
+      if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+        retryAfterAt.current = Date.now() + Math.max(1, e.retryAfterSeconds ?? 60) * 1000;
+      }
       setError(e);
     }
   };
@@ -30,7 +36,7 @@ export default function SettingsImports() {
   }, [session]);
   useEffect(() => {
     if (!session || !jobs?.some((job) => active(job) && job.state !== 'paused')) return;
-    const timer = window.setInterval(() => void refresh(), 2500);
+    const timer = window.setInterval(() => void refresh(true), 2500);
     return () => window.clearInterval(timer);
   }, [session, jobs]);
   if (!session)

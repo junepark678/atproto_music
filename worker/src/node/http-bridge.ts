@@ -68,6 +68,9 @@ import type { AddressInfo } from 'node:net';
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
 import { errorResponse, toErrorResponse } from '../http/error';
 import { newRequestId } from '../http/request-id';
+import { lastfmResponse } from '../lastfm/encode';
+import { LastfmError } from '../lastfm/errors';
+import { LB_UNAVAILABLE_MESSAGE, lbError, withLbCors } from '../listenbrainz/errors';
 import { formatIp, parseIp } from './client-ip';
 
 export const KEEP_ALIVE_TIMEOUT_MS = 100_000;
@@ -354,45 +357,27 @@ function isWriteRequest(pathname: string, method: string): boolean {
   const verb = method.toUpperCase();
   if (pathname.startsWith('/api/v1/')) return !['GET', 'HEAD', 'OPTIONS'].includes(verb);
   if ((pathname === '/2.0' || pathname === '/2.0/') && verb === 'POST') return true;
-  return (
-    pathname.startsWith('/1/') && verb === 'POST' && /\/(?:submit-listens|feedback\/submit-listens)$/.test(pathname)
-  );
+  return pathname.startsWith('/1/') && verb === 'POST';
 }
 
 function overloadedResponse(url: URL, headers: Headers, requestId: string): Response {
   const pathname = url.pathname;
   if (pathname.startsWith('/2.0')) {
-    const json =
-      url.searchParams.get('format') === 'json' || (headers.get('accept') ?? '').includes('application/json');
-    const body = json
-      ? JSON.stringify({ error: 29, message: 'Rate limit exceeded. Please try again later.' })
-      : '<?xml version="1.0" encoding="UTF-8"?>\n<lfm status="failed"><error code="29">Rate limit exceeded. Please try again later.</error></lfm>';
-    return new Response(body, {
-      status: 503,
-      headers: {
-        'content-type': json ? 'application/json; charset=utf-8' : 'text/xml; charset=utf-8',
-        'cache-control': 'no-store',
-        'retry-after': '1',
-        'access-control-allow-origin': '*',
-        'x-request-id': requestId,
-      },
-    });
+    const format =
+      url.searchParams.get('format') === 'json' ||
+      (headers.get('accept') ?? '').toLowerCase().includes('application/json')
+        ? 'json'
+        : 'xml';
+    const response = lastfmResponse(new LastfmError(16), format);
+    response.headers.set('retry-after', '1');
+    response.headers.set('x-request-id', requestId);
+    response.headers.set('access-control-allow-origin', '*');
+    return response;
   }
   if (pathname.startsWith('/1/')) {
-    return new Response(JSON.stringify({ code: 503, error: 'Service temporarily unavailable.' }), {
-      status: 503,
-      headers: {
-        'content-type': 'application/json',
-        'cache-control': 'no-store',
-        'retry-after': '1',
-        'access-control-allow-origin': '*',
-        'access-control-allow-headers': 'Authorization, Content-Type',
-        'access-control-max-age': '21600',
-        'x-request-id': requestId,
-      },
-    });
+    return withLbCors(lbError(503, LB_UNAVAILABLE_MESSAGE, { 'retry-after': '1', 'x-request-id': requestId }));
   }
-  return errorResponse(pathname === '/api/v1/notify' ? 'queue_full' : 'service_busy', 503, requestId, undefined, {
+  return errorResponse('service_busy', 503, requestId, undefined, {
     headers: { 'retry-after': '1' },
   });
 }
@@ -450,126 +435,137 @@ export function createServer(options: BridgeOptions): BridgeServer {
   });
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    let releaseAdmission: (() => void) | null = null;
+    const release: { current: (() => void) | null } = { current: null };
     try {
-      const method = (req.method ?? 'GET').toUpperCase();
-      const controller = new AbortController();
-      inFlight.add(controller);
-      let answered = false;
-      res.on('close', () => {
-        inFlight.delete(controller);
-        releaseAdmission?.();
-        if (!res.writableFinished && !controller.signal.aborted) {
-          controller.abort(new DOMException('The client disconnected.', 'AbortError'));
-        }
+      await handleRequest(req, res, (value) => {
+        release.current = value;
       });
-
-      const answer = async (response: Response): Promise<void> => {
-        if (answered) {
-          await response.body?.cancel().catch(() => undefined);
-          return;
-        }
-        answered = true;
-        await writeResponse(req, res, method, response);
-      };
-      const bridgeError = (code: Parameters<typeof errorResponse>[0], status: number): Response => {
-        const requestId = newRequestId(random);
-        const response = errorResponse(code, status, requestId);
-        response.headers.set('x-request-id', requestId);
-        return response;
-      };
-
-      if (!hostAllowed(req.headers.host)) {
-        const requestId = newRequestId(random);
-        await answer(
-          new Response(
-            JSON.stringify({
-              error: {
-                code: 'misdirected_request',
-                message: 'This server does not serve the requested host.',
-                requestId,
-              },
-            }),
-            {
-              status: 421,
-              headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId },
-            },
-          ),
-        );
-        return;
-      }
-
-      const rawTarget = originFormOf(req.url ?? '');
-      let url: URL | null = null;
-      if (rawTarget !== null) {
-        try {
-          // String concatenation, never `new URL(target, origin)`: a target such
-          // as `//evil.example/x` must stay a path of the public origin.
-          url = new URL(publicOrigin + rawTarget);
-        } catch {
-          url = null;
-        }
-      }
-      if (rawTarget === null || url === null || url.origin !== publicOrigin) {
-        await answer(bridgeError('bad_request', 400));
-        return;
-      }
-
-      const headers = inboundHeaders(req);
-      if (isWriteRequest(url.pathname, method)) {
-        releaseAdmission = admission.acquire();
-        if (releaseAdmission === null) {
-          await answer(overloadedResponse(url, headers, newRequestId(random)));
-          return;
-        }
-      }
-      const policy = caps(url.pathname, method);
-      const cap = policy.limit;
-      const requestUrl = url;
-      const tooLarge = (): Response => policy.tooLarge({ requestId: newRequestId(random), url: requestUrl, headers });
-      const declared = req.headers['content-length'];
-      if (policy.precheckDeclared && declared !== undefined && /^[0-9]+$/.test(declared) && Number(declared) > cap) {
-        await answer(tooLarge());
-        return;
-      }
-
-      const overflow = () => {
-        if (!controller.signal.aborted) controller.abort(new BodyTooLargeError(`body exceeds ${cap} bytes`));
-        void answer(tooLarge());
-      };
-      const hasBody = method !== 'GET' && method !== 'HEAD';
-      const init: RequestInit & { duplex?: 'half' } = { method, headers, signal: controller.signal };
-      const counter = { bytes: 0 };
-      if (hasBody) {
-        init.body = bodyStream(req, cap, counter, overflow);
-        init.duplex = 'half';
-      }
-
-      let request: Request;
-      try {
-        request = new Request(url.href, init);
-      } catch {
-        await answer(bridgeError('bad_request', 400));
-        return;
-      }
-
-      let response: Response;
-      try {
-        response = await options.handler(request, {
-          peer: req.socket.remoteAddress,
-          rawTarget,
-          signal: controller.signal,
-          bodyBytesRead: () => counter.bytes,
-        });
-      } catch (error) {
-        response = toErrorResponse(error, newRequestId(random));
-      }
-      if (!(response instanceof Response))
-        response = toErrorResponse(new TypeError('handler result'), newRequestId(random));
-      await answer(response);
     } finally {
-      releaseAdmission?.();
+      release.current?.();
     }
+  }
+
+  async function handleRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    setRelease: (release: (() => void) | null) => void,
+  ): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const controller = new AbortController();
+    inFlight.add(controller);
+    let answered = false;
+    res.on('close', () => {
+      inFlight.delete(controller);
+      // The admission slot remains occupied until the handler and response writer settle.
+      if (!res.writableFinished && !controller.signal.aborted) {
+        controller.abort(new DOMException('The client disconnected.', 'AbortError'));
+      }
+    });
+
+    const answer = async (response: Response): Promise<void> => {
+      if (answered) {
+        await response.body?.cancel().catch(() => undefined);
+        return;
+      }
+      answered = true;
+      await writeResponse(req, res, method, response);
+    };
+    const bridgeError = (code: Parameters<typeof errorResponse>[0], status: number): Response => {
+      const requestId = newRequestId(random);
+      const response = errorResponse(code, status, requestId);
+      response.headers.set('x-request-id', requestId);
+      return response;
+    };
+
+    if (!hostAllowed(req.headers.host)) {
+      const requestId = newRequestId(random);
+      await answer(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'misdirected_request',
+              message: 'This server does not serve the requested host.',
+              requestId,
+            },
+          }),
+          {
+            status: 421,
+            headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-request-id': requestId },
+          },
+        ),
+      );
+      return;
+    }
+
+    const rawTarget = originFormOf(req.url ?? '');
+    let url: URL | null = null;
+    if (rawTarget !== null) {
+      try {
+        // String concatenation, never `new URL(target, origin)`: a target such
+        // as `//evil.example/x` must stay a path of the public origin.
+        url = new URL(publicOrigin + rawTarget);
+      } catch {
+        url = null;
+      }
+    }
+    if (rawTarget === null || url === null || url.origin !== publicOrigin) {
+      await answer(bridgeError('bad_request', 400));
+      return;
+    }
+
+    const headers = inboundHeaders(req);
+    if (isWriteRequest(url.pathname, method)) {
+      const release = admission.acquire();
+      setRelease(release);
+      if (release === null) {
+        await answer(overloadedResponse(url, headers, newRequestId(random)));
+        return;
+      }
+    }
+    const policy = caps(url.pathname, method);
+    const cap = policy.limit;
+    const requestUrl = url;
+    const tooLarge = (): Response => policy.tooLarge({ requestId: newRequestId(random), url: requestUrl, headers });
+    const declared = req.headers['content-length'];
+    if (policy.precheckDeclared && declared !== undefined && /^[0-9]+$/.test(declared) && Number(declared) > cap) {
+      await answer(tooLarge());
+      return;
+    }
+
+    const overflow = () => {
+      if (!controller.signal.aborted) controller.abort(new BodyTooLargeError(`body exceeds ${cap} bytes`));
+      void answer(tooLarge());
+    };
+    const hasBody = method !== 'GET' && method !== 'HEAD';
+    const init: RequestInit & { duplex?: 'half' } = { method, headers, signal: controller.signal };
+    const counter = { bytes: 0 };
+    if (hasBody) {
+      init.body = bodyStream(req, cap, counter, overflow);
+      init.duplex = 'half';
+    }
+
+    let request: Request;
+    try {
+      request = new Request(url.href, init);
+    } catch {
+      await answer(bridgeError('bad_request', 400));
+      return;
+    }
+
+    let response: Response;
+    try {
+      response = await options.handler(request, {
+        peer: req.socket.remoteAddress,
+        rawTarget,
+        signal: controller.signal,
+        bodyBytesRead: () => counter.bytes,
+      });
+    } catch (error) {
+      response = toErrorResponse(error, newRequestId(random));
+    }
+    if (!(response instanceof Response))
+      response = toErrorResponse(new TypeError('handler result'), newRequestId(random));
+    await answer(response);
   }
 
   return {

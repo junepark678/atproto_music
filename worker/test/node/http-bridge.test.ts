@@ -467,6 +467,122 @@ describe('HTTP bridge', () => {
     expect(calls).toHaveLength(3);
   });
 
+  it('holds write slots until handlers settle and returns protocol overload envelopes', {
+    timeout: 60_000,
+  }, async () => {
+    let active = 0;
+    let releaseHandlers: () => void = () => undefined;
+    const handlersReleased = new Promise<void>((resolve) => {
+      releaseHandlers = resolve;
+    });
+    const { port, authority } = await start(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/error')) throw new Error('handler failure');
+      if (path !== '/api/v1/hold') return Response.json({ accepted: true });
+      active++;
+      await handlersReleased;
+      active--;
+      return Response.json({ written: true });
+    });
+    const requests = Array.from({ length: 1_024 }, () => rawClient(port));
+    for (const client of requests) {
+      await client.write(
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      );
+    }
+    await expect.poll(() => active).toBe(1_024);
+
+    const denied = async (target: string, extraHeaders = '') => {
+      const response = await exchange(
+        port,
+        `POST ${target} HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\n${extraHeaders}Connection: close\r\n\r\n`,
+      );
+      return parseResponse(response);
+    };
+    const api = await denied('/api/v1/write');
+    expect(api.status).toBe(503);
+    expect(api.headers['retry-after']).toBe('1');
+    expect(JSON.parse(api.body).error.code).toBe('service_busy');
+    const notify = await denied('/api/v1/notify');
+    expect(notify.status).toBe(503);
+    expect(JSON.parse(notify.body).error.code).toBe('service_busy');
+    const read = parseResponse(
+      await exchange(port, `GET /api/v1/read HTTP/1.1\r\nHost: ${authority}\r\nConnection: close\r\n\r\n`),
+    );
+    expect(read.status).toBe(200);
+
+    const lastfmXml = await denied('/2.0/?method=track.scrobble');
+    expect(lastfmXml.status).toBe(503);
+    expect(lastfmXml.headers['retry-after']).toBe('1');
+    expect(lastfmXml.headers['access-control-allow-origin']).toBe('*');
+    expect(lastfmXml.body).toContain('<error code="16">There was a temporary error processing your request</error>');
+
+    const lastfmJson = await denied('/2.0/?format=json', 'Accept: application/json\r\n');
+    expect(lastfmJson.status).toBe(503);
+    expect(JSON.parse(lastfmJson.body)).toEqual({
+      error: 16,
+      message: 'There was a temporary error processing your request',
+    });
+    expect(lastfmJson.headers['access-control-allow-origin']).toBe('*');
+
+    const listenbrainz = await denied('/1/submit-listens');
+    expect(listenbrainz.status).toBe(503);
+    expect(listenbrainz.headers['retry-after']).toBe('1');
+    expect(listenbrainz.headers['access-control-allow-origin']).toBe('*');
+    expect(JSON.parse(listenbrainz.body)).toEqual({
+      code: 503,
+      error: 'Cannot submit listens to queue, please try again later.',
+    });
+
+    for (const client of requests) client.socket.destroy();
+    const stillFull = await denied('/api/v1/write');
+    expect(stillFull.status).toBe(503);
+    releaseHandlers();
+    await Promise.all(requests.map((client) => client.ended));
+    expect(active).toBe(0);
+    expect((await denied('/api/v1/write')).status).toBe(200);
+
+    for (let i = 0; i < 1_024; i++) {
+      const failed = parseResponse(
+        await exchange(
+          port,
+          `POST /api/v1/error HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      expect(failed.status).toBe(500);
+    }
+    expect((await denied('/api/v1/write')).status).toBe(200);
+  });
+
+  it('body_boundary: exactly 65,536 bytes reach the handler; 65,537 returns 413 before mutation', async () => {
+    const seen: number[] = [];
+    const { port, authority } = await start(async (request, info) => {
+      seen.push(info.bodyBytesRead());
+      const body = await request.arrayBuffer();
+      seen.push(body.byteLength);
+      return Response.json({ bytes: body.byteLength });
+    });
+    const exact = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/notify HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n${'x'.repeat(65_536)}`,
+      ),
+    );
+    expect(exact.status).toBe(200);
+    expect(JSON.parse(exact.body)).toEqual({ bytes: 65_536 });
+    expect(seen).toEqual([0, 65_536]);
+
+    const tooLarge = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/notify HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(tooLarge.status).toBe(413);
+    expect(JSON.parse(tooLarge.body).error.code).toBe('payload_too_large');
+    expect(seen).toHaveLength(2);
+  });
+
   it('HEAD returns headers and no body; the server has keepAliveTimeout 100000 and headersTimeout 60000', async () => {
     const methods: string[] = [];
     const { bridge, port, authority } = await start((request) => {

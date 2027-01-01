@@ -40,6 +40,7 @@
 // `(unlisted)`.
 
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
+import type { WebSessions } from '../bff/sessions';
 import type { Logger } from '../do/contracts';
 import { errorResponse, rateLimitedResponse } from '../http/error';
 import { FixedWindowSet } from '../http/limits';
@@ -102,6 +103,8 @@ export interface DispatcherOptions {
   now?: () => number;
   /** Wall clock shared with the composed application, for fixed rate windows. */
   rateNow?: () => number;
+  /** Read-only session lookup used to distinguish signed-in reads and mutations. */
+  lookupSession?: Pick<WebSessions, 'lookupCookieHeader'>['lookupCookieHeader'];
 }
 
 export type Dispatcher = (request: Request, info: DispatchInfo) => Promise<Response>;
@@ -257,16 +260,16 @@ export function createDispatcher(options: DispatcherOptions): Dispatcher {
       });
       return head ? withoutBody(response) : response;
     }
-    if (isPublicRead || isApplicationMutation) {
+    const session =
+      isPublicRead || isApplicationMutation
+        ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
+        : null;
+    if ((isPublicRead && session === null) || (isApplicationMutation && session !== null)) {
       let decision: ReturnType<FixedWindowSet['take']> | undefined;
-      if (isPublicRead) {
+      if (isPublicRead && session === null) {
         decision = publicReadRates.take(rateKeyOf(ctx.clientIp));
-      } else {
-        const services = ctx.app as
-          | { webWrites?: { sessions?: { lookupCookieHeader(cookie: string | null): { did: string } | null } } }
-          | undefined;
-        const session = services?.webWrites?.sessions?.lookupCookieHeader(handlerRequest.headers.get('cookie'));
-        if (session !== null && session !== undefined) decision = mutationRates.take(session.did);
+      } else if (session !== null) {
+        decision = mutationRates.take(session.did);
       }
       if (decision?.allowed === false) {
         const response = withRequestId(rateLimitedResponse(requestId, decision.retryAfterSeconds ?? 1), requestId);

@@ -76,7 +76,8 @@ export class FixedWindowSet {
     const now = this.now();
     const window = Math.floor(now / this.windowMs);
     for (const [candidate, entry] of this.#entries) {
-      if (now - entry.touchedAt >= this.windowMs) this.#entries.delete(candidate);
+      if (now - entry.touchedAt < this.windowMs) break;
+      this.#entries.delete(candidate);
     }
     let entry = this.#entries.get(key);
     if (entry === undefined || entry.window !== window) {
