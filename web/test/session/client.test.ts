@@ -42,6 +42,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -201,6 +202,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -224,6 +226,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -412,6 +415,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -456,6 +460,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -487,6 +492,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -569,6 +575,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Draft Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };
@@ -593,6 +600,7 @@ describe('web/test/session/client.test.ts', () => {
       track: 'Persisted Track',
       album: '',
       listenedAt: '2026-01-15T12:00:00Z',
+      timeZone: 'UTC',
       durationSeconds: '',
       recordingMbid: '',
     };

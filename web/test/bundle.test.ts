@@ -43,11 +43,32 @@ it('the built SPA contains no @atproto/oauth-client code, no PDS hostname and no
   expect(bundle).not.toMatch(/indexedDB\s*\.\s*open/);
 });
 
-it('the built SPA never uses local storage, takes no build-time value and contains no API key or address on another origin', () => {
+// No token may be kept in local storage. One harmless preference is: the display time zone.
+it('only the chosen time zone is kept in local storage, by state/time-zone.ts under its one key', () => {
+  const allowed = join(webRoot, 'src/state/time-zone.ts');
+  const users = files(join(webRoot, 'src')).filter((path) => readFileSync(path, 'utf8').includes('localStorage'));
+  expect(users).toEqual([allowed]);
+  const source: string = readFileSync(allowed, 'utf8');
+  expect(source).toContain("export const TIME_ZONE_STORAGE_KEY = 'atmusic.timeZone';");
+  // Every use, in full. `preference` is 'auto' or a zone name Intl accepts (web/test/state/time-zone.test.ts).
+  expect(source).toContain("const preference = value === 'auto' || isTimeZone(value) ? value : 'auto';");
+  expect(source.match(/.*localStorage.*/g)?.map((line) => line.trim())).toEqual([
+    'const stored = localStorage.getItem(TIME_ZONE_STORAGE_KEY);',
+    "if (preference === 'auto') localStorage.removeItem(TIME_ZONE_STORAGE_KEY);",
+    'else localStorage.setItem(TIME_ZONE_STORAGE_KEY, preference);',
+  ]);
+
+  // The built app has those three calls and no other, all with the variable that holds the key.
+  const { bundle } = texts();
+  const key = /([\w$]+)=[`'"]atmusic\.timeZone[`'"]/.exec(bundle)?.[1];
+  expect(key).toBeDefined();
+  const uses = bundle.match(/localStorage(?:\.\w+\([\w$]+)?/g) ?? [];
+  expect(uses.sort()).toEqual(['getItem', 'removeItem', 'setItem'].map((call) => `localStorage.${call}(${key}`));
+});
+
+it('the built SPA takes no build-time value and contains no API key or address on another origin', () => {
   const { source, bundle } = texts();
   const build = ['index.html', 'vite.config.ts'].map((path) => readFileSync(join(webRoot, path), 'utf8')).join('\n');
-  expect(source).not.toContain('localStorage');
-  expect(bundle).not.toContain('localStorage');
   // The ways Vite can copy a value of the build machine into the app.
   expect(source + build).not.toMatch(/import\.meta\.env|process\.env|loadEnv|%VITE_|\bdefine:/);
   // Last.fm API keys and shared secrets are 32 hex digits; our own keys are longer.
