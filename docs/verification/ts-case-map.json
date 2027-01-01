@@ -276,7 +276,12 @@
     },
     {
       "case": "M2.1.1/spoofed_handle",
-      "target": "packages/atproto/test/identity.test.ts › handle verified only when TXT/well-known and alsoKnownAs agree; mismatch yields null"
+      "target": "worker/test/node/bff/oauth-client.test.ts › refuses a handle the fresh DID document does not claim before storing state or sending PAR; an unreachable DID document is an upstream error",
+      "also": [
+        "worker/test/node/http/auth.test.ts › auth/start refuses a handle the DID document does not claim with 422 before PAR, and answers 502 when the DID document is unreachable",
+        "packages/atproto/test/identity.test.ts › handle verified only when TXT/well-known and alsoKnownAs agree; mismatch yields null"
+      ],
+      "note": "Sign-in with a handle checks it in both directions before creating state or sending PAR. A mismatch is 422 validation_failed; an unreachable DID document is 502 oauth_upstream."
     },
     {
       "case": "M2.1.1/cache_expiry",
@@ -359,7 +364,7 @@
     },
     {
       "case": "M2.2.3/expired_and_replay",
-      "target": "worker/test/node/bff/oauth-client.test.ts › a replay is refused, state remains valid for denial handling at 599999 ms and expires at 600000 ms"
+      "target": "worker/test/node/bff/oauth-client.test.ts › a callback at 599999 ms succeeds once, replay is refused, and state expires at 600000 ms"
     },
     {
       "case": "M2.2.3/issuer_subject",
@@ -392,8 +397,11 @@
     },
     {
       "case": "M2.3.2/session_expiry",
-      "target": "worker/test/node/bff/oauth-client.test.ts › invalid_grant on refresh deletes the session and marks the account reauth_required; a TransportError keeps the session",
-      "note": "A3: sessions follow library and spec limits (at most 14 days for public clients) instead of the 7-day app cookie."
+      "target": "worker/test/node/http/auth.test.ts › GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry",
+      "also": [
+        "worker/test/node/bff/sessions.test.ts › unknown, expired and logged-out tokens resolve to no session; a session older than 24 h is renewed with the same token"
+      ],
+      "note": "HTTP evidence checks renewal after 24 hours, validity at the final millisecond, and 401 at the resulting exact expiry using a separate cookie."
     },
     {
       "case": "M2.3.2/csrf_matrix",
@@ -409,7 +417,7 @@
       "also": [
         "worker/test/node/bff/sessions.test.ts › logout and logout-all append one revocation journal entry per deleted session before the rows are gone"
       ],
-      "note": "Node BFF evidence shows local session invalidation and journaled revocation despite upstream failure; remote token invalidation during an outage is not established."
+      "note": "Logout logs localOutcome=signed_out and upstreamOutcome=unconfirmed separately; the provider returned 500, local sessions and the sealed grant were deleted, and no token appears in logs. One attempt is made with no retry; remote invalidation during an outage is not established."
     },
     {
       "case": "M2.3.3/unsupported_revocation",
@@ -451,7 +459,7 @@
       "also": [
         "worker/test/node/http/auth.test.ts › a callback URL replayed from another cookie jar, or sent without __Host-atmusic_oauth, is 403 oauth_binding_mismatch, stores no session and sets no session cookie"
       ],
-      "note": "Current Node HTTP route evidence covers stale/replayed/unknown state, issuer mismatch, wrong subject with revocation, and a corrupted token-endpoint DPoP proof. The documented API maps the upstream proof rejection to 502 oauth_upstream, which differs from GitHub #60's blanket expected-4xx wording; keep that contract reconciliation open. All cases assert no additional local session and no accepted PDS write."
+      "note": "The fake authorization server itself records a 4xx for the corrupted outbound DPoP proof; the callback returns 502 oauth_upstream. Every matrix case leaves sessions, accounts and accepted operations unchanged, clears the binding cookie and performs no accepted PDS write."
     },
     {
       "case": "M2.4.2/refresh_persistence",
