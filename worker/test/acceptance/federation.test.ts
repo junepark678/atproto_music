@@ -305,6 +305,33 @@ describe('federation acceptance', () => {
     expect(await a.inDo((db) => db.one('SELECT cid FROM scrobbles WHERE uri = ?', uri))).toEqual({
       cid: put.ops[0]?.cid,
     });
+
+    // The bad signature has recovered before the other corruptions are run.
+    const changed = await inSocket(a, () =>
+      a.kit.externalPut('Alice', SCROBBLE, 'x03', scrobble('Changed block', '2026-01-15T11:59:41Z', 'Björk')),
+    );
+    const changedUri = uriOf(ALICE, 'x03');
+    const changedCar = await a.kit.repos.Alice.getRecordCar(SCROBBLE, 'x03');
+    a.kit.pds.Alice.fail(
+      { nsid: GET_RECORD },
+      { kind: 'respond', respond: () => carResponse(corruptBlockByte(changedCar, changed.ops[0]!.cid!)) },
+    );
+    const cidFailures = await a.inDo((db) => counter(db, 'verify_failed', 'cid_mismatch'));
+    await a.alarmsUntil((db) => counter(db, 'verify_failed', 'cid_mismatch') === cidFailures + 1, { max: 10 });
+    expect(await a.inDo((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', changedUri))).toBeNull();
+    a.kit.pds.Alice.faults.clear();
+
+    const wrongPathCommit = await inSocket(a, () =>
+      a.kit.externalPut('Alice', SCROBBLE, 'x04', scrobble('Wrong path', '2026-01-15T11:59:42Z', 'Björk')),
+    );
+    const wrongPathUri = uriOf(ALICE, 'x04');
+    const wrongPathCar = await a.kit.repos.Alice.getRecordCar(SCROBBLE, 'r07');
+    a.kit.pds.Alice.fail({ nsid: GET_RECORD }, { kind: 'respond', respond: () => carResponse(wrongPathCar) });
+    a.kit.pds.Alice.fail({ did: ALICE, nsid: GET_RECORD }, { kind: 'status', status: 503 }, Number.POSITIVE_INFINITY);
+    const pathFailures = await a.inDo((db) => counter(db, 'verify_failed', 'missing_block'));
+    await a.alarmsUntil((db) => counter(db, 'verify_failed', 'missing_block') === pathFailures + 1, { max: 10 });
+    expect(await a.inDo((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', wrongPathUri))).toBeNull();
+    expect(wrongPathCommit.ops[0]?.cid).toBeTruthy();
   });
 
   it('a valid hint still applies after each rejected case', async () => {
