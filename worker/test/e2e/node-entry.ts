@@ -99,7 +99,11 @@ process.on('message', async (raw) => {
           'repo_jobs',
           'forward_outbox',
           'ignored_listens',
+          'accounts',
         ].map((table) => [table, server.db.all(`SELECT * FROM ${table} ORDER BY rowid`)]),
+      );
+      (result as Record<string, unknown>).oauth_sessions = server.db.all(
+        'SELECT did, key_id, hex(ciphertext) AS ciphertext_hex FROM oauth_sessions ORDER BY did',
       );
     } else throw new Error(`unknown action ${m.action}`);
     send({ type: 'answer', id: m.id, result });

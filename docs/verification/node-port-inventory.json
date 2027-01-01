@@ -1180,7 +1180,7 @@
       "file": "web/test/outbox/recovery.test.ts",
       "ancestors": [],
       "title": "crash after follow createRecord before local ack reconciles to one record at the deterministic rkey",
-      "replaced": "worker/test/node/outbox/recovery.test.ts › crash after follow createRecord before local ack reconciles to one record at the deterministic rkey",
+      "replaced": "worker/test/node/outbox/recovery.test.ts › crash after follow createRecord before local ack reconciles one indexed Alice to Bob edge, both counts and both public lists",
       "package": "N5-01",
       "reason": "The Workers/browser-era behavior was migrated in N5-01; its current Node or server-session equivalent is asserted by the replacement test."
     },
