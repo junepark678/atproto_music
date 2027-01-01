@@ -20,6 +20,8 @@
 // `last` and the LIMIT stops it after limit + 1 rows; the two-clause form's
 // seek is keyed by the anchor and walks every row down to `last`.
 
+import { copyFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { fixtureKeys } from '@atmusic/atproto/test-support/keys';
 import { SignedRepo } from '@atmusic/atproto/test-support/signed-repo';
 import { fixedClock } from '@atmusic/core/test-support/clock';
@@ -380,7 +382,7 @@ describe('keysetWhere', () => {
       const traced = (run: (m: ModuleDeps) => { rows: Array<{ uri: string }>; hasMore: boolean }) => {
         const trace: Traced[] = [];
         const page = run(deps(tracingDb(db, trace)));
-        const statement = trace.find((t) => t.sql.trimStart().startsWith('SELECT s.*,'));
+        const statement = trace.find((t) => /^SELECT (s|page)\.\*,/.test(t.sql.trimStart()));
         expect(statement).toBeDefined();
         return { uris: page.rows.map((x) => x.uri), hasMore: page.hasMore, statement: statement! };
       };
@@ -410,10 +412,10 @@ describe('keysetWhere', () => {
         'SEARCH s USING INDEX scrobbles_owner_time (did=? AND (listened_at,uri)<(?,?))',
         'USE TEMP B-TREE FOR ORDER BY',
       ]);
-      // No plan step of any page statement scans a table.
+      // No plan step of any page statement scans a table (`page` is the chosen page itself).
       for (const [name, page] of Object.entries(pages)) {
         const plan = queryPlan(plain, page.statement.sql, page.statement.params);
-        expect([name, plan.filter((d) => /^SCAN /.test(d))]).toEqual([name, []]);
+        expect([name, plan.filter((d) => /^SCAN /.test(d) && d !== 'SCAN page')]).toEqual([name, []]);
       }
 
       // SQLite's program: each seek on the time index is keyed by the bound
@@ -444,6 +446,52 @@ describe('keysetWhere', () => {
         upper.t,
         upper.uri,
       ]);
+    });
+  });
+
+  // The plan is the same whether or not SQLite stops a followed account's walk
+  // once the page is full (#103), so this counts the rows it looks at.
+  it('a following page reads about one page of a followed account, not all of its scrobbles', async () => {
+    const store = await seeded();
+    await inTestDb(store, (db) => {
+      const VIEWER = 'did:web:viewer.keyset.test';
+      seedUser(db, VIEWER);
+      db.run(
+        'INSERT INTO follows(uri, cid, actor, subject, revision, created_at, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        `at://${VIEWER}/${FOLLOW}/f1`,
+        'bafy-follow',
+        VIEWER,
+        DID,
+        '3lb2aaaaaaa2a',
+        NOW_STORAGE,
+        NOW_STORAGE,
+      );
+      const keys = reader(db).keys;
+      // The handle under test keeps its file locked and has no SQL functions of ours.
+      const copy = `${store.path}.copy`;
+      for (const suffix of ['', '-wal']) copyFileSync(store.path + suffix, copy + suffix);
+      const raw = new DatabaseSync(copy);
+      try {
+        let looked = 0;
+        raw.function('looked_at', (_uri) => {
+          looked++;
+          return 1;
+        });
+        for (const q of [{ limit: LIMIT }, { upper: keys[0]!, last: keys[20]!, limit: LIMIT }]) {
+          const trace: Traced[] = [];
+          const page = feed(deps(tracingDb(db, trace)), { scope: 'following', viewer: VIEWER, ...q });
+          const { sql, params } = trace[0]!;
+          const counted = sql.replace('WHERE s.did IN (', 'WHERE looked_at(s.uri) AND s.did IN (');
+          expect(counted).not.toBe(sql);
+          looked = 0;
+          const rows = raw.prepare(counted).all(...(params as string[]));
+          expect(rows.slice(0, LIMIT).map((row) => row.uri)).toEqual(page.rows.map((row) => row.uri));
+          expect(looked).toBeGreaterThan(LIMIT);
+          expect(looked).toBeLessThan(2 * LIMIT);
+        }
+      } finally {
+        raw.close();
+      }
     });
   });
 });

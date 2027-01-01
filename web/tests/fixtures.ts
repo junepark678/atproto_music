@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { type APIRequestContext, test as base, expect } from '@playwright/test';
 import { portsFromEnv } from '../../scripts/e2e/dev-env';
@@ -11,8 +12,11 @@ function apiContextOptions() {
   };
 }
 
-export async function createApiContext(playwright: import('@playwright/test').Playwright): Promise<APIRequestContext> {
-  const request = await playwright.request.newContext(apiContextOptions());
+export async function createApiContext(
+  playwright: import('@playwright/test').Playwright,
+  extraHTTPHeaders?: Record<string, string>,
+): Promise<APIRequestContext> {
+  const request = await playwright.request.newContext({ ...apiContextOptions(), extraHTTPHeaders });
   return request;
 }
 
@@ -58,9 +62,17 @@ export async function restartNode(signal: 'SIGKILL' | 'SIGTERM' = 'SIGKILL'): Pr
   return result as { generation: number; pid: number; previousPid: number };
 }
 
+/** An address of the test's own. The server limits sign-ins and anonymous reads per address. */
+function visitorHeaders(testId: string): Record<string, string> {
+  const [a, b, c] = createHash('sha256').update(testId).digest();
+  return { 'x-real-ip': `10.${a}.${b}.${c}` };
+}
+
 export const test = base.extend<{ request: APIRequestContext }>({
-  request: async ({ playwright }, use) => {
-    const request = await createApiContext(playwright);
+  extraHTTPHeaders: async ({ extraHTTPHeaders }, use, { testId }) =>
+    use({ ...extraHTTPHeaders, ...visitorHeaders(testId) }),
+  request: async ({ playwright }, use, { testId }) => {
+    const request = await createApiContext(playwright, visitorHeaders(testId));
     await use(request);
     await request.dispose();
   },

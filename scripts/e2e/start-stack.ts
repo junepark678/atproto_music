@@ -392,7 +392,8 @@ export async function startStack(): Promise<{ stop(): Promise<void> }> {
       ...process.env,
       ATMUSIC_PUBLIC_ORIGIN: originText,
       ATMUSIC_LISTEN: `127.0.0.1:${ports.worker}`,
-      ATMUSIC_CLIENT_IP_HEADER: 'none',
+      // Every test is a visitor of its own (web/tests/fixtures.ts), as the limits count per address.
+      ATMUSIC_CLIENT_IP_HEADER: 'x-real-ip',
       ATMUSIC_SIGNIN_DIDS: signinDids,
       ATMUSIC_SIGNIN_POLICY: 'allowlist',
       ATMUSIC_ASSETS_DIR: DIST_DIR,
