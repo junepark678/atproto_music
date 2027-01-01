@@ -43,23 +43,25 @@ not exploitable, and when to check again. Never silence the audit to pass.
 
 ## Rollback
 
-Use this procedure during an incident. It disables and stops the timer, waits
-for any in-progress deployment to release the same lock used by
-`scripts/deploy-master.sh`, and leaves the timer disabled until the fix is on
-`master`. The parentheses run the steps in a subshell, so the first failure
-stops them without closing your terminal.
+Use this procedure during an incident. It disables the timer, waits for a
+running deployment and then holds the lock `scripts/deploy-master.sh` takes, so
+nothing can deploy until it ends. The parentheses run the steps in a subshell:
+the first failure stops them, and the lock is released, without closing your
+terminal.
 
 ```sh
 (
 set -eu
 systemctl --user disable --now atmusic-deploy.timer
-flock "$XDG_RUNTIME_DIR/atmusic-deploy.lock" -c true
+exec 9>"$XDG_RUNTIME_DIR/atmusic-deploy.lock"
+flock 9
+systemctl --user stop atmusic-deploy.service
 prefix="$HOME/.local/lib/atmusic"
 old_sha='<40-character retained commit SHA>'
 release="$prefix/releases/$old_sha"
-test -d "$release"
-test "$(basename "$release")" = "$old_sha"
+test "$(cat "$release/.atmusic-release")" = "$old_sha"
 test "$(node "$release/worker/dist/node/main.mjs" --version)" = "$old_sha"
+test -f "$release/web/dist/index.html"
 rollback_dir="$(mktemp -d "$prefix/.rollback.XXXXXXXX")"
 ln -s "releases/$old_sha" "$rollback_dir/current"
 mv -Tf "$rollback_dir/current" "$prefix/current"
@@ -69,7 +71,6 @@ systemctl --user restart atmusic.service
 pid="$(systemctl --user show atmusic.service --property=MainPID --value)"
 test "$pid" -gt 0
 test "$(readlink -f "/proc/$pid/cwd")" = "$release"
-test "$(node "$release/worker/dist/node/main.mjs" --version)" = "$old_sha"
 curl --fail --silent --show-error --noproxy '*' --max-time 5 --retry 10 --retry-delay 2 --retry-all-errors --retry-max-time 30 \
   -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
 )

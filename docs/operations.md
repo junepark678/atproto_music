@@ -106,7 +106,7 @@ On **compromise**, remove the key at once (steps 5 only): every session bound to
 
 ## Upgrades and rollback
 
-Build outside the service from a separate, clean checkout with `scripts/install-local.sh --no-init --rev "$sha"` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user daemon-reload`, `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. This is a generic local-host runbook, not deployment authorization: the current [M6 deployment safety plan](verification/milestones/m6-deployment-plan.md) is **NO-GO**, and its gates override these steps. For rollback, follow the exact [deploy/local-node.md procedure](deploy/local-node.md#rollback). Never restore a backup to roll back code.
+The deploy timer installs each passing `master` tip: it builds outside the sandboxed unit (`npm ci --ignore-scripts`), restarts atmusic and checks `/health/ready`. A pending migration runs at startup after a pre-migration backup. [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback) shows how to start an upgrade at once, and [releases.md](releases.md#rollback) has the rollback steps. Never restore a backup to roll back code.
 
 ## Restore is disaster recovery
 
