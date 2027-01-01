@@ -87,6 +87,8 @@ test('with every ATMUSIC_LIVE_* unset it exits 2 with a blocked document naming 
     gate: 'oauth',
     result: 'blocked',
   });
+  expect(result.stdout).not.toContain('"result":"passed"');
+  expect(result.stderr).toContain('no live request was made');
   for (const name of [
     NODE_ENV.commit,
     NODE_ENV.bundleSha256,
