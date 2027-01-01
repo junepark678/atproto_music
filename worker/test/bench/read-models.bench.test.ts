@@ -167,13 +167,25 @@ interface HostFacts {
   totalMemoryBytes: number;
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
+  ownCgroupCpuMax: string | null;
+  ownCgroupMemoryMax: string | null;
+  cgroupSwapMax: string | null;
+  cpuAffinity: string;
 }
 
 interface BenchReport {
   schema: string;
   generatedBy: string;
   frozenClock: string;
-  environment: HostFacts & { runner: string; node: string; sqlite: string; timerIntegerMs: boolean };
+  environment: HostFacts & {
+    runner: string;
+    node: string;
+    sqlite: string;
+    timerIntegerMs: boolean;
+    commit: string;
+    bundleSha256: string;
+    command: string;
+  };
   limit: number;
   plans: {
     source: string;
@@ -221,6 +233,10 @@ interface BenchReport {
     maxMs: number;
     targetMs: number;
     passed: boolean;
+    routes: {
+      history: { requests: number; errors: number; p95Ms: number };
+      feed: { requests: number; errors: number; p95Ms: number };
+    };
   };
   followUps: Array<{ id: string; summary: string; measured: number; threshold: number }>;
   passed: boolean;
@@ -234,6 +250,9 @@ interface BenchProvided {
   intervalMs: number;
   repoRoot: string;
   host: HostFacts;
+  commit: string;
+  bundleSha256: string;
+  command: string;
   namedTests: string[];
 }
 
@@ -1202,6 +1221,8 @@ const httpMeasurements = once(async () => {
   const intervalMs = bench.intervalMs;
   const statuses: Record<string, number> = {};
   const latencies: number[] = [];
+  const routeLatencies: Record<'history' | 'feed', number[]> = { history: [], feed: [] };
+  const routeErrors: Record<'history' | 'feed', number> = { history: 0, feed: 0 };
   let warmupErrors = 0;
   let errors = 0;
   const start = performance.now();
@@ -1219,6 +1240,9 @@ const httpMeasurements = once(async () => {
       continue;
     }
     latencies.push(r.ms);
+    const route = i % 2 === 0 ? 'history' : 'feed';
+    routeLatencies[route].push(r.ms);
+    if (!r.ok) routeErrors[route]++;
     if (!r.ok) errors++;
   }
   const elapsedMs = performance.now() - measuredStart;
@@ -1240,7 +1264,41 @@ const httpMeasurements = once(async () => {
     p99Ms: nearestRank(sorted, 0.99),
     maxMs: sorted.at(-1) as number,
     targetMs: TARGET_P95_MS,
-    passed: latencies.length === MEASURED_REQUESTS && errors === 0 && warmupErrors === 0 && p95Ms < TARGET_P95_MS,
+    passed:
+      latencies.length === MEASURED_REQUESTS &&
+      errors === 0 &&
+      warmupErrors === 0 &&
+      p95Ms < TARGET_P95_MS &&
+      routeLatencies.history.length === MEASURED_REQUESTS / 2 &&
+      routeLatencies.feed.length === MEASURED_REQUESTS / 2 &&
+      routeErrors.history === 0 &&
+      routeErrors.feed === 0 &&
+      nearestRank(
+        [...routeLatencies.history].sort((a, b) => a - b),
+        0.95,
+      ) < TARGET_P95_MS &&
+      nearestRank(
+        [...routeLatencies.feed].sort((a, b) => a - b),
+        0.95,
+      ) < TARGET_P95_MS,
+    routes: {
+      history: {
+        requests: routeLatencies.history.length,
+        errors: routeErrors.history,
+        p95Ms: nearestRank(
+          [...routeLatencies.history].sort((a, b) => a - b),
+          0.95,
+        ),
+      },
+      feed: {
+        requests: routeLatencies.feed.length,
+        errors: routeErrors.feed,
+        p95Ms: nearestRank(
+          [...routeLatencies.feed].sort((a, b) => a - b),
+          0.95,
+        ),
+      },
+    },
   };
   return { summary, latencies, statuses };
 });
@@ -1406,6 +1464,9 @@ const report = once(async (): Promise<BenchReport> => {
       node: process.version,
       sqlite,
       ...bench.host,
+      commit: bench.commit,
+      bundleSha256: bench.bundleSha256,
+      command: bench.command,
       timerIntegerMs: http.latencies.every((x) => Number.isInteger(x)),
     },
     limit: LIMIT,
@@ -1797,6 +1858,12 @@ describe('read-model benchmark', () => {
     expect(summary.p95Rank).toBe(570);
     expect(summary.p95Ms).toBe(sorted[569]);
     expect(summary.p95Ms).toBeLessThan(TARGET_P95_MS);
+    expect(summary.routes).toEqual({
+      history: expect.objectContaining({ requests: 300, errors: 0 }),
+      feed: expect.objectContaining({ requests: 300, errors: 0 }),
+    });
+    expect(summary.routes.history.p95Ms).toBeLessThan(TARGET_P95_MS);
+    expect(summary.routes.feed.p95Ms).toBeLessThan(TARGET_P95_MS);
     expect(summary.passed).toBe(true);
   });
 
@@ -1883,6 +1950,10 @@ describe('read-model benchmark', () => {
     expect(value.environment.node).toMatch(/^v26\./);
     expect(value.environment.sqlite).toBe(h.db.one<{ v: string }>('SELECT sqlite_version() AS v')?.v);
     expect(value.environment.sqlite).toBe(PINNED_SQLITE);
+    expect(value.environment.commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(value.environment.bundleSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(value.environment.command.length).toBeGreaterThan(0);
+    expect(value.environment.cpuAffinity.length).toBeGreaterThan(0);
     expect(value.environment.runner).toMatch(/node:sqlite/);
     // No field of the report, at any depth, names the Workers toolchain.
     const keys = keysOf(value);
