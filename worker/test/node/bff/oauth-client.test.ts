@@ -161,7 +161,6 @@ describe('the confidential OAuth client', () => {
       expect(w.db.all('SELECT did FROM accounts')).toEqual([]);
 
       w.identityIntercept = null;
-      w.doh.setTxt(`_atproto.${alice.handle}`, [`did=${alice.did}`]);
       const verified = await svc.authorize(alice.handle, binding());
       expect(verified.did).toBe(alice.did);
       expect(w.stateRows()).toBe(1);
@@ -183,14 +182,16 @@ describe('the confidential OAuth client', () => {
       await svc.callback(params, { bindingHash: b.hash });
       const tokenSuccesses = () =>
         w.as.calls.entries.filter((c) => c.path === '/oauth/token' && c.status === 200).length;
-      const tokenCalls = tokenSuccesses();
+      const tokenRequests = () => w.as.calls.entries.filter((c) => c.path === '/oauth/token').length;
+      const redeemed = tokenSuccesses();
+      const requestsBeforeReplay = tokenRequests();
       const rows = w.sessionRows();
       const replay = await flowError(svc.callback(params, { bindingHash: b.hash }));
       // The v1.2 contract: a replayed state is 403 oauth_binding_mismatch (the finer reason is for logs).
       expect(replay.code).toBe('oauth_binding_mismatch');
       expect(replay.status).toBe(403);
       expect(replay.reason).toBe('state_unknown');
-      expect(tokenSuccesses()).toBe(tokenCalls);
+      expect(tokenRequests()).toBe(requestsBeforeReplay);
       expect(w.sessionRows()).toEqual(rows);
 
       // A valid callback 1 ms before the state expiry redeems its code exactly once.
@@ -201,17 +202,18 @@ describe('the confidential OAuth client', () => {
       const nearExpiry = await svc.callback(almostParams, { bindingHash: b2.hash });
       expect(nearExpiry.did).toBe(bob.did);
       expect(w.stateRows()).toBe(0);
-      expect(tokenSuccesses()).toBe(tokenCalls + 1);
+      expect(tokenSuccesses()).toBe(redeemed + 1);
+      const requestsBeforeLateReplay = tokenRequests();
       const lateReplay = await flowError(svc.callback(almostParams, { bindingHash: b2.hash }));
       expect(lateReplay.code).toBe('oauth_binding_mismatch');
-      expect(tokenSuccesses()).toBe(tokenCalls + 1);
+      expect(tokenRequests()).toBe(requestsBeforeLateReplay);
       expect(w.sessionRows().map((r) => r.did)).toEqual([alice.did, bob.did]);
 
       // Exactly 600 s old is expired and deleted; nothing reaches the token endpoint.
       const b3 = w.binding();
       const exact = await svc.authorize(carol.handle, { bindingHash: b3.hash });
       const exactParams = await w.browse(exact.url);
-      const tokenCallsBeforeExpiry = w.as.calls.entries.filter((c) => c.path === '/oauth/token').length;
+      const requestsBeforeExpiry = tokenRequests();
       w.advance(600_000);
       const expired = await flowError(svc.callback(exactParams, { bindingHash: b3.hash }));
       expect(expired.code).toBe('oauth_binding_mismatch');
@@ -219,7 +221,7 @@ describe('the confidential OAuth client', () => {
       expect(expired.reason).toBe('state_expired');
       expect(expired.message).toBe('expired state');
       expect(w.stateRows()).toBe(0);
-      expect(w.as.calls.entries.filter((c) => c.path === '/oauth/token')).toHaveLength(tokenCallsBeforeExpiry);
+      expect(tokenRequests()).toBe(requestsBeforeExpiry);
       expect(w.sessionRows().map((r) => r.did)).toEqual([alice.did, bob.did]);
     });
   });

@@ -12,8 +12,11 @@ export interface ResolvedIdentity {
 }
 
 export interface IdentityResolver {
-  /** `fresh: true` bypasses every cache (key rotation retry, identity sweep). */
-  resolveDid(did: string, o?: { fresh?: boolean }): Promise<ResolvedIdentity>;
+  /**
+   * `fresh: true` bypasses every cache (key rotation retry, identity sweep, sign-in). `resolvedFrom` is a handle the
+   * caller has just resolved to `did`: if the document claims it, it is verified without a second lookup.
+   */
+  resolveDid(did: string, o?: { fresh?: boolean; resolvedFrom?: string }): Promise<ResolvedIdentity>;
   /** Handle to DID via DoH TXT or /.well-known/atproto-did; throws when unresolved. */
   resolveHandle(handle: string): Promise<string>;
 }
