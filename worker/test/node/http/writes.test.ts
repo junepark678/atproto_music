@@ -422,6 +422,7 @@ describe('POST /api/v1/scrobbles', () => {
     }
     const notJson = await w.send('POST', '/api/v1/scrobbles', { as: alice, key: 'k-json', raw: '{"artist":' });
     expect([notJson.status, errorCode(notJson)]).toEqual([400, 'invalid_json']);
+    await w.drain();
     expect(w.count('operations')).toBe(0);
     expect(w.count('listen_keys')).toBe(0);
     expect(w.kit.pds.Alice.count()).toBe(0);
