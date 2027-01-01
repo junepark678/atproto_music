@@ -32,6 +32,11 @@ describe('CI runtime prerequisites', () => {
   }
 });
 
+it('runs for pull requests and master pushes, and never cancels the master run that a deploy waits for', () => {
+  expect(workflow).toMatch(/^ {2}push:\n {4}branches: \[master\]\n {2}pull_request:\n/m);
+  expect(workflow).toContain("group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}");
+});
+
 it('TypeScript and candidate gates pin Python 3.13 for streaming archive checks', () => {
   const ts = job('ts');
   const candidate = readFileSync(
