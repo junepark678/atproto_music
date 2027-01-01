@@ -47,8 +47,10 @@
 import { SESSION_DID_HEADER } from '@atmusic/core/api-types';
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
 import { sessionDidOf } from '../bff/guard';
+import type { WebSession, WebSessions } from '../bff/sessions';
 import type { Logger } from '../do/contracts';
-import { errorResponse } from '../http/error';
+import { errorResponse, rateLimitedResponse } from '../http/error';
+import { FixedWindowSet } from '../http/limits';
 import { newRequestId } from '../http/request-id';
 import {
   type AssetFetcher,
@@ -63,6 +65,7 @@ import {
   withRequestId,
 } from '../http/routes';
 import type { RequestCtx, RouteDef } from '../http/types';
+import { rateKeyOf } from './client-ip';
 import type { StaticAssets } from './static-assets';
 
 /** Prefixes the route table always answers (ADR 0005 §3.7). */
@@ -105,6 +108,12 @@ export interface DispatcherOptions {
   random?: Random;
   /** A monotonic millisecond clock for the logged duration; performance.now by default. */
   now?: () => number;
+  /** Wall clock shared with the composed application, for fixed rate windows. */
+  rateNow?: () => number;
+  /** Read-only session lookup used to distinguish signed-in reads and mutations. */
+  lookupSession?: Pick<WebSessions, 'lookupCookieHeader'>['lookupCookieHeader'];
+  /** Validates a mutation session and CSRF/Origin without renewing it. */
+  checkMutationSession?: (request: Request, requestId: string) => WebSession | null;
 }
 
 export type Dispatcher = (request: Request, info: DispatchInfo) => Promise<Response>;
@@ -118,6 +127,22 @@ export function isRouterPath(pathname: string): boolean {
 export function isRootHandshake(method: string, url: URL): boolean {
   return (method === 'GET' || method === 'HEAD') && url.pathname === '/' && url.searchParams.get('hs') === 'true';
 }
+
+const ANONYMOUS_READ_PATTERNS = new Set([
+  '/api/v1/meta',
+  '/api/v1/resolve',
+  '/api/v1/scrobbles/{id}',
+  '/api/v1/users/{did}/scrobbles',
+  '/api/v1/feed',
+  '/api/v1/users/{did}/profile',
+  '/api/v1/users/{did}/stats',
+  '/api/v1/users/{did}/following',
+  '/api/v1/users/{did}/followers',
+  '/api/v1/users/{did}/export',
+  '/api/v1/records/status',
+  '/api/v1/users/{did}/now-playing',
+  '/api/v1/cover-art/{releaseMbid}',
+]);
 
 function isInternalPath(pathname: string): boolean {
   return pathname === '/internal' || pathname.startsWith('/internal/');
@@ -150,6 +175,9 @@ export function createDispatcher(options: DispatcherOptions): Dispatcher {
   const table = 'match' in options.routes ? options.routes : createRouteTable(options.routes);
   const random = options.random ?? cryptoRandom;
   const now = options.now ?? (() => performance.now());
+  const rateNow = options.rateNow ?? Date.now;
+  const mutationRates = new FixedWindowSet(60, 60_000, rateNow);
+  const publicReadRates = new FixedWindowSet(120, 60_000, rateNow);
   const { log, assets } = options;
   const fetcher = fetcherOf(assets);
 
@@ -211,12 +239,36 @@ export function createDispatcher(options: DispatcherOptions): Dispatcher {
     }
 
     const handlerRequest = head ? asGet(request) : request;
+    const path = url.pathname;
+    const isApiV1 = path.startsWith('/api/v1/');
+    const isPublicRead =
+      isApiV1 && (method === 'GET' || method === 'HEAD') && ANONYMOUS_READ_PATTERNS.has(match.route.pattern);
+    const isApplicationMutation =
+      isApiV1 &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(method) &&
+      path !== '/api/v1/notify' &&
+      path !== '/api/v1/auth/start';
     let response: Response;
     try {
       const ctx = options.context(handlerRequest, info, requestId);
-      response = await invokeRoute(match.route, match.params, handlerRequest, ctx, log);
+      const session = isPublicRead
+        ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
+        : isApplicationMutation
+          ? options.checkMutationSession === undefined
+            ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
+            : options.checkMutationSession(handlerRequest, requestId)
+          : null;
+      const decision =
+        isPublicRead && session === null
+          ? publicReadRates.take(rateKeyOf(ctx.clientIp))
+          : isApplicationMutation && session !== null
+            ? mutationRates.take(session.did)
+            : undefined;
+      response =
+        decision?.allowed === false
+          ? rateLimitedResponse(requestId, decision.retryAfterSeconds ?? 1)
+          : await invokeRoute(match.route, match.params, handlerRequest, ctx, log);
     } catch (error) {
-      // The context builder failed: nothing ran, nothing is revealed.
       log.log('error', 'request.failed', {
         requestId,
         method,

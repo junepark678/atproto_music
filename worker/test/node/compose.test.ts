@@ -63,6 +63,64 @@ function notFoundBody(requestId: string | null) {
 }
 
 describe('compose', () => {
+  it('composed admission caps a client at 128 pending writes and admits writes after responses finish', async () => {
+    let active = 0;
+    let gate: { promise: Promise<void>; release: () => void };
+    const makeGate = () => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    };
+    gate = makeGate();
+    const app = await startApp({
+      routes: [
+        {
+          method: 'POST',
+          pattern: '/api/v1/test/admission',
+          handler: async () => {
+            const waiting = gate;
+            active++;
+            await waiting.promise;
+            active--;
+            return Response.json({ accepted: true });
+          },
+        },
+      ],
+    });
+    let pending: Promise<Response>[] = [];
+    try {
+      pending = Array.from({ length: 128 }, () => app.fetch('/api/v1/test/admission', { method: 'POST', body: '{}' }));
+      await expect.poll(() => active).toBe(128);
+      const refused = app.fetch('/api/v1/test/admission', { method: 'POST', body: '{}' });
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const denied = await Promise.race([
+        refused,
+        new Promise<null>((resolve) => {
+          timeout = setTimeout(() => resolve(null), 1_000);
+        }),
+      ]);
+      if (timeout !== undefined) clearTimeout(timeout);
+      expect(denied?.status).toBe(503);
+      gate.release();
+      const firstWave = await Promise.all(pending);
+      expect(firstWave.every((answer) => answer.status === 200)).toBe(true);
+      expect(active).toBe(0);
+
+      gate = makeGate();
+      pending = Array.from({ length: 128 }, () => app.fetch('/api/v1/test/admission', { method: 'POST', body: '{}' }));
+      await expect.poll(() => active).toBe(128);
+      gate.release();
+      const secondWave = await Promise.all(pending);
+      expect(secondWave.every((answer) => answer.status === 200)).toBe(true);
+      expect(active).toBe(0);
+    } finally {
+      gate.release();
+      await Promise.allSettled(pending);
+    }
+  });
+
   it('on 127.0.0.1:0 with the fixture transport: /health/live 200, /health/ready 200, /api/v1/meta, an SPA route serves index.html, /internal/admin/status is 404', async () => {
     const transport = routerTransport({});
     const clock = fixedClock();

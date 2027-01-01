@@ -30,6 +30,8 @@ export const LB_RATE_LIMITED_MESSAGE =
 
 /** Publication gate closed (§8.3): ListenBrainz's queue-unavailable text. */
 export const LB_UNAVAILABLE_MESSAGE = 'Cannot submit listens to queue, please try again later.';
+/** The 500 text (no ListenBrainz original applies). */
+export const LB_INTERNAL_ERROR_MESSAGE = 'An internal server error occurred.';
 
 /** Sets the CORS set on `headers` and returns it. */
 export function applyLbCors(headers: Headers): Headers {
