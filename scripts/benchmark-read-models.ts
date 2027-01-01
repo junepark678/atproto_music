@@ -6,8 +6,9 @@
 //   npx tsx scripts/benchmark-read-models.ts [--paced] [--require-visible-profile] [--out <report.json>] [--no-docs]
 //   npx tsx scripts/benchmark-read-models.ts --render <report.json>
 //
-// 1. Runs `vitest run --config vitest.bench.config.ts` in worker/: the suite
-//    worker/test/bench/read-models.bench.test.ts seeds node:sqlite through the
+// 1. Runs `vitest run test/bench/read-models.bench.test.ts --config
+//    vitest.bench.config.ts` in worker/, without the project's other suites:
+//    they would share the process limits and the CPUs. The suite seeds node:sqlite through the
 //    production verify + apply path, measures synchronous module time (p50 and
 //    p95 of repeated calls), the query plan of every page and statistics
 //    statement, and HTTP latency through the production Node composition,
@@ -1253,6 +1254,7 @@ export function main(argv: readonly string[]): number {
     [
       'vitest',
       'run',
+      'test/bench/read-models.bench.test.ts',
       '--config',
       'vitest.bench.config.ts',
       '--reporter=default',
