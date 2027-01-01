@@ -1,5 +1,6 @@
 import { type Did, type Handle, SESSION_DID_HEADER } from '@atmusic/core/api-types';
 import { computed, type ReadonlySignal, signal } from '@preact/signals';
+import { refused } from '../api/refused';
 import { type Deferred, deferred } from '../deferred';
 
 export interface Session {
@@ -241,7 +242,7 @@ export class SessionClient {
       },
       ending.did,
     );
-    if (!response.ok && response.status !== 401) throw new Error(`Sign out failed (${response.status})`);
+    if (!response.ok && response.status !== 401) throw await refused('Sign out failed', response);
     // A replacement session keeps its own state until the read below settles.
     if (this.#current === null || this.#current.csrfToken === ending.csrfToken)
       this.#publish(null, false, 'signed_out');

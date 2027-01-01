@@ -290,6 +290,11 @@ it('maps 422 envelope to ApiError with fields', async () => {
   expect(rateError).toBeInstanceOf(ApiError);
   expect([rateError.status, rateError.code, rateError.retryAfterSeconds]).toEqual([429, 'rate_limited', 7]);
   expect(rateError.fields).toBeUndefined();
+  // A proxy refuses without an envelope, but its Retry-After counts too.
+  const proxied = fakeServer(() => new Response('<p>busy</p>', { status: 503, headers: { 'retry-after': '7' } }));
+  const proxyError = (await rejection(proxied.client.feed())) as ApiDecodeError;
+  expect(proxyError).toBeInstanceOf(ApiDecodeError);
+  expect([proxyError.status, proxyError.retryAfterSeconds]).toEqual([503, 7]);
   const badCursor = fakeServer(() => json(400, example('error-400')));
   const cursorError = (await rejection(badCursor.client.feed({ cursor: 'tampered' }))) as ApiError;
   expect([cursorError.status, cursorError.code, cursorError.fields]).toEqual([400, 'bad_request', undefined]);
