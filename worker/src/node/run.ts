@@ -9,6 +9,7 @@
 //   --version       print the git sha recorded at build time and exit 0
 //   --check-config  validate the environment, config, secrets and the static
 //                   files, then exit 0 (78 on any error); touches no database
+//   --migrate-only  validate, lock, back up if needed, migrate and exit
 //   --init          allow creating ATMUSIC_DB when it does not exist (once,
 //                   from scripts/install-local.sh); the server then starts
 //
@@ -185,14 +186,16 @@ export interface RunOptions {
 interface Args {
   version: boolean;
   checkConfig: boolean;
+  migrateOnly: boolean;
   init: boolean;
 }
 
 function parseArgs(args: readonly string[]): Args | { unknown: string } {
-  const out: Args = { version: false, checkConfig: false, init: false };
+  const out: Args = { version: false, checkConfig: false, migrateOnly: false, init: false };
   for (const arg of args) {
     if (arg === '--version') out.version = true;
     else if (arg === '--check-config') out.checkConfig = true;
+    else if (arg === '--migrate-only') out.migrateOnly = true;
     else if (arg === '--init') out.init = true;
     else return { unknown: arg };
   }
@@ -347,6 +350,55 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
   }
   const openDb = db;
   cleanups.push(() => openDb.close());
+
+  if (args.migrateOnly) {
+    const schema = readSchemaState(db);
+    if (schema.status === 'too_new') {
+      return fail(EXIT_FAILURE, 'run.migration_incompatible', 'the database schema is incompatible with this release', {
+        version: schema.version,
+      });
+    }
+    if (schema.status === 'pending') {
+      const backups = createBackups({
+        db,
+        dir: config.backupDir,
+        clock,
+        log,
+        minFreeBytes: config.minFreeBytes,
+        statfs,
+      });
+      try {
+        let preMigration: Awaited<ReturnType<typeof backups.run>> | null = null;
+        if (schema.version > 0) {
+          preMigration = await backups.run('pre_migration', { record: false });
+          if (preMigration.status !== 'ok') {
+            if (preMigration.error === 'low_disk') {
+              await cleanup();
+              return configFailure([
+                {
+                  field: 'ATMUSIC_MIN_FREE_BYTES',
+                  message: 'the pre-migration backup needs the database size plus this floor free; not migrating',
+                },
+              ]);
+            }
+            return fail(EXIT_FAILURE, 'run.pre_migration_backup_failed', 'the pre-migration backup failed', {
+              error: preMigration.error,
+            });
+          }
+        }
+        const result = migrate(db);
+        if (result.status === 'too_new') throw new Error('incompatible schema');
+        log.log('info', 'run.migrated', { from: schema.version, status: result.status, version: result.version });
+        if (preMigration !== null) backups.record(preMigration);
+      } catch (error) {
+        return fail(EXIT_FAILURE, 'run.migration_failed', `the migration failed (${errorName(error)})`, {
+          error: errorName(error),
+        });
+      }
+    }
+    await cleanup();
+    return finish(EXIT_OK);
+  }
 
   // 3. The admin socket.
   let adminSocket: AdminSocket;

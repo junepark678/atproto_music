@@ -66,6 +66,16 @@ curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
 
 `npm ci` never runs inside the sandboxed unit. A migration, if any, runs at the next start, after a pre-migration backup, while systemd extends the start timeout (`TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC`).
 
+To rehearse or apply a migration while the service is stopped, use the release's `main.mjs --migrate-only` with the same validated environment and secrets as the service. Stop both units first so socket activation cannot accept connections:
+
+```sh
+systemctl --user stop atmusic.socket atmusic.service
+cd ~/.local/lib/atmusic/current
+node worker/dist/node/main.mjs --migrate-only
+```
+
+The command validates configuration and secrets, takes the exclusive database lock, makes the normal pre-migration backup when the database has an older schema, applies pending migrations, closes the database and exits. It does not bind either socket, start background work or notify systemd readiness. A missing database is refused; include `--init` only for an intentional first database creation. Exit 0 means migration completed or was already current; 78 means configuration or backup-space refusal, 75 means another process holds the database, and 1 means another database or migration failure. After a successful migration, start the service through the usual approved procedure.
+
 **Conditional rollback (never a routine restore):** a link switch and restart are appropriate only when the exact prior release is retained and independently verified, compatibility of the specific migrated database/schema with that release has been demonstrated, the operator approves, and the restart is followed by the approved health checks. General additive-migration policy does not prove that every previous release can run against every later schema. Only after those checks, create a private temporary directory under `~/.local/lib/atmusic` (for example, `rollback_dir=$(mktemp -d "$HOME/.local/lib/atmusic/.rollback.XXXXXXXX")`), place a relative symlink `releases/<old sha>` at `$rollback_dir/current`, then run `mv -Tf "$rollback_dir/current" "$HOME/.local/lib/atmusic/current"` and remove the now-empty `$rollback_dir`. Follow with `systemctl --user restart atmusic` and health verification. Do not reuse a fixed `current.tmp` pathname. If release identity, schema compatibility, target ownership, or recovery is uncertain, stop and use an owner-approved recovery decision; restoring a backup as routine code rollback could bring back revoked credentials, reuse rotated refresh tokens, or lose acknowledged scrobbles ([backup.md](../backup.md#restore-is-disaster-recovery-only)).
 
 Old releases can be removed with `git -C <checkout> worktree remove ~/.local/lib/atmusic/releases/<sha>` once you no longer want to roll back to them.

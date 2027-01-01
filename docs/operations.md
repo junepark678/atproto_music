@@ -57,10 +57,10 @@ The `counters` table (shown by `status`) holds the monotonic operational counts 
 
 | Exit | Meaning | systemd |
 |---|---|---|
-| 0 | stopped by SIGTERM after the drain (≤ 25 s; `TimeoutStopSec=30s`) | — |
+| 0 | stopped by SIGTERM after the drain (≤ 25 s; `TimeoutStopSec=30s`), or `main.mjs --migrate-only` completed (or found no pending migration) | — |
 | 78 | configuration: a missing or invalid variable, a forbidden runtime variable (`NODE_OPTIONS`, a proxy, `SSL_CERT_*`), unreadable secrets, a missing database without `--init`, or a pre-migration backup refused for lack of space (`ATMUSIC_MIN_FREE_BYTES`). The message names the variable. | never restarted (`RestartPreventExitStatus=78 75`) |
-| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses | never restarted |
-| 1 | anything else | `Restart=on-failure`, 2 s growing to 2 min, at most 10 starts in 10 min |
+| 75 | another process holds the database (`locking_mode=EXCLUSIVE`, the single-writer lock), whatever admin socket it uses; also applies to `--migrate-only` | never restarted |
+| 1 | anything else, including a failed or incompatible `--migrate-only` migration | `Restart=on-failure`, 2 s growing to 2 min, at most 10 starts in 10 min |
 
 After fixing a 78 or 75: `systemctl --user reset-failed atmusic && systemctl --user start atmusic`.
 

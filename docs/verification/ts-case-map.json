@@ -207,12 +207,11 @@
     },
     {
       "case": "M1.4.1/migrate_only",
-      "target": "worker/test/node/run.test.ts › migrations finish before listen: the port accepts no connection until the database is migrated",
+      "target": "scripts/test/build-server.test.ts › M1.4.1/migrate_only migrates and reruns offline, refuses unsafe databases, and never binds",
       "also": [
-        "worker/test/storage/migrate.test.ts › re-running migrate is a no-op",
-        "worker/test/storage/migrate.test.ts › fresh DO applies migration 1 and seeds indexing_status/backfill_generation/ingest_checkpoint"
+        "scripts/test/build-server.test.ts › migrate_only exits 75 while a separate process holds the database lock"
       ],
-      "note": "The Node host proves startup migrations finish before listener bind and refuses admission until ready. It has no standalone --migrate-only command; this is a proposed architecture replacement, not evidence that the original CLI case is already satisfied or retired."
+      "note": "Real main.mjs processes prove the schema is current, a second run leaves the ledger unchanged, matching LISTEN_PID/LISTEN_FDS metadata does not lead to a listener, the TCP and unix endpoints refuse connections, missing databases are not created without --init, lock contention exits 75, invalid config exits 78, and a failed migration leaves existing data readable."
     },
     {
       "case": "M1.4.1/invalid_config",
