@@ -15,6 +15,7 @@ import {
   ENV,
   expect,
   field,
+  GateFailure,
   httpJson,
   IDENTITY_REQS,
   JETSTREAM_REQ,
@@ -486,6 +487,9 @@ function timestampMs(value: string, uri: string): number {
   return parsed;
 }
 
+/** The record never reached the index before the deadline, as opposed to any other failure while waiting. */
+class NotIndexedError extends GateFailure {}
+
 async function awaitIndexed(
   page: Page,
   written: Written,
@@ -493,19 +497,22 @@ async function awaitIndexed(
   timeoutMs: number,
   deps: IngestDependencies,
   expectedRecord?: object,
-  onIndexedObserved?: () => void,
 ) {
   const deadline = performance.now() + timeoutMs;
   const done = await pollUntil(
     async () => {
-      const remaining = remainingMs(deadline);
-      const status = await recordStatus(page, written.uri, Math.min(30_000, remaining));
-      return field<string>(status, 'state') === 'indexed' ? status : null;
+      try {
+        const status = await recordStatus(page, written.uri, Math.min(30_000, remainingMs(deadline)));
+        return field<string>(status, 'state') === 'indexed' ? status : null;
+      } catch (error) {
+        // The last poll can be cut off by the deadline itself. Any earlier error is a real failure.
+        if (performance.now() >= deadline) return null;
+        throw error;
+      }
     },
     { timeoutMs, intervalMs: 1_000 },
   );
-  expect(done !== null, `${written.uri} was not indexed within ${timeoutMs / 1000} s after its operation succeeded`);
-  onIndexedObserved?.();
+  if (done === null) throw new NotIndexedError(`${written.uri} was not indexed within ${timeoutMs / 1000} s`);
   const indexedObservedAt = deps.now().getTime();
   const parsed = parseRecordUri(written.uri);
   expect(parsed !== null, `malformed record URI ${written.uri}`);
@@ -655,7 +662,6 @@ export async function runNodeIngest(
   let page: Page | null = null;
   let appSession: BrowserSession | null = null;
   let pdsSession: PdsSession | null = null;
-  let pdsBIndexedObserved = false;
   let phase = 'PDS identity checks';
   try {
     pds.push(await deps.pdsInfo(endpointA, context.get(ENV.pdsAImplementation), phaseBudgetMs()));
@@ -813,9 +819,6 @@ export async function runNodeIngest(
       phaseBudgetMs(),
       deps,
       intendedRecord,
-      () => {
-        pdsBIndexedObserved = true;
-      },
     );
     results.externalPublish = externalIndexed;
     externalRecord.presentRev = String(externalIndexed.verifiedRev);
@@ -865,16 +868,16 @@ export async function runNodeIngest(
     results.deleteReconcile = deleteReconcile;
     results.indexingLag =
       'local publish lag uses succeeded operation.updatedAt; external PDS publish uses the createRecord answer timestamp. Both are approximate wall-clock intervals to first indexed status observation, including poll delay and clock skew.';
-  } catch {
+  } catch (error) {
     // Playwright errors can contain OAuth callback URLs with code/state/request_uri.
     // Keep evidence limited to a safe phase label, never raw browser text.
     context.fail(`Node ingest failed during ${phase}`);
-    if (phase === 'PDS B scrobble indexing' && !pdsBIndexedObserved) {
+    if (phase === 'PDS B scrobble indexing' && error instanceof NotIndexedError) {
       results.coverageFailure = {
         outcome: 'indexing_unavailable',
         did: didB,
         reason: 'not_indexed_before_deadline',
-        appCreateCallsForDid: 0,
+        appCreateCallsForDid: records.filter((record) => record.via === 'app' && record.did === didB).length,
       };
     }
   } finally {

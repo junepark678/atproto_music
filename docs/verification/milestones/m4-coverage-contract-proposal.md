@@ -1,4 +1,4 @@
-# M4 #83 coverage-failure contract proposal — review only
+# M4 #83 coverage-failure contract
 
 **Decision:** The harness carries the coverage failure requirement. `current` means reconciled to the last observed signed state.
 

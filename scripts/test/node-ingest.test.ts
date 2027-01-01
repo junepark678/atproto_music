@@ -349,6 +349,7 @@ function mockDependencies(
     mismatchIdentity?: boolean;
     stallStatus?: boolean;
     neverIndexPdsB?: boolean;
+    failPdsBStatus?: boolean;
     malformedAppAck?: boolean;
     wrongProofRecord?: boolean;
     appProofMismatch?: boolean;
@@ -444,6 +445,7 @@ function mockDependencies(
         if (path.includes('/records/status?')) {
           if (options.stallStatus) return new Promise<never>(() => {});
           const uri = new URL(path, goodEnv[NODE_ENV.origin]).searchParams.get('uri')!;
+          if (options.failPdsBStatus && uri === externalUri) return { status: 500, json: null };
           return {
             status: 200,
             json: {
@@ -615,6 +617,16 @@ test('coverage claim with an unindexed independent write fails with named eviden
   expect(browserCalls.launched).toBe(1);
   expect(deletePosts()).toMatchObject({ appDeletePosts: 1, pdsDeletePosts: 1 });
   expect(evidence.cleanup).toContain(`${externalSubject?.uri} deleted and reconciled absent (pdsB)`);
+});
+
+test('an app error while waiting for the independent write is not reported as missing coverage', async () => {
+  const { deps } = mockDependencies({ failPdsBStatus: true });
+  const capture = ioCapture();
+  const ingestSpec = { ...spec, run: (context: NodeGateContext) => runNodeIngest(context, deps) };
+  expect(await runNodeGate(ingestSpec, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' }, capture.io)).toBe(1);
+  const evidence = JSON.parse(capture.output().stdout) as { failures: string[]; results: Record<string, unknown> };
+  expect(evidence.failures).toContain('Node ingest failed during PDS B scrobble indexing');
+  expect(evidence.results.coverageFailure).toBeUndefined();
 });
 
 test.each([undefined, '', '60'])(
