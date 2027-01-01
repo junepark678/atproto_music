@@ -647,7 +647,8 @@ describe('the confidential OAuth client', () => {
       expect(w.sessionRows()).toEqual([]);
       // The tokens issued for the wrong subject were revoked.
       expect(w.as.sessions(bob.did)[0]?.revoked?.source).toBe('endpoint');
-      expect(revokedSubs(w)).toEqual([bob.did]);
+      // (The library revokes them twice: when the store refuses the session, and when the callback fails.)
+      expect(new Set(revokedSubs(w))).toEqual(new Set([bob.did]));
     });
   });
 

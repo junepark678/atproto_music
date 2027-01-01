@@ -38,8 +38,9 @@
 //
 // Deleting a session row is journaled (`oauth_session`, the revocation journal
 // of N1-08) in the same transaction, except while that connection's callback
-// replaces its previous session; a callback from an ended connection cannot
-// quiet a later connection's session loss.
+// replaces its previous session (if nothing replaced it, the end of the
+// callback journals it); a callback from an ended connection cannot quiet a
+// later connection's session loss.
 //
 // **Conditional deletion (review round 1 of N2-03).** The library's own
 // `revoke(sub)` deletes whatever session the DID has once its upstream request
@@ -73,12 +74,28 @@ export interface Connection {
   flows: number;
   callbacks: number;
   signOutPending: boolean;
+  /** The session was deleted while a callback ran; the last callback to end says so if nothing replaced it. */
+  lost?: { cause: unknown };
 }
 export const oauthConnectionFlow = new AsyncLocalStorage<Connection>();
+
+/** Work that belongs to a connection may touch only its account, and nothing once the connection has ended. */
+export function outsideConnection(did: string): boolean {
+  const connection = oauthConnectionFlow.getStore();
+  return connection !== undefined && (connection.ended || connection.did !== did);
+}
+
 export class EndedOAuthFlowError extends Error {
   constructor() {
     super('OAuth flow ended by disconnect');
     this.name = 'EndedOAuthFlowError';
+  }
+}
+/** A sign-in returned a session for another account than the one it was started for. */
+export class OtherAccountError extends Error {
+  constructor(readonly did: string) {
+    super('the session is for another DID than the one sign-in started for');
+    this.name = 'OtherAccountError';
   }
 }
 
@@ -368,7 +385,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
 
   /** Remove an idle entry once its last flow has left and it has no grant. */
   finish(connection: Connection): void {
-    if (connection.flows === 0 && !connection.ended && !this.has(connection.did)) this.end(connection);
+    if (connection.flows === 0 && !connection.ended && !this.stored(connection.did)) this.end(connection);
   }
 
   hasConnection(did: string): boolean {
@@ -448,6 +465,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
   set(did: string, session: NodeSavedSession): void {
     const connection = oauthConnectionFlow.getStore();
     if (connection?.ended) throw new EndedOAuthFlowError();
+    if (outsideConnection(did)) throw new OtherAccountError(did);
     this.bump(did);
     const atMs = this.deps.clock.nowMs();
     this.flush();
@@ -497,7 +515,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
   }
 
   get(did: string): NodeSavedSession | undefined {
-    if (oauthConnectionFlow.getStore()?.ended) return undefined;
+    if (outsideConnection(did)) return undefined;
     this.flush();
     const held = this.held.get(did);
     if (held !== undefined) return held.session;
@@ -525,8 +543,8 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
 
   /** Delete the session (held and stored); callback replacement is handled by its connection hook. */
   del(did: string): void {
-    const connection = oauthConnectionFlow.getStore();
-    if (connection?.ended) return;
+    if (outsideConnection(did)) return;
+    const replacing = (oauthConnectionFlow.getStore()?.callbacks ?? 0) > 0;
     this.bump(did);
     this.held.delete(did);
     this.deps.db.tx(() => {
@@ -534,7 +552,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
         'DELETE FROM oauth_sessions WHERE did = ? RETURNING 1 AS one',
         did,
       ).length;
-      if (deleted > 0 && !(connection?.did === did && connection.callbacks > 0)) {
+      if (deleted > 0 && !replacing) {
         this.deps.revocations.record({ kind: 'oauth_session', did });
       }
     });
@@ -542,13 +560,16 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
 
   /** Whether the DID has a session, held or stored. */
   has(did: string): boolean {
-    if (oauthConnectionFlow.getStore()?.ended) return false;
+    return !outsideConnection(did) && this.stored(did);
+  }
+
+  private stored(did: string): boolean {
     return this.held.has(did) || this.storedCiphertext(did) !== null;
   }
 
   /** The DID's current session and the version it is at (see the header). Never throws for a storage read of a held session. */
   snapshot(did: string): OAuthSessionSnapshot {
-    if (oauthConnectionFlow.getStore()?.ended) {
+    if (outsideConnection(did)) {
       return {
         did,
         session: undefined,
@@ -578,7 +599,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
    */
   delIfUnchanged(snap: OAuthSessionSnapshot): ConditionalDeleteOutcome {
     const { did } = snap;
-    if (oauthConnectionFlow.getStore()?.ended) return 'superseded';
+    if (outsideConnection(did)) return 'superseded';
     this.flush();
     if ((this.versions.get(did) ?? 0) !== snap.version) return 'superseded';
     const held = this.held.get(did);

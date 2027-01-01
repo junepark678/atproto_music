@@ -155,9 +155,12 @@ export function requireSession(
   return { ok: true, session };
 }
 
-/** `response` with the session's renewal Set-Cookie appended, when it was renewed. */
+/**
+ * `response` with the session's renewal Set-Cookie appended, when it was renewed. Not on a 401: the
+ * session ended while the request ran, and its old cookie could replace the one of a newer sign-in.
+ */
 export function withSessionCookie(response: Response, session: Pick<WebSession, 'renewCookie'>): Response {
-  if (session.renewCookie === null) return response;
+  if (session.renewCookie === null || response.status === 401) return response;
   const headers = new Headers(response.headers);
   headers.append('set-cookie', session.renewCookie);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });

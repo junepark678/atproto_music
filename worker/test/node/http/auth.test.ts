@@ -37,7 +37,7 @@ import { MemoryRevocations } from '../../../src/app/revocations';
 import { buildClientMetadata } from '../../../src/bff/client-metadata';
 import { EndedOAuthFlowError } from '../../../src/bff/oauth-stores';
 import type { SignInPolicy } from '../../../src/bff/reconcile';
-import { createWebSessions, type WebSessions } from '../../../src/bff/sessions';
+import { createWebSessions, SESSION_RENEW_AFTER_MS, type WebSessions } from '../../../src/bff/sessions';
 import { createAppPassword, revokeAppPassword } from '../../../src/credentials/app-passwords';
 import { createLastfmApp } from '../../../src/credentials/lastfm-apps';
 import { createAuthorizedToken, createSession } from '../../../src/credentials/lastfm-auth';
@@ -2071,6 +2071,133 @@ describe('the auth routes', () => {
     ).toEqual(['account_disconnect', 'oauth_session', 'web_session']);
   });
 
+  /** Disconnects the account `cookie` belongs to and waits for the background revocation. */
+  const disconnect = async (w: World, cookie: string): Promise<void> => {
+    const headers = {
+      cookie: `${SESSION_COOKIE}=${cookie}`,
+      origin: TEST_PUBLIC_ORIGIN,
+      'x-csrf-token': await w.csrf(cookie),
+    };
+    expect((await w.app.fetch('/api/v1/account/connection', { method: 'DELETE', headers })).status).toBe(204);
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
+  };
+  /** Holds the answer of the next successful request to `path`, or answers it with `instead` once released. */
+  const holdAnswer = (w: World, path: string, instead?: () => Response) => {
+    const reached = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    w.state.intercept = (req) => {
+      if (new URL(req.url).pathname !== path) return null;
+      return (instead === undefined ? w.as.fetch(req) : Promise.resolve(instead())).then(async (response) => {
+        if (instead === undefined && !response.ok) return response; // a DPoP nonce challenge
+        w.state.intercept = null;
+        reached.resolve();
+        await held.promise;
+        return response;
+      });
+    };
+    return { reached: reached.promise, release: held.resolve };
+  };
+  const grantOf = (w: World, did: string) => ({
+    status: w.accountStatus(did),
+    stored: w.db.all('SELECT generation, hex(ciphertext) AS ciphertext FROM oauth_sessions WHERE did = ?', did),
+    live: w.as.sessions(did).filter((session) => session.revoked === null).length,
+  });
+
+  it('disconnect_effect: a sign-in that returns another account leaves the connection of that account alone', async () => {
+    const w = await world({ signIn: { signinPolicy: 'allowlist', signinDids: [ALICE, BOB] } });
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    const first = await w.signIn(bob);
+    w.as.nextAuthorize({ sub: BOB });
+    const pending = await w.begin(alice.handle);
+    const callback = await w.browse(pending.authorizeUrl);
+    const token = holdAnswer(w, '/oauth/token');
+    const answer = w.callback(callback, pending.binding);
+    await token.reached;
+    await disconnect(w, first);
+    await w.signIn(bob);
+    const before = grantOf(w, BOB);
+    expect(before).toMatchObject({ status: 'active', stored: [{}], live: 2 });
+    const journal = w.revocations.entries();
+
+    token.release();
+    expect((await answer).status).toBe(403);
+    expect(grantOf(w, BOB)).toEqual({ ...before, live: 1 });
+    expect(w.revocations.entries()).toEqual(journal);
+  });
+
+  it('disconnect_effect: a sign-in that returns a disconnected account cannot give it access back', async () => {
+    const w = await world({ signIn: { signinPolicy: 'allowlist', signinDids: [ALICE, BOB] } });
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    const aliceCookie = await w.signIn(alice);
+    const bobCookie = await w.signIn(bob);
+    w.as.nextAuthorize({ sub: BOB });
+    const pending = await w.begin(alice.handle);
+    const callback = await w.browse(pending.authorizeUrl);
+    const token = holdAnswer(w, '/oauth/token');
+    const answer = w.callback(callback, pending.binding);
+    await token.reached;
+    await disconnect(w, bobCookie);
+    // The provider fails to revoke the unwanted session, and the other account disconnects meanwhile.
+    const revoke = holdAnswer(w, '/oauth/revoke', () => new Response(null, { status: 500 }));
+    token.release();
+    await revoke.reached;
+    await disconnect(w, aliceCookie);
+    revoke.release();
+    expect((await answer).status).toBe(403);
+    expect(grantOf(w, BOB)).toMatchObject({ status: 'signed_out', stored: [] });
+    await expect(w.app.composed.app.auth.oauth.restore(BOB, false)).rejects.toThrow();
+  });
+
+  it('disconnect_effect: a session lost while a callback still checks the identity asks for a new sign-in', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    await w.signIn(alice);
+    const oauth = w.app.composed.app.auth.oauth;
+    const pending = await w.begin(alice.handle);
+    const callback = await w.browse(pending.authorizeUrl);
+    const identity = w.app.composed.core.deps.identity;
+    const resolveDid = identity.resolveDid.bind(identity);
+    const reached = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    let fresh = 0;
+    identity.resolveDid = async (...args) => {
+      // The OAuth library's own lookup passes; the callback's check after it waits.
+      if (args[1]?.fresh === true && ++fresh === 2) {
+        reached.resolve();
+        await held.promise;
+      }
+      return resolveDid(...args);
+    };
+    const answer = w.callbackWith(PAGE_LOAD, callback, pending.binding);
+    await reached.promise;
+    w.as.revokeSession(ALICE);
+    await expect(oauth.restore(ALICE, true)).rejects.toThrow();
+    held.resolve();
+    const r = await answer;
+    expect([r.status, r.headers.get('location')]).toEqual([303, '/signin?error=expired']);
+    expect(grantOf(w, ALICE)).toEqual({ status: 'reauth_required', stored: [], live: 0 });
+    expect(w.revocations.entries().map((entry) => entry.kind)).toEqual(['oauth_session']);
+  });
+
+  it('disconnect_effect: a token check that refreshes late cannot disturb a new connection', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const cookie = await w.signIn(alice);
+    const session = await w.app.composed.app.auth.oauth.restore(ALICE, false);
+    const token = holdAnswer(w, '/oauth/token');
+    const info = session.getTokenInfo(true);
+    await token.reached;
+    await disconnect(w, cookie);
+    await w.signIn(alice);
+    const before = grantOf(w, ALICE);
+    token.release();
+    await expect(info).rejects.toThrow(EndedOAuthFlowError);
+    expect(grantOf(w, ALICE)).toEqual(before);
+    expect(before).toMatchObject({ status: 'active', stored: [{}], live: 1 });
+  });
+
   it('disconnect_effect: an old callback cannot quiet the new connection session-loss journal', async () => {
     const w = await world();
     const alice = await w.addUser(ALICE, 'alice');
@@ -2978,6 +3105,8 @@ describe('the auth routes', () => {
       w.state.intercept = linkInterceptor;
     }
     const csrf = await w.csrf(oldCookie);
+    // The session is due for renewal, so an answer could carry its cookie.
+    w.advance(SESSION_RENEW_AFTER_MS + 1);
     const body = heldBody(route.body);
     const headers: Record<string, string> = {
       cookie: `${SESSION_COOKIE}=${oldCookie}`,
@@ -3019,7 +3148,7 @@ describe('the auth routes', () => {
     const result = await read(await pending);
 
     expect(result.status).toBe(route.logout === true ? 204 : 401);
-    if (route.logout === true) expect(result.cookies).toEqual([CLEAR_SESSION]);
+    expect(result.cookies).toEqual(route.logout === true ? [CLEAR_SESSION] : []);
     expect(databaseSnapshot(w)).toEqual(beforeRows);
     expect(w.revocations.entries()).toEqual(beforeJournal);
     expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(1);

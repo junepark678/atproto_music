@@ -878,6 +878,10 @@
      "worker/test/node/http/auth.test.ts › disconnect_effect: an old held refresh cannot disturb a new grant publishing a scrobble",
      "worker/test/node/http/auth.test.ts › disconnect_effect: an expired old writer held at refresh cannot write after disconnect",
      "worker/test/node/http/auth.test.ts › disconnect_effect: an upstream revocation failure still returns 204 after local deletion",
+     "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns another account leaves the connection of that account alone",
+     "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns a disconnected account cannot give it access back",
+     "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost while a callback still checks the identity asks for a new sign-in",
+     "worker/test/node/http/auth.test.ts › disconnect_effect: a token check that refreshes late cannot disturb a new connection",
      "worker/test/node/http/auth.test.ts › disconnect_effect: a held cookie body for $label is fenced after reconnect",
      "worker/test/node/http/auth.test.ts › signing in again while operations are queued and blocked ends with oauth_status active and the operations sent to the fake PDS, never reauth_required",
      "worker/test/node/http/auth.test.ts › a PLC timeout during the callback binding check answers 502 oauth_upstream, sets no session cookie, and a retried sign-in succeeds without the fake AS having revoked the first new session"

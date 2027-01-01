@@ -1363,6 +1363,10 @@
         "worker/test/node/http/auth.test.ts › disconnect_effect: an old held refresh cannot disturb a new grant publishing a scrobble",
         "worker/test/node/http/auth.test.ts › disconnect_effect: an expired old writer held at refresh cannot write after disconnect",
         "worker/test/node/http/auth.test.ts › disconnect_effect: an upstream revocation failure still returns 204 after local deletion",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns another account leaves the connection of that account alone",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns a disconnected account cannot give it access back",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost while a callback still checks the identity asks for a new sign-in",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a token check that refreshes late cannot disturb a new connection",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a held cookie body for $label is fenced after reconnect",
         "scripts/test/restore.test.ts › disconnect_effect: restore clears pending OAuth states from both readable and accepted-loss copies"
       ],

@@ -45,7 +45,9 @@
 // signal for N3-01's 303 to `/signin?error=denied` or `?error=provider`, not a
 // response body.
 //   - A definite mismatch (another DID, another issuer, or a document our rules
-//     reject) revokes the new session and is 403 `oauth_binding_mismatch`.
+//     reject) revokes the new session and is 403 `oauth_binding_mismatch`. A
+//     session for another DID is not even stored: work that belongs to one
+//     account's connection cannot touch another account's session.
 //   - A resolution error (PLC or DNS timeout, 5xx, TransportError) revokes
 //     nothing: the new session stays stored (the library has already checked
 //     the issuer through our resolver), and the caller sets no cookie and
@@ -58,7 +60,8 @@
 // operations — except while the callback's connection-local callback count is
 // nonzero: `OAuthClient.callback()` always revokes the previous session of the DID
 // before storing the new one (oauth-client.js:196-205), and that deletion only
-// removes the old row. A user who signs in again with queued and blocked
+// removes the old row. If no session is left when the last callback ends, the
+// loss is marked then. A user who signs in again with queued and blocked
 // operations therefore ends `active` with them runnable, never
 // `reauth_required`.
 //
@@ -106,7 +109,9 @@ import {
   type NodeSavedSession,
   OAuthSessionStore,
   OAuthStateStore,
+  OtherAccountError,
   oauthConnectionFlow,
+  outsideConnection,
 } from './oauth-stores';
 
 /**
@@ -468,7 +473,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   }
 
   const onSessionUpdated = (sub: string): void => {
-    if (oauthConnectionFlow.getStore()?.ended) return;
+    if (outsideConnection(sub)) return;
     try {
       const now = clock.nowMs();
       let unblocked = 0;
@@ -514,14 +519,15 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   };
 
   const onSessionDeleted = (sub: string, cause: unknown): void => {
+    if (outsideConnection(sub)) return;
     const connection = oauthConnectionFlow.getStore();
-    if (connection?.ended) return;
-    if (connection?.did === sub && connection.callbacks > 0) {
+    if (connection !== undefined && connection.callbacks > 0) {
+      connection.lost = { cause };
       log.log('info', 'oauth_session_replaced', { did: sub });
       return;
     }
     markSessionLost(sub, cause);
-    if (connection?.did === sub) sessionStore.end(connection);
+    if (connection !== undefined) sessionStore.end(connection);
   };
 
   const markSignedOut = (did: string): void => {
@@ -682,6 +688,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     });
     if (connection.ended) return;
     if (outcome === 'deleted') {
+      delete connection.lost; // journaled by the deletion, marked here
       markSessionLost(did, new Error('binding check'));
     }
   }
@@ -803,6 +810,15 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
           if (connection.ended) {
             throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
           }
+          // The store refused the session, and the library revoked it.
+          const other = findCause(error, (e) => e instanceof OtherAccountError);
+          if (other instanceof OtherAccountError) {
+            log.log('warn', 'oauth_binding_mismatch', { did: other.did, reason: 'subject' });
+            throw new OAuthFlowError('oauth_binding_mismatch', other.message, {
+              cause: error,
+              reason: 'subject_mismatch',
+            });
+          }
           const upstreamError = params.get('error');
           if (upstreamError !== null && error instanceof OAuthCallbackError && error.cause === undefined) {
             throw new OAuthFlowError('oauth_denied', 'the authorization server refused the request', {
@@ -821,18 +837,6 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         const session = result.session;
         const sub = session.did;
 
-        if (sub !== expected.did) {
-          log.log('warn', 'oauth_binding_mismatch', { did: sub, reason: 'subject' });
-          await revokeNewSession(sub, connection);
-          assertLive(connection);
-          throw new OAuthFlowError(
-            'oauth_binding_mismatch',
-            'the session is for another DID than the one sign-in started for',
-            {
-              reason: 'subject_mismatch',
-            },
-          );
-        }
         let identity: ResolvedIdentity;
         try {
           identity = await deps.identity.resolveDid(sub, { fresh: true });
@@ -888,18 +892,26 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         };
       } finally {
         connection.callbacks--;
-        settlePendingSignOut(connection);
+        settleCallbacks(connection);
       }
     });
   }
 
-  /** A callback ended: apply only the sign-out deferred by this connection. */
-  function settlePendingSignOut(connection: Connection): void {
-    if (connection.ended || connection.callbacks > 0 || !connection.signOutPending) return;
+  /** The last callback of a connection ended: if it leaves no session, apply the sign-out or loss it deferred. */
+  function settleCallbacks(connection: Connection): void {
+    if (connection.ended || connection.callbacks > 0) return;
+    const { did, signOutPending, lost } = connection;
     connection.signOutPending = false;
-    if (sessionStore.has(connection.did)) return;
-    markSignedOut(connection.did);
-    log.log('info', 'oauth_revoked', { did: connection.did, deferred: true });
+    delete connection.lost;
+    if (sessionStore.has(did)) return;
+    if (signOutPending) {
+      markSignedOut(did);
+      log.log('info', 'oauth_revoked', { did, deferred: true });
+    } else if (lost !== undefined) {
+      deps.revocations.record({ kind: 'oauth_session', did });
+      markSessionLost(did, lost.cause);
+    } else return;
+    sessionStore.end(connection);
   }
 
   async function revoke(did: string, o: RevokeOptions = {}, connection?: Connection): Promise<RevokeOutcome> {
