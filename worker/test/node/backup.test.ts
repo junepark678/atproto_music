@@ -382,6 +382,47 @@ describe('backups', () => {
     );
   });
 
+  it('a failing startup migration leaves its pre-migration backup readable and the live database present and unchanged', async () => {
+    const f = runFixture();
+    legacyDatabase(f.dbPath);
+    const started = startRun(f.env, [], {
+      runMigration: () => {
+        throw new Error('injected migration failure');
+      },
+    });
+    expect(await started.result).toBe(1);
+    expect(started.log.logs.some((entry) => entry.event === 'run.migration_failed')).toBe(true);
+
+    const backupDir = join(f.dir, 'state', 'backups');
+    const copy = join(backupDir, 'atmusic-20260115T1200Z.pre-migration.db');
+    expect(existsSync(f.dbPath)).toBe(true);
+    expect(readdirSync(backupDir)).toEqual(['atmusic-20260115T1200Z.pre-migration.db']);
+    expect(readCopy<{ v: number }>(copy, 'SELECT max(version) AS v FROM schema_migrations')).toEqual([{ v: 1 }]);
+    expect(readCopy<{ value: number }>(copy, "SELECT value FROM counters WHERE name = 'legacy_marker'")).toEqual([
+      { value: 41 },
+    ]);
+
+    const recovered = openSqliteDb(copy, { busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+    try {
+      expect(migrate(recovered)).toEqual({ status: 'ready', version: MIGRATIONS.at(-1)?.version });
+      expect(readSchemaState(recovered)).toEqual({ status: 'ready', version: MIGRATIONS.at(-1)?.version });
+      expect(recovered.all("SELECT value FROM counters WHERE name = 'legacy_marker'")).toEqual([{ value: 41 }]);
+    } finally {
+      recovered.close();
+    }
+
+    const live = openSqliteDb(f.dbPath, { busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+    try {
+      expect(readSchemaState(live)).toEqual({ status: 'pending', version: 1 });
+      expect(live.all("SELECT value FROM counters WHERE name = 'legacy_marker'")).toEqual([{ value: 41 }]);
+      expect(
+        live.one<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scrobbles'")?.sql,
+      ).not.toContain('album_artist');
+    } finally {
+      live.close();
+    }
+  });
+
   it('while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check', async () => {
     const app = await startApp();
     const db: SqliteDb = app.db;
