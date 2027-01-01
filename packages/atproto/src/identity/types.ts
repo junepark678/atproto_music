@@ -14,6 +14,8 @@ export interface ResolvedIdentity {
 export interface IdentityResolver {
   /** `fresh: true` bypasses every cache (key rotation retry, identity sweep). */
   resolveDid(did: string, o?: { fresh?: boolean }): Promise<ResolvedIdentity>;
+  /** Freshly resolve a DID and preserve transient errors while checking its claimed handle. */
+  resolveDidForHandle?(did: string, handle: string): Promise<ResolvedIdentity>;
   /** Handle to DID via DoH TXT or /.well-known/atproto-did; throws when unresolved. */
   resolveHandle(handle: string): Promise<string>;
 }

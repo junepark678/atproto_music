@@ -432,6 +432,62 @@ describe('the auth routes', () => {
     expect((await w.start({ handle: alice.handle })).status).toBe(200);
   });
 
+  it('auth/start refuses a mismatched or absent DID handle claim before PAR and preserves transient lookup errors', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    w.plc.setHandle(ALICE, bob.handle);
+
+    for (const handle of [alice.handle]) {
+      const refused = await read(await w.start({ handle }));
+      expect(refused.status).toBe(422);
+      expect(contract('POST', '/api/v1/auth/start', refused)).toBe('valid');
+      expect(refused.body).toMatchObject({
+        error: { code: 'validation_failed', fields: { handle: expect.any(String) } },
+      });
+      expect(refused.cookies).toEqual([]);
+      expect(w.count('oauth_states')).toBe(0);
+      expect(parsAccepted(w)).toBe(0);
+      expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 0 });
+    }
+
+    w.plc.setHandle(ALICE, null);
+    const absent = await read(await w.start({ handle: alice.handle }));
+    expect(absent.status).toBe(422);
+    expect(absent.body).toMatchObject({ error: { code: 'validation_failed', fields: { handle: expect.any(String) } } });
+    expect(absent.cookies).toEqual([]);
+    expect(w.count('oauth_states')).toBe(0);
+    expect(parsAccepted(w)).toBe(0);
+    expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 0 });
+
+    w.plc.setHandle(ALICE, alice.handle);
+    let reverseLookups = 0;
+    w.state.intercept = (req) => {
+      const url = new URL(req.url);
+      if (url.hostname === 'cloudflare-dns.com' && url.searchParams.get('name') === `_atproto.${alice.handle}`) {
+        reverseLookups += 1;
+        if (reverseLookups === 2) return Promise.resolve(Response.json({ Status: 0, Answer: [] }));
+      }
+      if (url.pathname === '/.well-known/atproto-did') {
+        return Promise.resolve(new Response('temporarily unavailable', { status: 503 }));
+      }
+      return null;
+    };
+    const transient = await read(await w.start({ handle: alice.handle }));
+    expect(transient.status).toBe(502);
+    expect(transient.body).toMatchObject({ error: { code: 'oauth_upstream' } });
+    expect(w.count('oauth_states')).toBe(0);
+    expect(parsAccepted(w)).toBe(0);
+    expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 0 });
+
+    w.state.intercept = null;
+    w.plc.setHandle(ALICE, alice.handle);
+    const verified = await read(await w.start({ handle: alice.handle }));
+    expect(verified.status).toBe(200);
+    expect(w.count('oauth_states')).toBe(1);
+    expect(parsAccepted(w)).toBe(1);
+  });
+
   it('GET /oauth/callback sets the session cookie, creates the account and 303s to /; error=access_denied 303s to /signin?error=denied with no cookie', async () => {
     const w = await world();
     const alice = await w.addUser(ALICE, 'alice');
@@ -506,6 +562,33 @@ describe('the auth routes', () => {
     expect(reauth.status).toBe(200);
     expect(contract('GET', '/api/v1/auth/session', reauth)).toBe('valid');
     expect((reauth.body as { status: string }).status).toBe('reauth_required');
+  });
+
+  it('GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const renewing = await w.signIn(alice);
+
+    w.advance(24 * 60 * 60 * 1000 + 1);
+    const renewed = await read(await w.sessionGet(renewing));
+    expect(renewed.status).toBe(200);
+    const renewedCookie = renewed.cookies.find((c) => c.startsWith(`${SESSION_COOKIE}=`));
+    expect(renewedCookie).toMatch(SESSION_SET);
+    expect(cookieValue([renewedCookie as string], SESSION_COOKIE)).toBe(renewing);
+    const renewedExpiry = Date.parse((renewed.body as { expiresAt: string }).expiresAt);
+    expect(renewedExpiry).toBe(T0 + 24 * 60 * 60 * 1000 + 1 + 30 * 24 * 60 * 60 * 1000);
+
+    const expiryControl = await w.signIn(alice);
+    w.advance(30 * 24 * 60 * 60 * 1000 - 1);
+    const lastMillisecond = await read(await w.sessionGet(expiryControl));
+    expect(lastMillisecond.status).toBe(200);
+    const lastCookie = lastMillisecond.cookies.find((c) => c.startsWith(`${SESSION_COOKIE}=`));
+    expect(lastCookie).toMatch(SESSION_SET);
+    const controlExpiry = Date.parse((lastMillisecond.body as { expiresAt: string }).expiresAt);
+    w.advance(controlExpiry - w.clock.nowMs());
+    const expired = await read(await w.sessionGet(expiryControl));
+    expect(expired.status).toBe(401);
+    expect(expired.cookies).toEqual([]);
   });
 
   it('POST /api/v1/auth/logout requires CSRF, clears the cookie, deletes the session and revokes upstream when no protocol credential remains', async () => {
@@ -610,7 +693,7 @@ describe('the auth routes', () => {
         },
       }),
     );
-    expect(requests.length).toBeGreaterThanOrEqual(1);
+    expect(requests).toHaveLength(1);
     expect(out.status).toBe(204);
     expect(out.body).toBe('');
     expect(out.cookies).toEqual([CLEAR_SESSION]);
@@ -624,7 +707,13 @@ describe('the auth routes', () => {
     // The maintained client's revoke() swallows endpoint failures. Assert
     // our local sign-out log, not an invented upstream-success/failure log.
     expect(w.app.log.logs.filter((l) => l.event === 'signed_out')).toEqual([
-      expect.objectContaining({ level: 'info', did: ALICE, sessions: 1 }),
+      expect.objectContaining({
+        level: 'info',
+        did: ALICE,
+        sessions: 1,
+        localOutcome: 'signed_out',
+        upstreamOutcome: 'unconfirmed',
+      }),
     ]);
     const exposed = JSON.stringify([out.body, out.cookies, w.app.log.lines]);
     for (const secret of [token, csrf, upstreamSecret, current?.accessToken, current?.refreshToken]) {
@@ -826,6 +915,8 @@ describe('the auth routes', () => {
     // Corrupt the token-endpoint DPoP proof inside the fixture transport. The AS must reject the actual callback exchange.
     const badProof = await w.begin(alice.handle);
     const badProofPath = await w.browse(badProof.authorizeUrl);
+    const tokenCallsBeforeBadProof = w.as.calls.entries.length;
+    const operationsBeforeBadProof = w.count('operations');
     w.state.intercept = (req) => {
       if (new URL(req.url).pathname !== '/oauth/token') return null;
       const headers = new Headers(req.headers);
@@ -838,6 +929,12 @@ describe('the auth routes', () => {
     expect(contract('GET', '/oauth/callback', badProofResult)).toBe('valid');
     expect(badProofResult.body).toMatchObject({ error: { code: 'oauth_upstream' } });
     expect(badProofResult.cookies).toEqual([CLEAR_BINDING]);
+    expect(
+      w.as.calls.entries
+        .slice(tokenCallsBeforeBadProof)
+        .some((entry) => entry.path === '/oauth/token' && entry.status >= 400 && entry.status < 500),
+    ).toBe(true);
+    expect(w.count('operations')).toBe(operationsBeforeBadProof);
 
     // Nothing beyond Alice's original sign-in was stored, and no PDS write was accepted.
     expect(signInRows(w)).toEqual(afterFirst.rows);

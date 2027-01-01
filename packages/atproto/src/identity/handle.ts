@@ -62,6 +62,7 @@ export interface HandleResolver {
   resolveHandle(handle: string): Promise<string>;
   /** The document's claimed handle when it resolves back to `did`, else null. */
   verifyHandle(did: string, doc: Pick<DidDocument, 'alsoKnownAs'>): Promise<string | null>;
+  verifyHandleStrict(did: string, doc: Pick<DidDocument, 'alsoKnownAs'>): Promise<string | null>;
 }
 
 /** Validate and lowercase a handle, or throw `invalid_handle`. */
@@ -177,5 +178,16 @@ export function createHandleResolver(options: HandleResolverOptions): HandleReso
     }
   }
 
-  return { resolveHandle, verifyHandle };
+  async function verifyHandleStrict(did: string, doc: Pick<DidDocument, 'alsoKnownAs'>): Promise<string | null> {
+    const claim = claimedHandle(doc);
+    if (claim === null) return null;
+    try {
+      return (await resolveHandle(claim)) === did ? claim : null;
+    } catch (error) {
+      if (error instanceof IdentityError) return null;
+      throw error;
+    }
+  }
+
+  return { resolveHandle, verifyHandle, verifyHandleStrict };
 }

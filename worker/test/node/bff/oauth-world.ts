@@ -134,6 +134,7 @@ export interface WorldOptions {
   announcedKids?: Array<'k1' | 'k2' | 'k3'>;
   /** A second AS and PDS (as2.test, pds2.example.test). */
   secondServer?: boolean;
+  authorizationCodeTtlMs?: number;
 }
 
 export interface IdentityCall {
@@ -164,7 +165,11 @@ export async function createWorld(db: Db, o: WorldOptions = {}) {
   vi.setSystemTime(clock.nowMs());
   const random = seededRandom(4242);
   const keys = await fixtureKeys();
-  const as = new FakeOAuthAs({ clock, random: seededRandom(101) });
+  const as = new FakeOAuthAs({
+    clock,
+    random: seededRandom(101),
+    ...(o.authorizationCodeTtlMs === undefined ? {} : { authorizationCodeTtlMs: o.authorizationCodeTtlMs }),
+  });
   const pds = new FakePds(PDS_HOST, { clock, authorizationServer: as });
   const as2 = o.secondServer ? new FakeOAuthAs({ host: 'as2.test', clock, random: seededRandom(202) }) : null;
   const pds2 = as2 ? new FakePds('pds2.example.test', { clock, authorizationServer: as2 }) : null;
@@ -402,6 +407,10 @@ export async function createWorld(db: Db, o: WorldOptions = {}) {
     resolveDid(did, opts) {
       world.identityCalls.push({ did, fresh: opts?.fresh === true });
       return base.resolveDid(did, opts);
+    },
+    resolveDidForHandle(did, handle) {
+      world.identityCalls.push({ did, fresh: true });
+      return base.resolveDidForHandle!(did, handle);
     },
     resolveHandle: (handle) => base.resolveHandle(handle),
   };
