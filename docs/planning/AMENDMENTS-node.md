@@ -243,7 +243,7 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 **ADR 0005 §5.7:** “`DELETE /api/v1/account/connection` → 204” and “Records already on the PDS and the public index are not touched.”
 
-**Evidence that closes the case:** `worker/test/node/http/auth.test.ts` verifies the DELETE route removes the local sessions and credentials, journals revocations, cancels unsent operations, clears the cookie, and leaves PDS records untouched. The settings-operation test verifies the separate indexing action. The settings page offers both actions and explains each one.
+**Evidence that closes the case:** `worker/test/node/http/auth.test.ts` verifies the DELETE route removes the local sessions and credentials, journals revocations, cancels unsent operations, clears the cookie, and leaves PDS records untouched. The settings-operation test verifies the separate indexing action. The settings page only offers the indexing action so far; the page for both actions, each explained, is still to be built under #106 and #115.
 
 ### Issue #107 `tag_version`
 
@@ -255,7 +255,7 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 ### Issue #71 `same_time_distinct`
 
-**Decision:** Equal-timestamp records under different repository keys remain two listens in the index. On the write path, an identical listen creates no second operation while the first one is queued, running or done: the scrobbler endpoints accept it again, and the web form answers 422 "This listen is already recorded." unless the request repeats the same idempotency key. Cancelling a create that was never sent, or removing a listen from an import batch, releases it, so it can be submitted again.
+**Decision:** Equal-timestamp records under different repository keys remain two listens in the index. On the write path, an identical listen creates no second operation while its `listen_keys` row exists: the scrobbler endpoints accept it again, and the web form answers 422 "This listen is already recorded." unless the request repeats the same idempotency key. The state of the first operation does not matter, so a failed or blocked one still holds the row. Cancelling a create that was never sent, or removing a listen from an import batch, deletes the row, and the listen can then be submitted again.
 
 **ADR 0005 §7.7:** “If `listen_keys` already has it, the entry is accepted again with no new operation.”
 

@@ -637,7 +637,7 @@
       "also": [
         "packages/core/test/record-key.test.ts › TIDs are monotonic and valid for fixed clock and seeded random"
       ],
-      "note": "Distinct AT URIs at the same timestamp remain distinct indexed listens. On the write path an identical listen creates no second operation unless the first was withdrawn (ADR 0005 §7.7)."
+      "note": "Distinct AT URIs at the same timestamp remain distinct indexed listens. On the write path an identical listen creates no second operation while its listen_keys row exists (ADR 0005 §7.7)."
     },
     {
       "case": "M3.4.2/kill_after_create",
