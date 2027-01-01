@@ -1,15 +1,15 @@
-// Private screens in the real app, wired to the cookie session as main.tsx does
+// Private screens, and the private parts of public ones, in the real app, wired to the cookie session as main.tsx does
 // it, beside a server whose cookie another tab can change at any time.
 
 import { render } from 'preact';
-import { expect, it, onTestFinished, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { App } from '../../src/app';
 import { createDefaultServices, type ScreenServices, ServicesProvider } from '../../src/components/services';
 import { type Session, sessionClient } from '../../src/session/client';
 import { announceSessionReady, announceSignedOut } from '../../src/session/reauth-channel';
 import { createAppState, setSession } from '../../src/state/store';
 import { answerFor, watchReturns } from '../cookie-session';
-import { DID, META, SESSION } from './support';
+import { DID, example, META, SESSION } from './support';
 
 const bob: Session = {
   ...SESSION,
@@ -40,12 +40,75 @@ const importJob = (user: string) => ({
   updatedAt: '2026-01-01T00:00:00Z',
 });
 
-async function open(path: string) {
+const op = (id: string, seq: number, rest: object) => ({
+  id,
+  did: DID,
+  state: 'queued',
+  seq,
+  dueAt: 1,
+  attempts: 1,
+  createdAt: 1,
+  updatedAt: 1,
+  ...rest,
+});
+const OWN_ROW = `at://${DID}/com.example.atmusic.scrobble/r01`;
+/** Alice has an unshared track on, and a follow, a scrobble and a changed record that are still on their way. */
+function seedAlice() {
+  sessionStorage.setItem(
+    `atmusic:server-operations:${DID}`,
+    JSON.stringify([
+      op('op-1', 1, { kind: 'follow_create', uri: 'at://follow', subject: bob.did }),
+      op('op-2', 2, {
+        kind: 'scrobble_create',
+        uri: `at://${DID}/com.example.atmusic.scrobble/new`,
+        record: { artist: 'Nobody', track: 'Pending Track', listenedAt: '2026-01-15T11:00:00Z' },
+      }),
+      op('op-3', 3, { kind: 'scrobble_create', uri: OWN_ROW, state: 'published' }),
+    ]),
+  );
+}
+const playing = (track: string, shared?: boolean) => ({
+  artist: 'Nobody',
+  track,
+  startedAt: new Date(Date.now() - 60_000).toISOString(),
+  updatedAt: new Date().toISOString(),
+  expiresAt: new Date(Date.now() + 300_000).toISOString(),
+  source: 'listenbrainz',
+  ...(shared === undefined ? {} : { shared }),
+});
+
+/** The reads anyone may make; only alice sees her unshared track. */
+function publicRead(pathname: string, viewer: Session | null, server: { shared: boolean; unindexed: boolean }) {
+  const user = decodeURIComponent(/^\/api\/v1\/users\/([^/]+)\//.exec(pathname)?.[1] ?? '');
+  const serverTime = new Date().toISOString();
+  if (pathname === '/api/v1/feed' || pathname.endsWith('/scrobbles')) return example<object>('scrobble-page');
+  if (pathname === '/api/v1/feed/now-playing')
+    return {
+      items: viewer?.did === DID ? [{ did: bob.did, handle: 'bob.test', nowPlaying: playing('Friend Track') }] : [],
+      serverTime,
+    };
+  if (pathname.endsWith('/now-playing')) {
+    const own = viewer?.did === user;
+    const on = user === DID && (own || server.shared);
+    return { nowPlaying: on ? playing('Alice Track', own ? server.shared : undefined) : null, serverTime };
+  }
+  if (pathname.endsWith('/profile') && !server.unindexed)
+    return { ...example<object>('profile'), did: user, handle: user === DID ? 'alice.test' : 'bob.test' };
+  if (pathname.endsWith('/stats')) return example<object>('stats');
+  if (pathname.endsWith('/following')) return { ...example<object>('follow-page'), items: [] };
+  return null;
+}
+
+async function open(path: string, { unindexed = false } = {}) {
   const server = {
     cookie: SESSION as Session | null,
     /** Answers every session check with this status instead. */
     failing: null as number | null,
     logoutStatus: 204,
+    /** Whether alice's track is public. */
+    shared: false,
+    /** The index knows nobody. */
+    unindexed,
     sent: [] as string[],
   };
   let held: PromiseWithResolvers<void> | null = null;
@@ -62,6 +125,8 @@ async function open(path: string) {
       if (failing !== null) return new Response(null, { status: failing });
       return cookie === null ? new Response(null, { status: 401 }) : Response.json(cookie);
     }
+    const found = publicRead(pathname, cookie, server);
+    if (found !== null) return cookie === null ? Response.json(found) : answerFor(cookie.did, Response.json(found));
     if (cookie === null) return new Response(null, { status: 401 });
     const answer = (body: unknown, status = 200) => answerFor(cookie.did, Response.json(body, { status }));
     if (method !== 'GET' && token !== cookie.csrfToken) return answer({}, 403);
@@ -82,7 +147,10 @@ async function open(path: string) {
     if (pathname === '/api/v1/imports') return answer({ items: [importJob(cookie.username)] });
     if (pathname === '/api/v1/links') return answer({ items: [] });
     if (pathname === '/api/v1/account') return answer({ shareNowPlaying: true });
-    return answer({ error: { code: 'not_found', message: 'not found', requestId: 'test' } }, 404);
+    return answer(
+      { error: { code: 'not_found', message: 'not found', requestId: '00000000-0000-4000-8000-000000000001' } },
+      404,
+    );
   });
   (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL(`https://music.test${path}`);
   const client = sessionClient();
@@ -190,11 +258,11 @@ const expectLocked = (h: Harness) => {
     expect(h.reachable(selector), selector).toBe(false);
   expect(h.visible()).not.toContain('alice-phone');
 };
-const expectBobOnly = (h: Harness) => {
-  expect(h.visible()).toContain('bob-phone');
+const expectBobOnly = async (h: Harness) => {
   expect(h.root.innerHTML).not.toContain('alice-phone');
   expect(h.root.querySelector('input[readonly]')).toBeNull();
   expect(h.root.querySelector<HTMLInputElement>('#credential-label')?.value ?? '').toBe('');
+  await vi.waitFor(() => expect(h.visible()).toContain('bob-phone'));
 };
 
 it.each([
@@ -213,7 +281,7 @@ it.each([
     expectLocked(h);
     expect(h.visible()).not.toContain('did:');
     await release();
-    expectBobOnly(h);
+    await expectBobOnly(h);
   },
 );
 
@@ -241,7 +309,7 @@ it.each([
   h.server.failing = null;
   h.button('Try again')!.click();
   await settle();
-  expectBobOnly(h);
+  await expectBobOnly(h);
 });
 
 it('locks on an answer for another account until a check succeeds', async () => {
@@ -254,7 +322,7 @@ it('locks on an answer for another account until a check succeeds', async () => 
     .catch(() => undefined);
   await vi.waitFor(() => expect(h.reachable('#credential-label')).toBe(false));
   await release();
-  expectBobOnly(h);
+  await expectBobOnly(h);
 });
 
 it.each([
@@ -273,7 +341,7 @@ it.each([
   await release();
   const posts = h.server.sent.filter((request) => request.startsWith('POST'));
   expect(posts).toEqual(next === bob ? [] : [`POST /api/v1/account/app-passwords ${SESSION.csrfToken}`]);
-  if (next === bob) expectBobOnly(h);
+  if (next === bob) await expectBobOnly(h);
 });
 
 it('gives back the same draft and focus once the same session is confirmed', async () => {
@@ -308,14 +376,148 @@ it.each([
   await vi.waitFor(() => expect(h.reachable(selector)).toBe(false));
 });
 
-it('keeps public pages in sight during a check', async () => {
+/** Per public page: what everyone may see, and what only alice may. */
+const PUBLIC_PAGES: Array<[path: string, everyone: string[], private_: string[]]> = [
+  [
+    '/feed',
+    ['Feed', 'Jóga'],
+    ['Alice Track', 'Only you can see this', 'Friend Track', 'waiting for the index', 'Delete'],
+  ],
+  [
+    `/u/${DID}`,
+    ['@alice.test', 'Statistics', 'Jóga'],
+    [
+      'Alice Track',
+      'Only you can see this',
+      'Not in the index yet',
+      'Pending Track',
+      'waiting for the index',
+      'Delete',
+    ],
+  ],
+  [`/u/${bob.did}`, ['@bob.test', 'Statistics', 'Jóga'], ['Follow queued']],
+];
+const HEADER = ['My profile', 'Add scrobble', 'Settings', 'Signed in as'];
+
+describe.each(PUBLIC_PAGES)('on %s', (path, everyone, mine) => {
+  const expectPublicOnly = (h: Harness) => {
+    for (const text of everyone) expect(h.visible()).toContain(text);
+    for (const text of [...mine, ...HEADER]) expect(h.visible()).not.toContain(text);
+  };
+  const expectAll = (h: Harness) => {
+    for (const text of [...everyone, ...mine, ...HEADER]) expect(h.visible()).toContain(text);
+  };
+  async function openSeeded() {
+    seedAlice();
+    const h = await open(path);
+    await vi.waitFor(() => expectAll(h));
+    return h;
+  }
+
+  it('hides only the private parts within the render that follows a return, and brings them back', async () => {
+    const h = await openSeeded();
+    const button = h.button('Delete');
+    button?.click();
+    await settle();
+    const confirm = h.button('Confirm delete');
+    confirm?.focus();
+    const release = h.hold();
+    show();
+    await nextRender();
+    expectPublicOnly(h);
+    await settle();
+    expectPublicOnly(h);
+    confirm?.blur();
+    await release();
+    expect(h.button('Confirm delete')).toBe(confirm);
+    if (confirm) expect(document.activeElement).toBe(confirm);
+    expectAll(h);
+  });
+
+  it.each([
+    ['a return to the tab', show],
+    ['focus alone', focus],
+  ])('offers a retry beside the public content when the check after %s fails', async (_name, event) => {
+    const h = await openSeeded();
+    h.server.failing = 503;
+    event();
+    await vi.waitFor(() => expect(h.visible()).toContain('Your sign-in could not be checked.'));
+    expectPublicOnly(h);
+    h.server.failing = null;
+    h.button('Try again')!.click();
+    await vi.waitFor(() => expectAll(h));
+    expect(h.visible()).not.toContain('Your sign-in could not be checked.');
+  });
+
+  it('shows nothing of the earlier account once another is confirmed', async () => {
+    const h = await openSeeded();
+    h.server.cookie = bob;
+    const release = h.hold();
+    show();
+    await nextRender();
+    const shown = new Set<string>();
+    const observer = new MutationObserver(() => {
+      for (const text of mine) if (h.visible().includes(text)) shown.add(text);
+    });
+    observer.observe(h.root, { attributes: true, childList: true, characterData: true, subtree: true });
+    await release();
+    observer.disconnect();
+    expect(sessionClient().lock.value).toBe('open');
+    expect([...shown]).toEqual([]);
+    expect(h.visible()).toContain('Signed in as');
+    for (const text of everyone) expect(h.visible()).toContain(text);
+  });
+});
+
+it('hides nothing on a public page while a focus check runs', async () => {
+  seedAlice();
   const h = await open('/feed');
-  await vi.waitFor(() => expect(h.reachable('#feed-panel')).toBe(true));
+  await vi.waitFor(() => expect(h.visible()).toContain('Delete'));
+  const before = h.visible();
+  h.hold();
+  focus();
+  await settle();
+  expect(h.visible()).toBe(before);
+});
+
+it('keeps a shared track on its owner’s profile in sight, where everyone can see it', async () => {
+  const h = await open(`/u/${DID}`);
+  await vi.waitFor(() => expect(h.visible()).toContain('Only you can see this'));
+  h.server.shared = true;
+  show();
+  await vi.waitFor(() => expect(h.visible()).not.toContain('Only you can see this'));
   h.hold();
   show();
-  await settle();
+  await nextRender();
   expect(sessionClient().lock.value).toBe('checking');
-  expect(h.reachable('#feed-panel')).toBe(true);
+  expect(h.visible()).toContain('Alice Track');
+});
+
+it('hides the accounts someone follows, but not the tab that lists them', async () => {
+  const h = await open('/feed?scope=following');
+  await vi.waitFor(() => expect(h.visible()).toContain('Jóga'));
+  h.hold();
+  show();
+  await nextRender();
+  expect(h.visible()).not.toContain('Jóga');
+  expect(h.reachable('#feed-tab-following')).toBe(true);
+  h.root.querySelector<HTMLButtonElement>('#feed-tab-global')!.click();
+  await vi.waitFor(() => expect(h.visible()).toContain('Jóga'));
+  expect(sessionClient().lock.value).toBe('checking');
+});
+
+it.each([
+  ['the sign-in page', '/signin', 'You are signed in as'],
+  ['a profile the index does not know', `/u/${DID}`, 'Your account is not in the index yet.'],
+  ['a page that does not exist', '/nowhere', 'My profile'],
+])('hides whose browser this is on %s, and offers the retry', async (_name, path, text) => {
+  const h = await open(path, { unindexed: true });
+  await vi.waitFor(() => expect(h.visible()).toContain(text));
+  h.server.failing = 503;
+  show();
+  await vi.waitFor(() => expect(h.button('Try again')).toBeDefined());
+  expect(h.visible()).not.toContain(text);
+  expect(h.reachable('#page-title')).toBe(true);
 });
 
 it('never renders a typed ListenBrainz token for a later sign-in to the same account', async () => {

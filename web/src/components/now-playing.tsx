@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { ApiClient } from '../api/client';
 import { formatLocalClock } from './format';
 import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
+import { PrivatePart } from './session-gate';
 
 type Snapshot = {
   api: ApiClient;
@@ -123,11 +124,18 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
   const expired = !isUnexpired(item, now, currentSnapshot?.skew ?? Number.NaN);
   if (currentSnapshot === null)
     return owner ? (
-      <p class="now-playing-empty" aria-live="polite">
-        {error ? 'Now playing is unavailable.' : 'Loading now playing…'}
-      </p>
+      <PrivatePart>
+        <p class="now-playing-empty" aria-live="polite">
+          {error ? 'Now playing is unavailable.' : 'Loading now playing…'}
+        </p>
+      </PrivatePart>
     ) : null;
-  if (item == null || expired) return owner ? <p class="now-playing-empty">Nothing playing right now</p> : null;
+  if (item == null || expired)
+    return owner ? (
+      <PrivatePart>
+        <p class="now-playing-empty">Nothing playing right now</p>
+      </PrivatePart>
+    ) : null;
   const started = Date.parse(item.startedAt);
   const elapsed = Math.max(0, Math.floor((now + currentSnapshot.skew - started) / 1000));
   const duration = item.durationSeconds ?? item.musicbrainz?.durationSeconds;
@@ -140,91 +148,94 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
       ? item.releaseMbid
       : undefined;
   return (
-    <article class="now-playing-card" aria-label="Now playing">
-      <div class="now-playing-art" aria-hidden="true">
-        ♫{coverReleaseMbid ? <CoverArt key={coverReleaseMbid} releaseMbid={coverReleaseMbid} /> : null}
-      </div>
-      <div class="now-playing-content">
-        <p class="now-playing-overline">
-          <span class="equalizer" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-          </span>{' '}
-          Now playing
-        </p>
-        <strong class="now-playing-track">
-          <MusicBrainzLink
-            kind="recording"
-            mbid={isMbid(item.recordingMbid) ? item.recordingMbid : item.musicbrainz?.recordingMbid}
-          >
-            {item.track}
-          </MusicBrainzLink>
-        </strong>
-        <p class="now-playing-byline">
-          <MusicBrainzLink kind="artist" mbid={artistMbid}>
-            {item.artist}
-          </MusicBrainzLink>
-          {album !== undefined ? (
-            <>
-              {' — '}
-              {item.album !== undefined ? (
-                <MusicBrainzLink
-                  kind="release"
-                  mbid={isMbid(item.releaseMbid) ? item.releaseMbid : item.musicbrainz?.releaseMbid}
-                >
-                  {item.album}
-                </MusicBrainzLink>
-              ) : (
-                <span class="album-muted" title="From MusicBrainz">
-                  <MusicBrainzLink kind="release" mbid={item.musicbrainz?.releaseMbid}>
-                    {item.musicbrainz?.releaseTitle}
-                  </MusicBrainzLink>
-                </span>
-              )}
-            </>
-          ) : null}
-        </p>
-        <p class="now-playing-meta">
-          <span>
-            Playing since <time dateTime={item.startedAt}>{formatLocalClock(item.startedAt)}</time>
-          </span>
-          <span>· for {elapsedLabel(elapsed)}</span>
-          {item.client ? (
-            <span>
-              · via {item.client.name}
-              {item.client.version ? ` ${item.client.version}` : ''}
-              {item.musicService ? ` · ${item.musicService}` : ''}
-            </span>
-          ) : item.musicService ? (
-            <span>· via {item.musicService}</span>
-          ) : null}
-          {item.scrobbledAt ? <span class="scrobbled-chip">Scrobbled</span> : null}
-        </p>
-        {progress !== null && duration !== undefined ? (
-          <div class="now-playing-progress">
-            <span>
-              {durationLabel(progress)} / {durationLabel(duration)}
-            </span>
-            <progress
-              // biome-ignore lint/a11y/noRedundantRoles: the progressbar role is explicit in the accessibility contract
-              role="progressbar"
-              aria-label="Track progress"
-              aria-valuenow={progress}
-              aria-valuemax={duration}
-              aria-valuetext={`${durationLabel(progress)} / ${durationLabel(duration)}`}
-              value={progress}
-              max={duration}
-            />
-          </div>
-        ) : null}
-        {owner && item.shared === false ? (
-          <p class="private-now-playing">
-            <span>Only you can see this</span> · <a href="/settings">Settings</a>
+    // Everyone may see a shared track, so it stays.
+    <PrivatePart when={owner && item.shared !== true}>
+      <article class="now-playing-card" aria-label="Now playing">
+        <div class="now-playing-art" aria-hidden="true">
+          ♫{coverReleaseMbid ? <CoverArt key={coverReleaseMbid} releaseMbid={coverReleaseMbid} /> : null}
+        </div>
+        <div class="now-playing-content">
+          <p class="now-playing-overline">
+            <span class="equalizer" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>{' '}
+            Now playing
           </p>
-        ) : null}
-      </div>
-    </article>
+          <strong class="now-playing-track">
+            <MusicBrainzLink
+              kind="recording"
+              mbid={isMbid(item.recordingMbid) ? item.recordingMbid : item.musicbrainz?.recordingMbid}
+            >
+              {item.track}
+            </MusicBrainzLink>
+          </strong>
+          <p class="now-playing-byline">
+            <MusicBrainzLink kind="artist" mbid={artistMbid}>
+              {item.artist}
+            </MusicBrainzLink>
+            {album !== undefined ? (
+              <>
+                {' — '}
+                {item.album !== undefined ? (
+                  <MusicBrainzLink
+                    kind="release"
+                    mbid={isMbid(item.releaseMbid) ? item.releaseMbid : item.musicbrainz?.releaseMbid}
+                  >
+                    {item.album}
+                  </MusicBrainzLink>
+                ) : (
+                  <span class="album-muted" title="From MusicBrainz">
+                    <MusicBrainzLink kind="release" mbid={item.musicbrainz?.releaseMbid}>
+                      {item.musicbrainz?.releaseTitle}
+                    </MusicBrainzLink>
+                  </span>
+                )}
+              </>
+            ) : null}
+          </p>
+          <p class="now-playing-meta">
+            <span>
+              Playing since <time dateTime={item.startedAt}>{formatLocalClock(item.startedAt)}</time>
+            </span>
+            <span>· for {elapsedLabel(elapsed)}</span>
+            {item.client ? (
+              <span>
+                · via {item.client.name}
+                {item.client.version ? ` ${item.client.version}` : ''}
+                {item.musicService ? ` · ${item.musicService}` : ''}
+              </span>
+            ) : item.musicService ? (
+              <span>· via {item.musicService}</span>
+            ) : null}
+            {item.scrobbledAt ? <span class="scrobbled-chip">Scrobbled</span> : null}
+          </p>
+          {progress !== null && duration !== undefined ? (
+            <div class="now-playing-progress">
+              <span>
+                {durationLabel(progress)} / {durationLabel(duration)}
+              </span>
+              <progress
+                // biome-ignore lint/a11y/noRedundantRoles: the progressbar role is explicit in the accessibility contract
+                role="progressbar"
+                aria-label="Track progress"
+                aria-valuenow={progress}
+                aria-valuemax={duration}
+                aria-valuetext={`${durationLabel(progress)} / ${durationLabel(duration)}`}
+                value={progress}
+                max={duration}
+              />
+            </div>
+          ) : null}
+          {owner && item.shared === false ? (
+            <p class="private-now-playing">
+              <span>Only you can see this</span> · <a href="/settings">Settings</a>
+            </p>
+          ) : null}
+        </div>
+      </article>
+    </PrivatePart>
   );
 }
 

@@ -21,8 +21,19 @@
   margin: 0 0 0.25rem;
 }
 
-.session-gate > [inert] {
+[inert] {
   visibility: hidden;
+}
+
+.private-part {
+  display: contents;
+}
+
+/* Takes its own space above the public content, and stays in view wherever the page was scrolled to. */
+.public-screen-notice {
+  position: sticky;
+  z-index: 1;
+  top: 0;
 }
 
 /* Takes no space, and stays in view wherever the page was scrolled to. */

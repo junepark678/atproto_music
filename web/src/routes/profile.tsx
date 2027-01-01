@@ -24,6 +24,7 @@ import { isPending, OperationStatus, withDueAt } from '../components/operation-s
 import type { OutboxService } from '../components/outbox-service';
 import { usePaged } from '../components/paged';
 import { type ListItem, ScrobbleList, ScrobbleText } from '../components/scrobble-list';
+import { PrivatePart } from '../components/session-gate';
 import { handleRecorder, useNewestHandle, useSessionHandle } from '../components/session-identity';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt, StaleNotice } from '../components/state-views';
 import { StatsPanel } from '../components/stats-panel';
@@ -54,7 +55,9 @@ function NotFoundProfile({ did, reason }: { did: string; reason: 'invalid' | 'un
       {reason === 'invalid' ? (
         <p>This address does not contain a valid DID.</p>
       ) : own ? (
-        <p>Your account is not in the index yet. Records you publish appear here once the index has verified them.</p>
+        <PrivatePart as="p">
+          Your account is not in the index yet. Records you publish appear here once the index has verified them.
+        </PrivatePart>
       ) : (
         <p>
           The index has no active account at this address. It may not have published any music records yet, it may have
@@ -200,7 +203,9 @@ function ProfileView({ profile, refreshing, refreshError, onRefresh }: ProfileVi
         {session === null ? (
           <SignInPrompt action="Sign in to follow">Sign in to follow this account.</SignInPrompt>
         ) : !own && outbox !== null ? (
-          <ProfileFollow viewer={session.did} subject={profile.did} outbox={outbox} ops={ops} onSettled={onRefresh} />
+          <PrivatePart>
+            <ProfileFollow viewer={session.did} subject={profile.did} outbox={outbox} ops={ops} onSettled={onRefresh} />
+          </PrivatePart>
         ) : null}
       </header>
 
@@ -337,7 +342,7 @@ function History({ did, outbox, ops }: { did: Did; outbox: OutboxService | null;
     <>
       {paged.indexing ? <StaleNotice indexing={paged.indexing} /> : null}
       {pending.length > 0 ? (
-        <>
+        <PrivatePart>
           <h3 id="pending-title">Not in the index yet</h3>
           <ul class="scrobble-list listening-timeline" aria-labelledby="pending-title">
             {pending.map((p) => (
@@ -347,7 +352,7 @@ function History({ did, outbox, ops }: { did: Did; outbox: OutboxService | null;
               </li>
             ))}
           </ul>
-        </>
+        </PrivatePart>
       ) : null}
       {items.length === 0 && paged.nextCursor === null ? (
         <EmptyState>No scrobbles yet.</EmptyState>

@@ -1,11 +1,15 @@
-// The one place that decides whether a screen with account data may be seen.
+// The one place that decides whether account data may be seen.
 //
-// SessionClient locks when another account may be signed in. The screen stays
-// mounted and keeps its size, so drafts, scroll position and focus are as they
-// were once the same session is confirmed. Another session publishes itself
-// before the lock opens, and the screens drop what belonged to the earlier one.
+// SessionClient locks when another account may be signed in. What belongs to
+// the account stays mounted and keeps its size, so drafts, scroll position and
+// focus are as they were once the same session is confirmed. Another session
+// publishes itself before the lock opens, and the screens drop what belonged to
+// the earlier one.
+//
+// A private screen is gated as a whole. A public screen stays in sight, and
+// wraps each part that a signed-out visitor would not see in a PrivatePart.
 
-import type { ComponentChildren } from 'preact';
+import { type ComponentChildren, Fragment, type RefObject } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { sessionClient } from '../session/client';
 import { LoadingState } from './state-views';
@@ -13,11 +17,21 @@ import { LoadingState } from './state-views';
 /** A check that takes longer than this says so. */
 const SLOW_CHECK_MS = 300;
 
-export function SessionGate({ children }: { children: ComponentChildren }) {
-  const lock = sessionClient().lock.value;
-  const locked = lock !== 'open';
+interface PrivatePartProps {
+  /** The element to hide. By default a wrapper that takes no part in the layout. */
+  as?: 'div' | 'li' | 'p' | 'span';
+  /** False for content that turned out to be public. */
+  when?: boolean;
+  class?: string;
+  role?: 'alert' | 'status';
+  children: ComponentChildren;
+}
+
+/** Hides its content in place, from everyone, until the session it belongs to is confirmed. */
+export function PrivatePart({ as, when = true, class: className, role, children }: PrivatePartProps) {
+  const locked = sessionClient().lock.value !== 'open' && when;
   const wasLocked = useRef(false);
-  const content = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLElement>(null);
   const focused = useRef<Element | null>(null);
   // Read before this render hides the content, which takes the focus away.
   if (locked && !wasLocked.current)
@@ -27,17 +41,45 @@ export function SessionGate({ children }: { children: ComponentChildren }) {
     if (!locked && document.activeElement === document.body)
       (focused.current as HTMLElement | null)?.focus({ preventScroll: true });
   }, [locked]);
+  const Tag = (as ?? 'div') as 'div';
+  return (
+    <Tag
+      ref={content as RefObject<HTMLDivElement>}
+      class={className ?? (as === undefined ? 'private-part' : undefined)}
+      role={role}
+      inert={locked}
+    >
+      {children}
+    </Tag>
+  );
+}
+
+/** A screen that shows nothing but account data. */
+export function SessionGate({ children }: { children: ComponentChildren }) {
+  const lock = sessionClient().lock.value;
   return (
     <div class="session-gate">
-      {locked ? (
+      {lock !== 'open' ? (
         <div key="notice" class="session-gate-notice">
-          {lock === 'failed' ? <CheckFailed /> : <Checking />}
+          {lock === 'failed' ? <CheckFailed>This page stays hidden until it can be.</CheckFailed> : <Checking />}
         </div>
       ) : null}
-      <div key="content" ref={content} inert={locked}>
-        {children}
-      </div>
+      <PrivatePart key="content">{children}</PrivatePart>
     </div>
+  );
+}
+
+/** A screen that hides its own private parts. It only has to offer the retry. */
+export function PublicScreen({ children }: { children: ComponentChildren }) {
+  return (
+    <>
+      {sessionClient().lock.value === 'failed' ? (
+        <div key="notice" class="public-screen-notice">
+          <CheckFailed>What belongs to your account stays hidden until it can be.</CheckFailed>
+        </div>
+      ) : null}
+      <Fragment key="content">{children}</Fragment>
+    </>
   );
 }
 
@@ -50,11 +92,11 @@ function Checking() {
   return slow ? <LoadingState label="Checking your sign-in…" /> : null;
 }
 
-function CheckFailed() {
+function CheckFailed({ children }: { children: ComponentChildren }) {
   return (
     <div class="state state-error" role="alert" data-state="session-check-failed">
       <p class="state-title">Your sign-in could not be checked.</p>
-      <p>This page stays hidden until it can be.</p>
+      <p>{children}</p>
       <button
         type="button"
         onClick={() =>

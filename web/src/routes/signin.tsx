@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useServices } from '../components/services';
+import { PrivatePart } from '../components/session-gate';
 import { useSessionHandle } from '../components/session-identity';
 import { useAppState } from '../state/store';
 
@@ -77,15 +78,17 @@ export default function SignIn() {
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Sign in</h1>
-        <p>
-          You are signed in as <strong>{verifiedHandle ? `@${verifiedHandle}` : 'your account'}</strong>.{' '}
-          <a href="/feed">Go to the feed</a> or <a href="/settings">manage your session</a>.
-        </p>
-        {canResumeDraft ? (
+        <PrivatePart>
           <p>
-            <a href="/scrobble">Return to your saved scrobble draft</a>
+            You are signed in as <strong>{verifiedHandle ? `@${verifiedHandle}` : 'your account'}</strong>.{' '}
+            <a href="/feed">Go to the feed</a> or <a href="/settings">manage your session</a>.
           </p>
-        ) : null}
+          {canResumeDraft ? (
+            <p>
+              <a href="/scrobble">Return to your saved scrobble draft</a>
+            </p>
+          ) : null}
+        </PrivatePart>
       </section>
     );
   }
@@ -120,7 +123,9 @@ export default function SignIn() {
         repository; this app never sees your password.
       </p>
       {state.reauthRequired.value ? (
-        <p role="status">Your previous session has ended. Sign in again to keep publishing.</p>
+        <PrivatePart as="p" role="status">
+          Your previous session has ended. Sign in again to keep publishing.
+        </PrivatePart>
       ) : null}
       <form
         noValidate
