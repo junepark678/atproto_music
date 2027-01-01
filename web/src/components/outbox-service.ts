@@ -1,10 +1,11 @@
 import type { Did } from '@atmusic/core/api-types';
 import { followRkey } from '@atmusic/core/record-key';
+import { refused } from '../api/refused';
 import { createWriteIntent, getOperation, type ServerOperation, type WriteIntent, writes } from '../api/writes';
 import type { OutboxOperation } from '../outbox/overlay';
 import type { Session } from '../session/client';
 import { sessionClient, sessionFetch } from '../session/client';
-import { mayRead, RefreshLane } from './refresh-lane';
+import { mayRead, RefreshLane, waitAfter } from './refresh-lane';
 
 type Listener = () => void;
 function localKind(kind: ServerOperation['kind']): OutboxOperation['kind'] {
@@ -117,13 +118,24 @@ export class OutboxService {
     );
   }
 
+  /** Whether the server told the next refresh to wait. */
+  get paused(): boolean {
+    return this.#refreshes.paused;
+  }
+
   /** Joins the refresh in flight; `returned` asks for one that started since the user came back. */
   refresh(returned = false): Promise<void> {
     return returned ? this.#refreshes.catchUp() : this.#refreshes.poll();
   }
 
-  async #readOperations(): Promise<void> {
-    if (this.#stopped || !this.#isCurrent()) return;
+  /** Answers with the longest wait that one of its requests was told (see RefreshLane). */
+  async #readOperations(): Promise<number | null> {
+    if (this.#stopped || !this.#isCurrent()) return null;
+    const waits: number[] = [];
+    const noteRefusal = (error: unknown) => {
+      const wait = waitAfter(error);
+      if (wait !== null) waits.push(wait);
+    };
     const before = new Map(this.#rows.map((row) => [row.id, this.#refreshKey(row)]));
     const pending = this.#rows.filter(
       (row) => row.state === 'queued' || row.state === 'running' || row.state === 'published',
@@ -151,7 +163,7 @@ export class OutboxService {
               // the completion signal for these settings writes.
               row.state = 'indexed';
               row.dueAt = null;
-            } else if (row.uri && mayRead()) {
+            } else if (row.uri && mayRead() && waits.length === 0) {
               try {
                 const status = await sessionFetch(`/api/v1/records/status?uri=${encodeURIComponent(row.uri)}`, {
                   credentials: 'same-origin',
@@ -174,14 +186,15 @@ export class OutboxService {
                     row.reason = record.reason;
                     row.dueAt = null;
                   }
-                }
+                } else noteRefusal(await refused('Record status request failed', status));
               } catch {
                 /* keep published while the index catches up */
               }
             }
           }
-        } catch {
-          /* transient poll failure leaves the last server state visible */
+        } catch (error) {
+          // A failed poll leaves the last server state visible.
+          noteRefusal(error);
         } finally {
           this.#controllers.delete(controller);
         }
@@ -193,6 +206,7 @@ export class OutboxService {
       this.#persist();
       this.#notify();
     }
+    return waits.length === 0 ? null : Math.max(...waits);
   }
 
   /** Whether the session this outbox was opened in is still signed in. */

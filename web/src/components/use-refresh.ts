@@ -24,20 +24,23 @@ export function useCatchUp(catchUp: () => void): void {
 }
 
 /**
- * Reads at once, on every return, and every `ms` while the tab is in sight
- * (never when null). Other `inputs` start over. `isLive` tells the read
- * whether its answer still has a place: not once the client's epoch has moved,
- * because the lane then reads again (see catchUp).
+ * Reads at once, on every return, and `ms` after the latest read started while
+ * the tab is in sight (never when null). Other `inputs` start over. The read
+ * answers with its `waitAfter`, also when its answer came too late to show.
+ * `isLive` tells it whether the answer still has a place: not once the
+ * client's epoch has moved, because the lane then reads again (see catchUp).
  */
 export function usePolledRead(
-  read: (isLive: () => boolean) => Promise<void>,
+  read: (isLive: () => boolean) => Promise<number | null>,
   ms: number | null,
   inputs: readonly unknown[],
 ): RefreshLane {
+  const restartTimer = useRef(() => {});
   const polled = useMemo(() => {
     const live = { value: true };
     const { epoch } = sessionClient();
     const lane = new RefreshLane(() => {
+      restartTimer.current();
       const asked = epoch.peek();
       return read(() => live.value && asked === epoch.peek());
     });
@@ -60,8 +63,10 @@ export function usePolledRead(
       timer = document.hidden ? undefined : window.setInterval(() => void lane.poll(), ms);
     };
     sync();
+    restartTimer.current = sync;
     document.addEventListener('visibilitychange', sync);
     return () => {
+      restartTimer.current = () => {};
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', sync);
     };

@@ -2,6 +2,7 @@ import type { Did } from '@atmusic/core/api-types';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
 import { scrubDids } from '../components/format';
+import { waitAfter } from '../components/refresh-lane';
 import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
 import { ActionError, EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
@@ -53,8 +54,10 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
       try {
         setJobs((await listImports(session.did)).items);
         setListError(null);
+        return null;
       } catch (e) {
         setListError(e);
+        return waitAfter(e);
       }
     },
     polling ? 2500 : null,
