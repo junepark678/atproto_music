@@ -79,13 +79,13 @@ test('a time zone chosen signed out survives a reload and reaches the other open
     await expect(tab.getByLabel('Display time zone')).toHaveValue('auto');
     await expect(tab.getByText(/^Now: .* UTC$/)).toBeVisible();
   }
-  await page.getByLabel('Display time zone').selectOption('Asia/Kolkata');
+  await page.getByLabel('Display time zone').selectOption('Asia/Tokyo');
   for (const tab of [page, other]) {
-    await expect(tab.getByLabel('Display time zone')).toHaveValue('Asia/Kolkata');
-    await expect(tab.getByText(/^Now: .* GMT\+5:30$/)).toBeVisible();
+    await expect(tab.getByLabel('Display time zone')).toHaveValue('Asia/Tokyo');
+    await expect(tab.getByText(/^Now: .* GMT\+9$/)).toBeVisible();
   }
   await page.reload();
-  await expect(page.getByLabel('Display time zone')).toHaveValue('Asia/Kolkata');
+  await expect(page.getByLabel('Display time zone')).toHaveValue('Asia/Tokyo');
 });
 
 test('a new app password survives another read of the same session and is gone after a new sign-in', async ({
