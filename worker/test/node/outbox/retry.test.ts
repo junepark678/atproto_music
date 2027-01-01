@@ -105,6 +105,41 @@ it('retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After
   );
 });
 
+it('a PDS that times out on every attempt ends the operation as failed after exactly 10 attempts, also across a restart', async () => {
+  await withHarness(
+    async (h) => {
+      h.kit.pds.Alice.fail(
+        { nsid: CREATE },
+        {
+          kind: 'respond',
+          respond: () => {
+            throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+          },
+        },
+        Number.POSITIVE_INFINITY,
+      );
+      const op = await enqueueOne(h);
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        await h.run();
+        const row = h.op(op.id);
+        expect(h.writers.sent).toHaveLength(attempt);
+        expect(row).toMatchObject({
+          state: attempt === MAX_ATTEMPTS ? 'failed' : 'queued',
+          attempts: attempt,
+          last_error: 'transport_timeout',
+        });
+        if (attempt < MAX_ATTEMPTS) h.kit.clock.advance(row.due_at - h.kit.clock.nowMs());
+      }
+      h.kit.clock.advance(3_600_000);
+      expect(await h.run()).toMatchObject({ attempted: 0, nextDueMs: null });
+      h.restart();
+      expect(await h.run()).toMatchObject({ attempted: 0, nextDueMs: null });
+      expect(h.writers.sent.map((s) => s.nsid)).toEqual(Array(10).fill(CREATE));
+    },
+    { random: zeroJitter() },
+  );
+});
+
 it('Retry-After 20 raises next delay to 20s', async () => {
   await withHarness(
     async (h) => {
