@@ -47,66 +47,69 @@ export function zoneName(ms: number): string {
   return part?.value ?? '';
 }
 
-const pad = (n: number) => String(n).padStart(2, '0');
-
-function wallClockParts(ms: number, timeZone: string | undefined) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(ms);
-  const value = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((p) => p.type === type)?.value);
-  return {
-    year: value('year'),
-    month: value('month'),
-    day: value('day'),
-    hour: value('hour'),
-    minute: value('minute'),
-    second: value('second'),
-  };
-}
-
-/** Epoch ms → a `datetime-local` input value in the selected zone, or in `timeZone` (`2026-01-15T20:00:00`). */
+/** Epoch ms → a `datetime-local` input value: what a clock in `timeZone` shows (`2026-01-15T20:00:00`). */
 export function toLocalInput(ms: number, timeZone = activeTimeZone()): string {
-  const p = wallClockParts(ms, timeZone);
-  return `${p.year}-${pad(p.month)}-${pad(p.day)}T${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}`;
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    })
+      .formatToParts(ms)
+      .map(({ type, value }) => [type, value]),
+  );
+  return `${parts.year!.padStart(4, '0')}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}`;
 }
 
-function offsetAt(instantMs: number, timeZone: string | undefined): number {
-  const p = wallClockParts(instantMs, timeZone);
-  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(instantMs / 1000) * 1000;
+const DAY_MS = 86_400_000;
+
+/**
+ * The instant at which a clock in `timeZone` shows `local` (`2026-01-15T20:00:00`).
+ *
+ * The clock is ahead of UTC by the offset in force either the day before or
+ * the day after; the two differ only around a clock change. A time the clock
+ * shows twice is the earlier one. A time it skips is read with the offset from
+ * before the change, which moves it forward by the length of the gap, as
+ * `new Date(y, m, d, …)` does.
+ */
+function instantOf(local: string, timeZone: string): number {
+  const asUtc = Date.parse(`${local}Z`);
+  if (Number.isNaN(asUtc)) return Number.NaN;
+  const offsetAt = (ms: number) => Date.parse(`${toLocalInput(ms, timeZone)}Z`) - ms;
+  const withOffsetBefore = asUtc - offsetAt(asUtc - DAY_MS);
+  const withOffsetAfter = asUtc - offsetAt(asUtc + DAY_MS);
+  const shown = [withOffsetBefore, withOffsetAfter].filter((ms) => toLocalInput(ms, timeZone) === local);
+  return shown.length > 0 ? Math.min(...shown) : withOffsetBefore;
 }
 
 /**
- * A `datetime-local` value (selected zone) → a UTC RFC 3339 timestamp with
+ * A `datetime-local` value typed in `timeZone` → a UTC RFC 3339 timestamp with
  * whole seconds. A value that already carries a zone (`Z` or an offset) is
  * kept as that instant; a value that does not parse is returned unchanged so
  * the core validator reports it.
  */
-export function localInputToUtc(value: string): string {
+export function localInputToUtc(value: string, timeZone = activeTimeZone()): string {
   const trimmed = value.trim();
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
-  let ms = m
-    ? Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, m[6] === undefined ? 0 : +m[6])
+  const local = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(:\d{2})?$/.exec(trimmed);
+  const ms = local
+    ? instantOf(`${local[1]}${local[2] ?? ':00'}`, timeZone)
     : /(Z|[+-]\d{2}:\d{2})$/i.test(trimmed)
       ? Date.parse(trimmed)
       : Number.NaN;
-  if (m && !Number.isNaN(ms)) {
-    const timeZone = activeTimeZone();
-    // Fixed point offset iteration handles ordinary dates and DST transitions.
-    // For gaps/overlaps where the mapping is not unique, the bounded iteration
-    // produces a stable deterministic instant.
-    for (let i = 0; i < 4; i++)
-      ms =
-        Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, m[6] === undefined ? 0 : +m[6]) - offsetAt(ms, timeZone);
-  }
   if (Number.isNaN(ms)) return trimmed;
   return `${new Date(ms).toISOString().slice(0, 19)}Z`;
+}
+
+/** A `datetime-local` value typed in zone `from` → the same moment as zone `to` shows it. */
+export function convertLocalInput(value: string, from: string, to: string): string {
+  if (from === to) return value;
+  const ms = Date.parse(localInputToUtc(value, from));
+  return Number.isNaN(ms) ? value : toLocalInput(ms, to);
 }
 
 const DID_TOKEN = /did:(?:plc|web):[A-Za-z0-9._:%-]*[A-Za-z0-9_%-]/g;

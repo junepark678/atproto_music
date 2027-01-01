@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
+  convertLocalInput,
+  formatLocalClock,
   formatLocalDate,
   formatLocalTime,
   formatLocalTimeMs,
@@ -22,6 +24,8 @@ const values = (listenedAt: string) => ({
   durationSeconds: '',
   recordingMbid: '',
 });
+
+afterEach(() => setTimeZonePreference('auto'));
 
 describe('web/test/components/local-time.test.ts', () => {
   it('renders times in the pinned UTC zone with the viewer locale formatter', () => {
@@ -77,5 +81,53 @@ describe('web/test/components/local-time.test.ts', () => {
         timeZone: zone,
       }).format(ms),
     );
+    expect(formatLocalClock(instant)).toBe(
+      new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone }).format(ms),
+    );
+  });
+
+  // `new Date` without a zone is the reference: it reads a repeated time as the
+  // earlier one and moves a skipped time forward by the gap.
+  const CLOCK_CHANGES = [
+    ['Europe/Berlin', 'before the repeated hour', '2026-10-25T01:59:59', '2026-10-24T23:59:59Z'],
+    ['Europe/Berlin', 'start of the repeated hour', '2026-10-25T02:00:00', '2026-10-25T00:00:00Z'],
+    ['Europe/Berlin', 'in the repeated hour', '2026-10-25T02:30:00', '2026-10-25T00:30:00Z'],
+    ['Europe/Berlin', 'after the repeated hour', '2026-10-25T03:00:00', '2026-10-25T02:00:00Z'],
+    ['Europe/Berlin', 'before the skipped hour', '2026-03-29T01:59:59', '2026-03-29T00:59:59Z'],
+    ['Europe/Berlin', 'in the skipped hour', '2026-03-29T02:30:00', '2026-03-29T01:30:00Z'],
+    ['Europe/Berlin', 'after the skipped hour', '2026-03-29T03:00:00', '2026-03-29T01:00:00Z'],
+    ['America/New_York', 'in the repeated hour', '2026-11-01T01:30:00', '2026-11-01T05:30:00Z'],
+    ['America/New_York', 'in the skipped hour', '2026-03-08T02:30:00', '2026-03-08T07:30:00Z'],
+    ['Asia/Kolkata', 'on an ordinary day', '2026-01-15T16:30:00', '2026-01-15T11:00:00Z'],
+    ['Australia/Lord_Howe', 'in the repeated half hour', '2026-04-05T01:45:00', '2026-04-04T14:45:00Z'],
+    ['Australia/Lord_Howe', 'in the skipped half hour', '2026-10-04T02:15:00', '2026-10-03T15:45:00Z'],
+  ] as const;
+
+  it.each(CLOCK_CHANGES)('%s as the automatic zone, %s: %s is %s', (zone, _when, local, instant) => {
+    setTimeZone(zone);
+    expect(new Date(local).getTime()).toBe(Date.parse(instant));
+    expect(localInputToUtc(local)).toBe(instant);
+  });
+
+  it.each(CLOCK_CHANGES)('%s as the chosen zone, %s: %s is %s', (zone, _when, local, instant) => {
+    setTimeZonePreference(zone);
+    expect(localInputToUtc(local)).toBe(instant);
+  });
+
+  it.each(['automatic', 'chosen'])('accepts the prefilled time in the repeated hour (%s zone)', (kind) => {
+    if (kind === 'automatic') setTimeZone('Europe/Berlin');
+    else setTimeZonePreference('Europe/Berlin');
+    const now = { nowMs: () => Date.parse('2026-10-25T00:30:00Z') };
+    const form = { ...emptyForm(now), artist: 'Artist', track: 'Track' };
+    expect(form.listenedAt).toBe('2026-10-25T02:30:00');
+    expect(validateForm(form, 'com.example.atmusic', now)).toEqual({});
+    expect(formInput(form).input.listenedAt).toBe('2026-10-25T00:30:00Z');
+  });
+
+  it('converts a typed time between zones and leaves an unfinished one alone', () => {
+    expect(convertLocalInput('2026-01-15T11:00:00', 'UTC', 'America/New_York')).toBe('2026-01-15T06:00:00');
+    expect(convertLocalInput('2026-01-15T11:00', 'UTC', 'Asia/Kolkata')).toBe('2026-01-15T16:30:00');
+    expect(convertLocalInput('2026-01-15T11:00', 'UTC', 'UTC')).toBe('2026-01-15T11:00');
+    expect(convertLocalInput('', 'UTC', 'Asia/Kolkata')).toBe('');
   });
 });
