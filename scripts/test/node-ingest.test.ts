@@ -15,6 +15,7 @@ import {
   deadlineTimer,
   type IngestDependencies,
   NODE_INGEST_ENV,
+  pollRecordIndex,
   recoverPdsCreate,
   runNodeIngest,
   spec,
@@ -72,6 +73,56 @@ const CID_A = 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const CID_B = 'bafyreibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const REV_PRESENT = '3jzfcijpj2z2a';
 const REV_ABSENT = '3jzfcijpj2z2b';
+const STATUS_URI = URI_B;
+
+function controlledClock(start = 0) {
+  let now = start;
+  return { now: () => now, advance: (ms: number) => (now += ms) };
+}
+
+const INDEXING = { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null };
+const PENDING = { uri: STATUS_URI, state: 'pending', indexing: INDEXING };
+
+test('index polling reports missing coverage when a valid pending answer leaves 0.5 ms', async () => {
+  const clock = controlledClock(0.5);
+  const getStatus = vi.fn(async () => PENDING);
+  await expect(
+    pollRecordIndex(STATUS_URI, 0.5, getStatus, clock.now, async () => void clock.advance(0.5)),
+  ).rejects.toThrow('was not indexed within 0.0005 s');
+  expect(getStatus).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['a 500', () => Promise.reject(new Error('GET /api/v1/records/status returned 500')), 'returned 500'],
+  ['a pending answer', async () => PENDING, 'no valid record status received before the deadline'],
+])(
+  'index polling does not report missing coverage when %s is the first answer and arrives late',
+  async (_label, answer, message) => {
+    const clock = controlledClock();
+    const getStatus = async () => {
+      clock.advance(1.5);
+      return answer();
+    };
+    await expect(pollRecordIndex(STATUS_URI, 1, getStatus, clock.now, async () => undefined)).rejects.toThrow(message);
+  },
+);
+
+test.each([
+  ['missing state', { uri: STATUS_URI }, 'malformed record status'],
+  ['another record', { ...PENDING, uri: URI_A }, 'malformed record status'],
+  ['non-string state', { ...PENDING, state: ['excluded'] }, 'malformed record status'],
+  ['unknown with a revision', { ...PENDING, state: 'unknown', revision: REV_PRESENT }, 'malformed record status'],
+  ['negative lag', { ...PENDING, indexing: { ...INDEXING, lagSeconds: -1 } }, 'malformed record status'],
+  ['indexed without a revision', { ...PENDING, state: 'indexed', cid: CID_B, revision: '' }, 'malformed record status'],
+  ['excluded', { ...PENDING, state: 'excluded', reason: 'invalid_record' }, 'app excluded the record'],
+])('index polling fails immediately for a status answer with %s', async (_label, answer, message) => {
+  const clock = controlledClock();
+  const getStatus = vi.fn(async () => answer);
+  await expect(
+    pollRecordIndex(STATUS_URI, 100, getStatus, clock.now, async (ms) => void clock.advance(ms)),
+  ).rejects.toThrow(message);
+  expect(getStatus).toHaveBeenCalledTimes(1);
+});
 
 const goodEnv: Record<string, string> = {
   [NODE_ENV.origin]: 'https://music.atproto-music.org',
@@ -146,7 +197,7 @@ function rootRmProbe(owner: OwnedIngestTestOwner, root: () => string | undefined
     },
     track(path: string, operation: Promise<void>) {
       state.operation = operation;
-      owner.trackOperation('owned-root rm ' + path, operation);
+      owner.trackOperation(`owned-root rm ${path}`, operation);
     },
     succeeded() {
       state.succeeded = true;
@@ -348,6 +399,9 @@ function mockDependencies(
     wrongPdsCreateUri?: boolean;
     mismatchIdentity?: boolean;
     stallStatus?: boolean;
+    neverIndexPdsB?: boolean;
+    failPdsBStatus?: boolean;
+    holdLocalDelete?: boolean;
     malformedAppAck?: boolean;
     wrongProofRecord?: boolean;
     appProofMismatch?: boolean;
@@ -356,6 +410,7 @@ function mockDependencies(
     browserCloseMode?: 'reject' | 'hang';
   } = {},
 ) {
+  const clock = controlledClock();
   const recordStates = new Map<string, string>();
   let externalUri = URI_B;
   let operationPolls = 0;
@@ -443,12 +498,15 @@ function mockDependencies(
         if (path.includes('/records/status?')) {
           if (options.stallStatus) return new Promise<never>(() => {});
           const uri = new URL(path, goodEnv[NODE_ENV.origin]).searchParams.get('uri')!;
+          if (options.failPdsBStatus && uri === externalUri) return { status: 500, json: null };
           return {
             status: 200,
             json: {
-              state: recordStates.get(uri) ?? 'indexed',
+              uri,
+              state: options.neverIndexPdsB && uri === externalUri ? 'pending' : (recordStates.get(uri) ?? 'indexed'),
               cid: uri === URI_A ? CID_A : CID_B,
               revision: REV_PRESENT,
+              indexing: { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null },
             },
           };
         }
@@ -465,7 +523,11 @@ function mockDependencies(
         if (path.endsWith('/local-delete')) {
           return {
             status: 200,
-            json: { id: 'local-delete', state: 'succeeded', updatedAt: '2026-11-03T00:00:00.000Z' },
+            json: {
+              id: 'local-delete',
+              state: options.holdLocalDelete ? 'running' : 'succeeded',
+              updatedAt: '2026-11-03T00:00:00.000Z',
+            },
           };
         }
         throw new Error(`unexpected browser request ${method} ${path} with ${JSON.stringify(body)}`);
@@ -555,7 +617,8 @@ function mockDependencies(
       };
     }),
     now: () => new Date('2026-11-03T00:00:02.000Z'),
-    sleep: async () => undefined,
+    monotonicNow: clock.now,
+    sleep: async (ms) => void clock.advance(ms),
     checkIdentityPds: async (did) => {
       if (options.mismatchIdentity && did === DID_B) throw new Error('identity PDS mismatch');
     },
@@ -563,20 +626,76 @@ function mockDependencies(
   return { deps, browserCalls, browserRequests, state, deletePosts: () => ({ appDeletePosts, pdsDeletePosts }) };
 }
 
-test('zero-network preflight blocks and names missing Node inputs', async () => {
+test('missing Jetstream coverage reference blocks before any write or browser launch', async () => {
   const capture = ioCapture();
-  const run = vi.fn(spec.run);
-  expect(await runNodeGate({ ...spec, run }, {}, capture.io)).toBe(2);
+  const { deps, browserCalls, deletePosts } = mockDependencies();
+  const env = { ...goodEnv };
+  delete env[ENV.jetstreamCoverageRef];
+  const run = vi.fn((context: NodeGateContext) => runNodeIngest(context, deps));
+  expect(await runNodeGate({ ...spec, run }, env, capture.io)).toBe(2);
   const evidence = JSON.parse(capture.output().stdout) as { result: string; missing: string[] };
   expect(evidence.result).toBe('blocked');
-  expect(evidence.missing).toEqual(
-    expect.arrayContaining([
-      expect.stringContaining(NODE_ENV.origin),
-      expect.stringContaining(ENV.didA),
-      expect.stringContaining(NODE_INGEST_ENV.appPasswordB),
-    ]),
-  );
+  expect(evidence.missing.some((item) => item.includes(ENV.jetstreamCoverageRef))).toBe(true);
   expect(run).not.toHaveBeenCalled();
+  expect(browserCalls.launched).toBe(0);
+  expect(deletePosts()).toEqual({ appDeletePosts: 0, pdsDeletePosts: 0 });
+});
+
+test('coverage claim with an unindexed independent write fails with named evidence and cleans up PDS B', async () => {
+  const { deps, browserCalls, browserRequests, deletePosts } = mockDependencies({ neverIndexPdsB: true });
+  const capture = ioCapture();
+  const ingestSpec = { ...spec, run: (context: NodeGateContext) => runNodeIngest(context, deps) };
+  const env = { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' };
+
+  expect(await runNodeGate(ingestSpec, env, capture.io)).toBe(1);
+
+  const evidence = JSON.parse(capture.output().stdout) as {
+    schemaVersion: number;
+    result: string;
+    subjects: Array<{ did: string; uri: string | null; unresolved?: boolean }>;
+    results: { coverageFailure?: Record<string, unknown> };
+    cleanup: string;
+    failures: string[];
+  };
+  expect(evidence.schemaVersion).toBe(3);
+  expect(evidence.result).toBe('failed');
+  expect(evidence.results.coverageFailure).toEqual({
+    outcome: 'indexing_unavailable',
+    did: DID_B,
+    reason: 'not_indexed_before_deadline',
+    appCreateCallsForDid: 0,
+  });
+  expect(evidence.failures).toContain('Node ingest failed during PDS B scrobble indexing');
+  const externalSubject = evidence.subjects.find((subject) => subject.did === DID_B);
+  expect(externalSubject).toMatchObject({
+    uri: expect.stringMatching(new RegExp(`^at://${DID_B}/`)),
+    unresolved: false,
+  });
+  expect(
+    browserRequests.filter((request) => request.path === '/api/v1/scrobbles' && request.method === 'POST'),
+  ).toHaveLength(1);
+  expect(browserCalls.launched).toBe(1);
+  expect(deletePosts()).toMatchObject({ appDeletePosts: 1, pdsDeletePosts: 1 });
+  expect(evidence.cleanup).toContain(`${externalSubject?.uri} deleted and reconciled absent (pdsB)`);
+});
+
+test('an app error while waiting for the independent write is not reported as missing coverage', async () => {
+  const { deps } = mockDependencies({ failPdsBStatus: true });
+  const capture = ioCapture();
+  const ingestSpec = { ...spec, run: (context: NodeGateContext) => runNodeIngest(context, deps) };
+  expect(await runNodeGate(ingestSpec, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' }, capture.io)).toBe(1);
+  const evidence = JSON.parse(capture.output().stdout) as { failures: string[]; results: Record<string, unknown> };
+  expect(evidence.failures).toContain('Node ingest failed during PDS B scrobble indexing');
+  expect(evidence.results.coverageFailure).toBeUndefined();
+});
+
+test('cleanup sends the PDS B delete while the app A delete operation is still pending', async () => {
+  const { deps, deletePosts } = mockDependencies({ failPdsBStatus: true, holdLocalDelete: true });
+  const failures: string[] = [];
+  const cleanup: string[] = [];
+  await runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' }), deps);
+  expect(deletePosts()).toMatchObject({ appDeletePosts: 1, pdsDeletePosts: 1 });
+  expect(failures).toContain('Node ingest failed during PDS B scrobble indexing');
 });
 
 test.each([undefined, '', '60'])(
@@ -635,6 +754,7 @@ test('mocked app UI and PDS flow emits verifier-compatible CID and absence field
     statusCid: CID_A,
     indexedCid: CID_A,
     verifiedCid: CID_A,
+    indexedRevision: REV_PRESENT,
     lagMs: 2000,
   });
   expect(result.results.externalPublish).toMatchObject({
@@ -643,7 +763,9 @@ test('mocked app UI and PDS flow emits verifier-compatible CID and absence field
     statusCid: CID_B,
     indexedCid: CID_B,
     verifiedCid: CID_B,
+    indexedRevision: REV_PRESENT,
   });
+  expect(result.results.coverageFailure).toBeUndefined();
   expect(result.results.deleteReconcile).toEqual([
     expect.objectContaining({ uri: URI_A, via: 'app', absentVerified: true, method: 'exclusionProof' }),
     expect.objectContaining({ via: 'pdsB', absentVerified: true, method: 'exclusionProof' }),

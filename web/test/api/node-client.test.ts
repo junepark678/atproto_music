@@ -97,4 +97,28 @@ describe('Node v1.2 API client methods', () => {
       fetcher.mockRestore();
     }
   });
+
+  it('propagates missing-CSRF 403 csrf_failed without retrying the mutation', async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const client = new ApiClient({
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return Response.json(
+          {
+            error: {
+              code: 'csrf_failed',
+              message: 'CSRF validation failed.',
+              requestId: '00000000-0000-4000-8000-000000000111',
+            },
+          },
+          { status: 403 },
+        );
+      },
+    });
+    await expect(
+      client.createScrobble({ artist: 'Artist', track: 'Track' }, '', 'key-missing-csrf', did),
+    ).rejects.toMatchObject({ code: 'csrf_failed', status: 403 });
+    expect(calls).toHaveLength(1);
+    expect(new Headers(calls[0]?.init.headers).get('X-CSRF-Token')).toBe('');
+  });
 });

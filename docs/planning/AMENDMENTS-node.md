@@ -215,7 +215,7 @@ Each section lists the cases of one leaf whose ADR 0004 retirement cited a super
 
 | Case | Was | Disposition |
 | --- | --- | --- |
-| `packaged_shutdown` | `retired:D` (superseded by B16) | `scripts/test/build-server.test.ts › the bundled main.mjs started with --init on a temporary state directory answers /health/ready, then on SIGTERM sends STOPPING=1 and exits 0 within 30 s` (N3-07, wave 3) |
+| `packaged_shutdown` | `retired:D` (superseded by B16) | `scripts/test/build-server.test.ts › packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM` (N3-07, wave 3) |
 | `static_elf` | `retired:A19` (superseded by B11) | `retired:B11`: a release is a git sha plus the Node bundle SHA-256 run by the system Node 26; no product ELF executable exists to inspect for an interpreter. |
 
 ### M1.3.1 Define SQLite schema and invariant constraints
@@ -256,7 +256,7 @@ Each section lists the cases of one leaf whose ADR 0004 retirement cited a super
 
 | Case | Was | Disposition |
 | --- | --- | --- |
-| `drain_timeout` | `retired:D` (superseded by B16) | `worker/test/node/shutdown.test.ts › a request still running when the injected drain window ends after SIGTERM is aborted, the database is closed and exit(0) is called; the production drain window is 25 s` (N3-07, wave 3) |
+| `drain_timeout` | `retired:D` (superseded by B16) | `worker/test/node/outbox/recovery.test.ts › drain_timeout_before_send closes the listener and restart completes one durable PDS write` (N3-07, wave 3) |
 
 ### M2.1.3 Discover PDS and OAuth issuer metadata
 

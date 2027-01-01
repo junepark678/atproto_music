@@ -22,6 +22,7 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   payload_too_large: 'The request body exceeds the configured size limit.',
   validation_failed: 'A request field is invalid.',
   identity_mismatch: 'The handle and DID do not verify in both directions.',
+  csrf_failed: 'CSRF validation failed.',
   rate_limited: 'The request rate limit was exceeded.',
   internal_error: 'An internal error occurred.',
   upstream_error: 'The upstream request permanently failed.',

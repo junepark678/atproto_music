@@ -215,6 +215,22 @@ function get(port: number, path: string): Promise<Answer> {
   });
 }
 
+function post(port: number, path: string): Promise<Answer> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ method: 'POST', host: '127.0.0.1', port, path, agent: false }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => {
+        body += c;
+      });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 function accepts(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect({ host: '127.0.0.1', port });
@@ -238,16 +254,63 @@ function databaseReleased(path: string): boolean {
 }
 
 describe('shutdown', () => {
-  it('SIGTERM closes the listener, lets an in-flight request finish within the injected drain window, closes Jetstream with 1000, closes the database and calls exit(0)', async () => {
-    const slow = slowRoute();
-    const s = await startServer(slow.route);
+  it('drain_success: SIGTERM closes the listener, lets an in-flight write finish, and all three acknowledged writes remain after reopening the same database', async () => {
+    // Two writes finish before the signal; the third is still in flight when it arrives.
+    const entered = deferred();
+    const release = deferred();
+    let activeDb: Db | null = null;
+    const writeRoute: RouteDef = {
+      method: 'POST',
+      pattern: '/api/v1/write',
+      handler: async (req) => {
+        if (activeDb === null) throw new Error('database is not ready');
+        const id = new URL(req.url).searchParams.get('id')!;
+        if (id === 'write-three') {
+          entered.resolve();
+          await release.promise;
+        }
+        insertOperation(
+          activeDb,
+          {
+            id,
+            did: 'did:plc:shutdownshutdownshutdown',
+            kind: 'scrobble.create',
+            origin: 'web',
+            collection: 'com.example.atmusic.scrobble',
+            rkey: `3m7${id}`,
+            prepared: {
+              record: {
+                $type: 'com.example.atmusic.scrobble',
+                artist: 'Test artist',
+                track: id,
+                listenedAt: '2026-01-15T11:59:00Z',
+              },
+              digest: id.padEnd(64, '0'),
+            },
+            dueAt: fixedClock().nowMs() + 60_000,
+          },
+          fixedClock().nowMs(),
+        );
+        return new Response(id, { status: 201 });
+      },
+    };
+    const s = await startServer(writeRoute);
+    activeDb = s.server.db as unknown as Db;
+    s.server.db.run(
+      `INSERT INTO accounts(did, username, oauth_status, import_share_pct, daily_listen_cap, created_at_ms, updated_at_ms)
+       VALUES ('did:plc:shutdownshutdownshutdown', 'shutdown-owner', 'active', 50, 3000, ?, ?)`,
+      fixedClock().nowMs(),
+      fixedClock().nowMs(),
+    );
     const port = s.server.address.port;
     expect(s.jetstream.links).toHaveLength(1);
     expect(s.jetstream.links[0]?.closes).toEqual([]);
     expect(databaseReleased(s.dbPath)).toBe(false);
 
-    const inFlight = get(port, '/api/v1/test/slow');
-    await slow.entered.promise;
+    for (const id of ['write-one', 'write-two'])
+      expect(await post(port, `/api/v1/write?id=${id}`)).toEqual({ status: 201, body: id });
+    const inFlight = post(port, '/api/v1/write?id=write-three');
+    await entered.promise;
     const signalledAt = Date.now();
     s.signals.emit('SIGTERM');
     // The listener closes at once: new connections are refused.
@@ -255,14 +318,11 @@ describe('shutdown', () => {
     while ((await accepts(port)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
     expect(await accepts(port)).toBe(false);
     expect(s.exits).toEqual([]);
-    // The request finishes inside the window.
-    await new Promise((r) => setTimeout(r, 50));
-    slow.release.resolve();
-    expect(await inFlight).toEqual({ status: 200, body: 'done' });
+    release.resolve();
+    expect(await inFlight).toEqual({ status: 201, body: 'write-three' });
     expect(await s.result).toBe(0);
     expect(Date.now() - signalledAt).toBeLessThan(DRAIN_MS + 2_000);
     expect(s.exits).toEqual([0]);
-    expect(slow.aborted()).toBe(false);
     expect(s.jetstream.links[0]?.closes.map((c) => c.code)).toEqual([1000]);
     expect(databaseReleased(s.dbPath)).toBe(true);
     expect(s.notes).toContain('STOPPING=1');
@@ -274,9 +334,45 @@ describe('shutdown', () => {
     // The order: listener, Jetstream, database.
     expect(events.indexOf('shutdown.started')).toBeLessThan(events.indexOf('sqlite.closed'));
     expect(events.indexOf('sqlite.closed')).toBeLessThan(events.indexOf('shutdown.completed'));
+    const restarted = await startServer(writeRoute, s.dir);
+    const durable = restarted.server.db.all<{ id: string }>(
+      "SELECT id FROM operations WHERE id LIKE 'write-%' ORDER BY id",
+    );
+    expect(durable).toEqual([{ id: 'write-one' }, { id: 'write-three' }, { id: 'write-two' }]);
+    await restarted.server.shutdown('SIGTERM');
+    await restarted.result;
   });
 
-  it('a request still running when the injected drain window ends after SIGTERM is aborted, the database is closed and exit(0) is called; the production drain window is 25 s', async () => {
+  it('harness_isolation starts two composed listeners with separate databases and keeps their durable writes isolated', async () => {
+    const first = await startServer({
+      method: 'GET',
+      pattern: '/api/v1/write',
+      handler: async () => new Response('first'),
+    });
+    const second = await startServer({
+      method: 'GET',
+      pattern: '/api/v1/write',
+      handler: async () => new Response('second'),
+    });
+    expect(first.dbPath).not.toBe(second.dbPath);
+    expect(first.server.address.port).not.toBe(second.server.address.port);
+    expect(await get(first.server.address.port, '/api/v1/write')).toEqual({ status: 200, body: 'first' });
+    expect(await get(second.server.address.port, '/api/v1/write')).toEqual({ status: 200, body: 'second' });
+    first.server.db.run('CREATE TABLE harness_marker (value TEXT NOT NULL)');
+    first.server.db.run('INSERT INTO harness_marker VALUES (?)', 'first');
+    second.server.db.run('CREATE TABLE harness_marker (value TEXT NOT NULL)');
+    second.server.db.run('INSERT INTO harness_marker VALUES (?)', 'second');
+    expect(first.server.db.all<{ value: string }>('SELECT value FROM harness_marker')).toEqual([{ value: 'first' }]);
+    expect(second.server.db.all<{ value: string }>('SELECT value FROM harness_marker')).toEqual([{ value: 'second' }]);
+    await first.server.shutdown('SIGTERM');
+    await first.result;
+    await second.server.shutdown('SIGTERM');
+    await second.result;
+    expect(databaseReleased(first.dbPath)).toBe(true);
+    expect(databaseReleased(second.dbPath)).toBe(true);
+  });
+
+  it('a request still running when the injected drain window ends after SIGTERM is aborted, reports unfinished durable write operations, closes the database and exits; reopening the same database preserves the queued hint and operation; the production drain window is 25 s', async () => {
     const slow = slowRoute();
     const s = await startServer(slow.route);
     cleanups.push(async () => slow.release.resolve());
@@ -297,29 +393,35 @@ describe('shutdown', () => {
       fixedClock().nowMs(),
       fixedClock().nowMs(),
     );
-    const pendingOperationId = 'pending-after-drain-timeout';
-    insertOperation(
-      db,
-      {
-        id: pendingOperationId,
-        did: pendingDid,
-        kind: 'scrobble.create',
-        origin: 'web',
-        collection: 'com.example.atmusic.scrobble',
-        rkey: '3m7testshutdown',
-        prepared: {
-          record: {
-            $type: 'com.example.atmusic.scrobble',
-            artist: 'Test artist',
-            track: 'Pending after timeout',
-            listenedAt: '2026-01-15T11:59:00Z',
-          },
-          digest: 'a'.repeat(64),
-        },
-        dueAt: fixedClock().nowMs() + 60_000,
-      },
-      fixedClock().nowMs(),
+    const operationIds = ['queued', 'running', 'blocked', 'succeeded', 'failed', 'cancelled'].map(
+      (state) => `pending-${state}`,
     );
+    for (const [index, state] of ['queued', 'running', 'blocked', 'succeeded', 'failed', 'cancelled'].entries()) {
+      insertOperation(
+        db,
+        {
+          id: operationIds[index]!,
+          did: pendingDid,
+          kind: 'scrobble.create',
+          origin: 'web',
+          collection: 'com.example.atmusic.scrobble',
+          rkey: `3m7test${index}`,
+          prepared: {
+            record: {
+              $type: 'com.example.atmusic.scrobble',
+              artist: 'Test artist',
+              track: `Pending ${state}`,
+              listenedAt: '2026-01-15T11:59:00Z',
+            },
+            digest: `${index}`.repeat(64),
+          },
+          dueAt: fixedClock().nowMs() + 60_000,
+        },
+        fixedClock().nowMs(),
+      );
+      if (state !== 'queued')
+        s.server.db.run('UPDATE operations SET state = ? WHERE id = ?', state, operationIds[index]!);
+    }
     enqueueHints(db, [pendingHint]);
     const port = s.server.address.port;
     const inFlight = get(port, '/api/v1/test/slow').then(
@@ -342,7 +444,7 @@ describe('shutdown', () => {
     expect(databaseReleased(s.dbPath)).toBe(true);
     expect(s.jetstream.links[0]?.closes.map((c) => c.code)).toEqual([1000]);
     const expired = s.log.logs.find((l) => l.event === 'shutdown.drain_expired');
-    expect(expired).toMatchObject({ inFlight: 1, drainMs: DRAIN_MS });
+    expect(expired).toMatchObject({ inFlight: 1, unfinishedWriteOperations: 3, drainMs: DRAIN_MS });
     expect(s.log.logs.find((l) => l.event === 'shutdown.completed')?.drained).toBe(false);
 
     // The in-flight HTTP operation was aborted, but independently committed queued work survives close/reopen/recompose.
@@ -352,11 +454,18 @@ describe('shutdown', () => {
       'at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.feed.post/3m7testshutdown',
     ]);
     expect(
-      restarted.server.db.one<{ id: string; did: string; state: string; attempts: number }>(
-        'SELECT id, did, state, attempts FROM operations WHERE id = ?',
-        pendingOperationId,
+      restarted.server.db.all<{ id: string; did: string; state: string; attempts: number }>(
+        'SELECT id, did, state, attempts FROM operations WHERE id IN (?, ?, ?, ?, ?, ?) ORDER BY id',
+        ...operationIds,
       ),
-    ).toEqual({ id: pendingOperationId, did: pendingDid, state: 'blocked', attempts: 0 });
+    ).toEqual([
+      { id: 'pending-blocked', did: pendingDid, state: 'blocked', attempts: 0 },
+      { id: 'pending-cancelled', did: pendingDid, state: 'cancelled', attempts: 0 },
+      { id: 'pending-failed', did: pendingDid, state: 'failed', attempts: 0 },
+      { id: 'pending-queued', did: pendingDid, state: 'blocked', attempts: 0 },
+      { id: 'pending-running', did: pendingDid, state: 'running', attempts: 0 },
+      { id: 'pending-succeeded', did: pendingDid, state: 'succeeded', attempts: 0 },
+    ]);
 
     // The production window: 25 s, the default of both the config and the drain.
     expect(PRODUCTION_DRAIN_MS).toBe(25_000);
@@ -391,10 +500,11 @@ describe('shutdown', () => {
     const exits: number[] = [];
     const pending = get(bridge.address?.port ?? 0, '/').catch(() => null);
     while (tracker.active() === 0) await new Promise((r) => setTimeout(r, 2));
-    await createShutdown({
+    const shutdown = createShutdown({
       server: bridge,
       tracker,
       notifier: { stopping: async () => {}, flush: async () => {} },
+      unfinishedWriteOperations: () => 0,
       timers: recording,
       log: captureLog().logger,
       exit: (code) => exits.push(code),
@@ -402,10 +512,69 @@ describe('shutdown', () => {
       stopTimers: async () => {},
       closeServices: async () => {},
       closeDb: () => {},
-    }).shutdown();
+    });
+    try {
+      await shutdown.shutdown();
+    } finally {
+      if (bridge.server.listening) await bridge.close();
+    }
     held.resolve();
     await pending;
     expect(delays[0]).toBe(25_000);
     expect(exits).toEqual([0]);
+  });
+
+  it('a failed unfinished-write count is logged as null and does not interrupt server, database, or exit shutdown steps', async () => {
+    const bridge = createServer({
+      publicOrigin: 'https://music.example.test',
+      listen: { host: '127.0.0.1', port: 0 },
+      handler: async () => new Response('ok'),
+    });
+    await bridge.start();
+    const order: string[] = [];
+    const timerHandle = {};
+    const timers: HostTimers = {
+      setTimeout(callback) {
+        queueMicrotask(callback);
+        return timerHandle;
+      },
+      clearTimeout() {},
+      setInterval: () => timerHandle,
+      clearInterval() {},
+    };
+    const log = captureLog();
+    const shutdown = createShutdown({
+      server: {
+        ...bridge,
+        close: async () => {
+          await bridge.close();
+          order.push('server-closed');
+        },
+      },
+      tracker: { active: () => 1, idle: () => new Promise<void>(() => {}) },
+      notifier: { stopping: async () => {}, flush: async () => {} },
+      drainMs: DRAIN_MS,
+      unfinishedWriteOperations: () => {
+        throw new Error('database count failed');
+      },
+      timers,
+      log: log.logger,
+      exit: () => order.push('exit'),
+      closeJetstream: () => {},
+      stopTimers: async () => {},
+      closeServices: async () => {},
+      closeDb: () => order.push('database-closed'),
+    });
+    try {
+      await shutdown.shutdown();
+    } finally {
+      if (bridge.server.listening) await bridge.close();
+    }
+    expect(order).toEqual(['server-closed', 'database-closed', 'exit']);
+    expect(log.logs.find((entry) => entry.event === 'shutdown.drain_expired')).toMatchObject({
+      inFlight: 1,
+      unfinishedWriteOperations: null,
+      drainMs: DRAIN_MS,
+    });
   });
 });

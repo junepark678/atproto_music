@@ -16,7 +16,7 @@ Deployment values: the public origin `https://music.214510.xyz` (so the OAuth `c
 
 ## Prerequisites
 
-- Gentoo with systemd 261, `net-libs/nodejs` 26.12.x (`/usr/bin/node`; node:sqlite links against the system `dev-db/sqlite` 3.54.x), git and npm.
+- Gentoo with systemd 261, `net-libs/nodejs` 26.12.x (`/usr/bin/node`; node:sqlite links against the system `dev-db/sqlite` 3.55.0), git and npm.
 - `loginctl enable-linger` for your user, so the user manager (and atmusic) starts at boot without a login. It is allowed for yourself without authentication on this host (polkit `set-self-linger`).
 - A way for public traffic to reach the port: [exposure.md](exposure.md) (Cloudflare Tunnel recommended).
 
@@ -54,20 +54,29 @@ Startup exits 78 (configuration, never restarted) naming the variable that is wr
 
 ## Upgrades and rollback
 
-This is a generic local-host runbook, not deployment authorization. The current [M6 deployment safety plan](../verification/milestones/m6-deployment-plan.md) is **NO-GO**; do not apply these commands to production unless every plan gate is satisfied and the owner/operator explicitly approves the exact target and impact.
+The deploy timer installs each passing `master` tip by itself (see
+[below](#follow-master-on-an-existing-production-host)). To upgrade now instead
+of waiting for it, start the same service:
 
 ```sh
-cd <checkout> && git fetch && git checkout <new sha>
-atmusic-admin backup                    # optional: the server also takes a pre-migration backup itself
-scripts/install-local.sh                # builds releases/<new sha>, switches current, installs its units
-systemctl --user daemon-reload          # without it systemd keeps the old unit settings
-systemctl --user restart atmusic
-curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
+systemctl --user start atmusic-deploy.service
+journalctl --user -u atmusic-deploy.service -n 20
 ```
 
-`npm ci` never runs inside the sandboxed unit. A migration, if any, runs at the next start, after a pre-migration backup, while systemd extends the start timeout (`TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC`).
+It takes the deployment lock, installs the tip only if its CI passed, restarts
+atmusic and checks readiness. The journal says `<sha> is running and ready`, or
+that it is waiting for passing CI. To take an extra backup first, run
+`node scripts/admin/atmusic-admin.ts backup` in the deployment checkout.
 
-**Conditional rollback (never a routine restore):** a link switch and restart are appropriate only when the exact prior release is retained and independently verified, compatibility of the specific migrated database/schema with that release has been demonstrated, the operator approves, and the restart is followed by the approved health checks. General additive-migration policy does not prove that every previous release can run against every later schema. Only after those checks, create a private temporary directory under `~/.local/lib/atmusic` (for example, `rollback_dir=$(mktemp -d "$HOME/.local/lib/atmusic/.rollback.XXXXXXXX")`), place a relative symlink `releases/<old sha>` at `$rollback_dir/current`, then run `mv -Tf "$rollback_dir/current" "$HOME/.local/lib/atmusic/current"` and remove the now-empty `$rollback_dir`. Follow with `systemctl --user restart atmusic` and health verification. Do not reuse a fixed `current.tmp` pathname. If release identity, schema compatibility, target ownership, or recovery is uncertain, stop and use an owner-approved recovery decision; restoring a backup as routine code rollback could bring back revoked credentials, reuse rotated refresh tokens, or lose acknowledged scrobbles ([backup.md](../backup.md#restore-is-disaster-recovery-only)).
+A migration, if any, runs at startup after a pre-migration backup, while systemd
+extends the start timeout (`TimeoutStartSec=15min` plus
+`EXTEND_TIMEOUT_USEC`).
+
+For code rollback, follow the single [release rollback procedure](../releases.md#rollback).
+It disables the timer, holds the deployment lock, verifies the retained release
+before switching, and leaves the timer disabled until the fix is on `master`. An
+older release can run only if the schema floor allows it (ADR 0005 §3.2). Never
+restore a backup to roll back code.
 
 Old releases can be removed with `git -C <checkout> worktree remove ~/.local/lib/atmusic/releases/<sha>` once you no longer want to roll back to them.
 
@@ -84,9 +93,9 @@ systemctl --user enable --now atmusic-deploy.timer
 systemctl --user start atmusic-deploy.service
 ```
 
-The timer checks GitHub every five minutes and deploys the tip of `origin/master` after the **Backend checks** push workflow passes for that exact commit. The commit must contain the installed release in its history. The deploy service builds an immutable release through `install-local.sh --no-init`, restarts atmusic, and verifies the running release and local readiness. The existing service and database must already be configured. Deployments are logged by `atmusic-deploy.service`.
+The timer checks GitHub roughly every five minutes and deploys the current tip of `origin/master` after the **Backend checks** push workflow passes for that exact commit. It can skip green commits between checks. The commit must contain the installed release in its history. The deploy service builds an immutable release through `install-local.sh --no-init`, restarts atmusic, and verifies the running release and local readiness. The existing service and database must already be configured. Deployments are logged by `atmusic-deploy.service`.
 
-Stop the timer before manual maintenance or rollback with `systemctl --user stop atmusic-deploy.timer`. If an automatic upgrade fails, inspect the deployment and application journals. The prior release is retained for the conditional rollback procedure above. Reinstall the timer and service unit files and reload systemd when their definitions change.
+Before manual maintenance, disable the timer and hold the deployment lock the way the [rollback procedure](../releases.md#rollback) does. Enable the timer again afterwards. If an automatic upgrade fails, inspect the deployment and application journals. The prior release is retained for the conditional rollback procedure above. Reinstall the timer and service unit files and reload systemd when their definitions change.
 
 ## The unit
 
