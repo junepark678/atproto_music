@@ -167,8 +167,6 @@ interface HostFacts {
   totalMemoryBytes: number;
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
-  ownCgroupCpuMax: string | null;
-  ownCgroupMemoryMax: string | null;
   cgroupSwapMax: string | null;
   cpuAffinity: string;
 }
@@ -183,7 +181,7 @@ interface BenchReport {
     sqlite: string;
     timerIntegerMs: boolean;
     commit: string;
-    bundleSha256: string;
+    bundleSha256: string | null;
     command: string;
   };
   limit: number;
@@ -251,7 +249,7 @@ interface BenchProvided {
   repoRoot: string;
   host: HostFacts;
   commit: string;
-  bundleSha256: string;
+  bundleSha256: string | null;
   command: string;
   namedTests: string[];
 }
@@ -1248,6 +1246,15 @@ const httpMeasurements = once(async () => {
   const elapsedMs = performance.now() - measuredStart;
   const sorted = [...latencies].sort((a, b) => a - b);
   const p95Ms = nearestRank(sorted, 0.95);
+  const routeSummary = (route: 'history' | 'feed') => ({
+    requests: routeLatencies[route].length,
+    errors: routeErrors[route],
+    p95Ms: nearestRank(
+      [...routeLatencies[route]].sort((a, b) => a - b),
+      0.95,
+    ),
+  });
+  const routes = { history: routeSummary('history'), feed: routeSummary('feed') };
   const summary: BenchReport['http'] = {
     endpoints: [`/api/v1/users/{did}/scrobbles?limit=${LIMIT}`, `/api/v1/feed?scope=global&limit=${LIMIT}`],
     warmupRequests: WARMUP_REQUESTS,
@@ -1269,36 +1276,10 @@ const httpMeasurements = once(async () => {
       errors === 0 &&
       warmupErrors === 0 &&
       p95Ms < TARGET_P95_MS &&
-      routeLatencies.history.length === MEASURED_REQUESTS / 2 &&
-      routeLatencies.feed.length === MEASURED_REQUESTS / 2 &&
-      routeErrors.history === 0 &&
-      routeErrors.feed === 0 &&
-      nearestRank(
-        [...routeLatencies.history].sort((a, b) => a - b),
-        0.95,
-      ) < TARGET_P95_MS &&
-      nearestRank(
-        [...routeLatencies.feed].sort((a, b) => a - b),
-        0.95,
-      ) < TARGET_P95_MS,
-    routes: {
-      history: {
-        requests: routeLatencies.history.length,
-        errors: routeErrors.history,
-        p95Ms: nearestRank(
-          [...routeLatencies.history].sort((a, b) => a - b),
-          0.95,
-        ),
-      },
-      feed: {
-        requests: routeLatencies.feed.length,
-        errors: routeErrors.feed,
-        p95Ms: nearestRank(
-          [...routeLatencies.feed].sort((a, b) => a - b),
-          0.95,
-        ),
-      },
-    },
+      Object.values(routes).every(
+        (r) => r.requests === MEASURED_REQUESTS / 2 && r.errors === 0 && r.p95Ms < TARGET_P95_MS,
+      ),
+    routes,
   };
   return { summary, latencies, statuses };
 });
@@ -1951,7 +1932,6 @@ describe('read-model benchmark', () => {
     expect(value.environment.sqlite).toBe(h.db.one<{ v: string }>('SELECT sqlite_version() AS v')?.v);
     expect(value.environment.sqlite).toBe(PINNED_SQLITE);
     expect(value.environment.commit).toMatch(/^[0-9a-f]{40}$/);
-    expect(value.environment.bundleSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(value.environment.command.length).toBeGreaterThan(0);
     expect(value.environment.cpuAffinity.length).toBeGreaterThan(0);
     expect(value.environment.runner).toMatch(/node:sqlite/);

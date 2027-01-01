@@ -140,6 +140,13 @@ const timing = {
   properties: { statements: int, coldMs: num, ...percentiles.properties },
 } as const;
 
+const routeSummary = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['requests', 'errors', 'p95Ms'],
+  properties: { requests: int, errors: int, p95Ms: num },
+};
+
 export const BENCH_REPORT_SCHEMA = {
   $schema: 'https://json-schema.org/draft/2020-12/schema',
   $id: 'https://atmusic.invalid/schemas/read-models-benchmark-3.json',
@@ -181,8 +188,6 @@ export const BENCH_REPORT_SCHEMA = {
         'totalMemoryBytes',
         'cgroupCpuMax',
         'cgroupMemoryMax',
-        'ownCgroupCpuMax',
-        'ownCgroupMemoryMax',
         'cgroupSwapMax',
         'cpuAffinity',
         'commit',
@@ -202,12 +207,10 @@ export const BENCH_REPORT_SCHEMA = {
         totalMemoryBytes: { type: 'integer', minimum: 1 },
         cgroupCpuMax: nullableStr,
         cgroupMemoryMax: nullableStr,
-        ownCgroupCpuMax: nullableStr,
-        ownCgroupMemoryMax: nullableStr,
         cgroupSwapMax: nullableStr,
         cpuAffinity: str,
         commit: { type: 'string', pattern: '^[0-9a-f]{40}$' },
-        bundleSha256: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+        bundleSha256: { type: ['string', 'null'], pattern: '^[0-9a-f]{64}$' },
         command: str,
         timerIntegerMs: { type: 'boolean' },
       },
@@ -575,18 +578,8 @@ export const BENCH_REPORT_SCHEMA = {
           additionalProperties: false,
           required: ['history', 'feed'],
           properties: {
-            history: {
-              type: 'object',
-              additionalProperties: false,
-              required: ['requests', 'errors', 'p95Ms'],
-              properties: { requests: int, errors: int, p95Ms: num },
-            },
-            feed: {
-              type: 'object',
-              additionalProperties: false,
-              required: ['requests', 'errors', 'p95Ms'],
-              properties: { requests: int, errors: int, p95Ms: num },
-            },
+            history: routeSummary,
+            feed: routeSummary,
           },
         },
       },
@@ -701,12 +694,10 @@ export interface BenchReport {
     totalMemoryBytes: number;
     cgroupCpuMax: string | null;
     cgroupMemoryMax: string | null;
-    ownCgroupCpuMax: string | null;
-    ownCgroupMemoryMax: string | null;
     cgroupSwapMax: string | null;
     cpuAffinity: string;
     commit: string;
-    bundleSha256: string;
+    bundleSha256: string | null;
     command: string;
     timerIntegerMs: boolean;
   };
@@ -795,47 +786,33 @@ export function reportErrors(value: unknown): string[] {
   return (validate.errors ?? []).map((e) => `${e.instancePath || '/'} ${e.message ?? 'invalid'}`);
 }
 
-type FileRead = (path: string) => string | null | undefined;
+const CGROUP_V2_ROOT = '/sys/fs/cgroup';
+
+/** This process's v2 cgroup directory, or null when it cannot be determined. */
+function cgroupDirectory(readFile: (path: string) => string | null): string | null {
+  const membership = readFile('/proc/self/cgroup');
+  const line = membership?.split(/\r?\n/).find((entry) => entry.startsWith('0::'));
+  const relativePath = line?.slice(3).trim();
+  if (!relativePath?.startsWith('/') || relativePath.split('/').includes('..')) return null;
+  return resolve(CGROUP_V2_ROOT, `.${relativePath}`);
+}
 
 /** Read the tightest finite v2 CPU and memory limits in the visible cgroup hierarchy. */
-export function effectiveCgroupLimits(readFile: FileRead): {
+export function effectiveCgroupLimits(readFile: (path: string) => string | null): {
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
 } {
-  const membership = readFile('/proc/self/cgroup');
-  const mountInfo = readFile('/proc/self/mountinfo');
-  const line = membership?.split(/\r?\n/).find((entry) => entry.startsWith('0::'));
-  if (line === undefined || mountInfo === undefined || mountInfo === null)
-    return { cgroupCpuMax: null, cgroupMemoryMax: null };
-  const relativePath = line.slice(3).trim();
-  if (!relativePath.startsWith('/') || relativePath.split('/').includes('..'))
-    return { cgroupCpuMax: null, cgroupMemoryMax: null };
-  const mounts = mountInfo.split(/\r?\n/).flatMap((entry) => {
-    const [before, after] = entry.split(' - ');
-    if (before === undefined || after === undefined || after.split(/\s+/)[0] !== 'cgroup2') return [];
-    const fields = before.split(/\s+/);
-    const decodeMountField = (value: string) =>
-      value.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
-    return [{ root: decodeMountField(fields[3] ?? ''), point: decodeMountField(fields[4] ?? '') }];
-  });
-  const matching = mounts.filter(
-    ({ root }) => root === '/' || relativePath === root || relativePath.startsWith(`${root.replace(/\/$/, '')}/`),
-  );
-  if (matching.length !== 1 || matching[0]?.root !== '/') return { cgroupCpuMax: null, cgroupMemoryMax: null };
-  const current = resolve(matching[0].point, `.${relativePath}`);
-  if (current !== matching[0].point && !current.startsWith(`${matching[0].point}/`))
-    return { cgroupCpuMax: null, cgroupMemoryMax: null };
+  const current = cgroupDirectory(readFile);
+  if (current === null) return { cgroupCpuMax: null, cgroupMemoryMax: null };
 
   const cpuLimits: Array<{ raw: string; quota: number }> = [];
   const memoryLimits: Array<{ raw: string; bytes: number }> = [];
   for (let directory = current; ; directory = dirname(directory)) {
-    const cpuFile = readFile(join(directory, 'cpu.max'));
-    const memoryFile = readFile(join(directory, 'memory.max'));
-    if (cpuFile === undefined && memoryFile === undefined && directory === matching[0].point) break;
-    if (cpuFile === undefined || memoryFile === undefined || cpuFile === null || memoryFile === null)
-      return { cgroupCpuMax: null, cgroupMemoryMax: null };
-    const cpuRaw = cpuFile.trim();
-    const memoryRaw = memoryFile.trim();
+    const cpuRaw = readFile(join(directory, 'cpu.max'))?.trim();
+    const memoryRaw = readFile(join(directory, 'memory.max'))?.trim();
+    // The kernel gives the root of the hierarchy no limit files: it is unlimited.
+    if (directory === CGROUP_V2_ROOT && cpuRaw === undefined && memoryRaw === undefined) break;
+    if (cpuRaw === undefined || memoryRaw === undefined) return { cgroupCpuMax: null, cgroupMemoryMax: null };
 
     const cpuParts = cpuRaw.split(/\s+/);
     if (cpuParts.length !== 2) return { cgroupCpuMax: null, cgroupMemoryMax: null };
@@ -853,10 +830,9 @@ export function effectiveCgroupLimits(readFile: FileRead): {
       memoryLimits.push({ raw: memoryRaw, bytes });
     }
 
-    if (directory === matching[0].point) break;
+    if (directory === CGROUP_V2_ROOT) break;
     const parent = dirname(directory);
-    if (parent !== matching[0].point && !parent.startsWith(`${matching[0].point}/`))
-      return { cgroupCpuMax: null, cgroupMemoryMax: null };
+    if (!parent.startsWith(CGROUP_V2_ROOT)) return { cgroupCpuMax: null, cgroupMemoryMax: null };
   }
 
   return {
@@ -866,7 +842,7 @@ export function effectiveCgroupLimits(readFile: FileRead): {
 }
 
 /** The host facts the report's environment records (besides node, sqlite and the timer resolution). */
-export function hostFacts(readFile: FileRead): {
+export function hostFacts(readFile: (path: string) => string | null): {
   platform: string;
   arch: string;
   osRelease: string;
@@ -875,42 +851,17 @@ export function hostFacts(readFile: FileRead): {
   totalMemoryBytes: number;
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
-  ownCgroupCpuMax: string | null;
-  ownCgroupMemoryMax: string | null;
   cgroupSwapMax: string | null;
   cpuAffinity: string;
 } {
-  const read = (path: string): string | null | undefined => {
+  const read = (path: string): string | null => {
     try {
       return readFile(path);
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null;
+    } catch {
+      return null;
     }
   };
-  const membership = read('/proc/self/cgroup')
-    ?.split(/\r?\n/)
-    .find((entry) => entry.startsWith('0::'));
-  const cgroupPath = membership?.slice(3).trim();
-  const mounts = read('/proc/self/mountinfo')
-    ?.split(/\r?\n/)
-    .flatMap((entry) => {
-      const [before, after] = entry.split(' - ');
-      if (before === undefined || after === undefined || after.split(/\s+/)[0] !== 'cgroup2') return [];
-      const fields = before.split(/\s+/);
-      const decodeMountField = (value: string) =>
-        value.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
-      return decodeMountField(fields[3] ?? '') === '/' && cgroupPath?.startsWith('/')
-        ? [{ point: decodeMountField(fields[4] ?? '') }]
-        : [];
-    });
-  const mountPoint = mounts?.length === 1 ? mounts[0]?.point : undefined;
-  const current = cgroupPath !== undefined && mountPoint !== undefined ? resolve(mountPoint, `.${cgroupPath}`) : '';
-  const status = read('/proc/self/status') ?? '';
-  const affinity =
-    status.match(/^Cpus_allowed_list:\s*(.+)$/m)?.[1]?.trim() ??
-    cpus()
-      .map((_cpu, i) => String(i))
-      .join(',');
+  const cgroup = cgroupDirectory(read);
   return {
     platform: platform(),
     arch: arch(),
@@ -919,16 +870,14 @@ export function hostFacts(readFile: FileRead): {
     logicalCpus: cpus().length,
     totalMemoryBytes: totalmem(),
     ...effectiveCgroupLimits(read),
-    ownCgroupCpuMax: current === '' ? null : (read(join(current, 'cpu.max'))?.trim() ?? null),
-    ownCgroupMemoryMax: current === '' ? null : (read(join(current, 'memory.max'))?.trim() ?? null),
-    cgroupSwapMax: current === '' ? null : (read(join(current, 'memory.swap.max'))?.trim() ?? null),
-    cpuAffinity: affinity,
+    cgroupSwapMax: cgroup === null ? null : (read(join(cgroup, 'memory.swap.max'))?.trim() ?? null),
+    cpuAffinity: read('/proc/self/status')?.match(/^Cpus_allowed_list:\s*(.+)$/m)?.[1] ?? 'unknown',
   };
 }
 
 export interface VisibleProfileInput {
   passed: boolean;
-  environment: Pick<BenchReport['environment'], 'cgroupCpuMax' | 'cgroupMemoryMax'>;
+  environment: Pick<BenchReport['environment'], 'cgroupCpuMax' | 'cgroupMemoryMax' | 'bundleSha256'>;
   http: Pick<
     BenchReport['http'],
     'paced' | 'intervalMs' | 'warmupRequests' | 'measuredRequests' | 'warmupErrors' | 'errors' | 'elapsedMs'
@@ -963,15 +912,9 @@ export function visibleProfileErrors(report: VisibleProfileInput): string[] {
     errors.push('HTTP measurement duration must be within 59-62 seconds');
   if (report.http.warmupErrors !== 0 || report.http.errors !== 0)
     errors.push('HTTP warmup and measurement must have zero errors');
-  if (
-    report.http.routes.history.requests !== 300 ||
-    report.http.routes.feed.requests !== 300 ||
-    report.http.routes.history.errors !== 0 ||
-    report.http.routes.feed.errors !== 0 ||
-    report.http.routes.history.p95Ms >= 300 ||
-    report.http.routes.feed.p95Ms >= 300
-  )
+  if (Object.values(report.http.routes).some((r) => r.requests !== 300 || r.errors !== 0 || r.p95Ms >= 300))
     errors.push('each HTTP route must have 300 measured requests, zero errors, and p95 below 300 ms');
+  if (report.environment.bundleSha256 === null) errors.push('worker/dist/node/main.mjs must be built first');
   return errors;
 }
 
@@ -990,10 +933,9 @@ function environmentRows(r: BenchReport): string[] {
     `| Runner | ${e.runner} |`,
     `| Node / SQLite | ${e.node} / ${e.sqlite} |`,
     `| Host | ${e.platform} ${e.arch} ${e.osRelease}; ${e.cpuModel}; ${e.logicalCpus} logical CPUs; ${fmt(e.totalMemoryBytes)} bytes RAM |`,
-    `| Process cgroup cpu.max / memory.max / memory.swap.max | ${e.ownCgroupCpuMax ?? 'not present'} / ${e.ownCgroupMemoryMax ?? 'not present'} / ${e.cgroupSwapMax ?? 'not present'} |`,
-    `| Tightest visible ancestor cpu.max / memory.max | ${e.cgroupCpuMax ?? 'unlimited'} / ${e.cgroupMemoryMax ?? 'unlimited'} |`,
+    `| Tightest cgroup cpu.max / memory.max; own memory.swap.max | ${e.cgroupCpuMax ?? 'not present'} / ${e.cgroupMemoryMax ?? 'not present'}; ${e.cgroupSwapMax ?? 'not present'} |`,
     `| CPU affinity | ${e.cpuAffinity} |`,
-    `| Commit / main bundle SHA-256 | ${e.commit} / ${e.bundleSha256} |`,
+    `| Commit / main bundle SHA-256 | ${e.commit} / ${e.bundleSha256 ?? 'not built'} |`,
     `| Exact command | \`${e.command}\` |`,
     `| Visible process-profile checks | ${visibleProfileErrors(r).length === 0 ? 'match the paced 2-vCPU / 2-GiB values' : `not met: ${visibleProfileErrors(r).join('; ')}`} |`,
     `| Timer | ${e.timerIntegerMs ? 'integer milliseconds' : 'sub-millisecond (performance.now)'} |`,

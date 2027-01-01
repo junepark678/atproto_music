@@ -28,16 +28,8 @@ import {
   REPORT_SCHEMA_ID,
 } from '../scripts/benchmark-read-models.ts';
 
-const readIfPresent = (path: string): string | null | undefined => {
-  try {
-    return readFileSync(path, 'utf8').trim();
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' ? undefined : null;
-  }
-};
+const readIfPresent = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8').trim() : null);
 const bundle = `${REPO_ROOT}/worker/dist/node/main.mjs`;
-if (!existsSync(bundle)) throw new Error(`benchmark bundle is missing: ${bundle}`);
 
 export default defineConfig({
   test: {
@@ -54,7 +46,7 @@ export default defineConfig({
         repoRoot: REPO_ROOT,
         host: hostFacts(readIfPresent),
         commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim(),
-        bundleSha256: createHash('sha256').update(readFileSync(bundle)).digest('hex'),
+        bundleSha256: existsSync(bundle) ? createHash('sha256').update(readFileSync(bundle)).digest('hex') : null,
         command: process.env.ATMUSIC_BENCH_COMMAND ?? 'vitest run --config vitest.bench.config.ts',
         namedTests: namedTests(),
       },

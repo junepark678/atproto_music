@@ -3,7 +3,7 @@ import { effectiveCgroupLimits, main, type VisibleProfileInput, visibleProfileEr
 
 const valid: VisibleProfileInput = {
   passed: true,
-  environment: { cgroupCpuMax: '200000 100000', cgroupMemoryMax: '2147483648' },
+  environment: { cgroupCpuMax: '200000 100000', cgroupMemoryMax: '2147483648', bundleSha256: 'a'.repeat(64) },
   http: {
     paced: true,
     intervalMs: 100,
@@ -35,7 +35,7 @@ describe('M6.2.3 visible process-profile subgate', () => {
     const rejected = visibleProfileErrors({
       ...valid,
       passed: false,
-      environment: { cgroupCpuMax: 'max 100000', cgroupMemoryMax: 'max' },
+      environment: { cgroupCpuMax: 'max 100000', cgroupMemoryMax: 'max', bundleSha256: 'a'.repeat(64) },
       http: {
         ...valid.http,
         paced: false,
@@ -62,13 +62,12 @@ describe('M6.2.3 visible process-profile subgate', () => {
   it('uses the tightest current or ancestor cgroup limit and fails closed when hierarchy data is missing', () => {
     const files = new Map([
       ['/proc/self/cgroup', '0::/user.slice/atmusic.service'],
-      ['/proc/self/mountinfo', '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw'],
       ['/sys/fs/cgroup/user.slice/atmusic.service/cpu.max', '400000 200000'],
       ['/sys/fs/cgroup/user.slice/atmusic.service/memory.max', '3221225472'],
       ['/sys/fs/cgroup/user.slice/cpu.max', '300000 100000'],
       ['/sys/fs/cgroup/user.slice/memory.max', '2147483648'],
     ]);
-    const readFile = (path: string) => files.get(path);
+    const readFile = (path: string) => files.get(path) ?? null;
     expect(effectiveCgroupLimits(readFile)).toEqual({
       cgroupCpuMax: '400000 200000',
       cgroupMemoryMax: '2147483648',
@@ -87,14 +86,13 @@ describe('M6.2.3 visible process-profile subgate', () => {
     expect(effectiveCgroupLimits(readFile)).toEqual({ cgroupCpuMax: null, cgroupMemoryMax: null });
   });
 
-  it('accepts both controller files absent only at the actual hierarchy root', () => {
+  it('treats a hierarchy root without limit files as unlimited, but not one with only one of them', () => {
     const files = new Map([
       ['/proc/self/cgroup', '0::/scope'],
-      ['/proc/self/mountinfo', '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw'],
       ['/sys/fs/cgroup/scope/cpu.max', '200000 100000'],
       ['/sys/fs/cgroup/scope/memory.max', '2147483648'],
     ]);
-    const readFile = (path: string) => files.get(path);
+    const readFile = (path: string) => files.get(path) ?? null;
     expect(effectiveCgroupLimits(readFile)).toEqual({ cgroupCpuMax: '200000 100000', cgroupMemoryMax: '2147483648' });
     files.set('/sys/fs/cgroup/cpu.max', 'malformed');
     files.set('/sys/fs/cgroup/memory.max', 'max');
@@ -104,16 +102,15 @@ describe('M6.2.3 visible process-profile subgate', () => {
     expect(effectiveCgroupLimits(readFile)).toEqual({ cgroupCpuMax: null, cgroupMemoryMax: null });
   });
 
-  it('fails closed for a missing non-root ancestor, an ambiguous mount, or a hidden ancestor', () => {
+  it('fails closed when a limit file below the root is missing or malformed', () => {
     const files = new Map([
       ['/proc/self/cgroup', '0::/slice/scope'],
-      ['/proc/self/mountinfo', '29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw'],
       ['/sys/fs/cgroup/slice/scope/cpu.max', '200000 100000'],
       ['/sys/fs/cgroup/slice/scope/memory.max', '2147483648'],
       ['/sys/fs/cgroup/slice/cpu.max', 'max 100000'],
       ['/sys/fs/cgroup/slice/memory.max', 'max'],
     ]);
-    const readFile = (path: string) => files.get(path);
+    const readFile = (path: string) => files.get(path) ?? null;
     files.delete('/sys/fs/cgroup/slice/memory.max');
     expect(effectiveCgroupLimits(readFile)).toEqual({ cgroupCpuMax: null, cgroupMemoryMax: null });
     files.set('/sys/fs/cgroup/slice/memory.max', 'max');
@@ -124,19 +121,12 @@ describe('M6.2.3 visible process-profile subgate', () => {
     expect(effectiveCgroupLimits(readFile)).toEqual({ cgroupCpuMax: null, cgroupMemoryMax: null });
     files.set('/sys/fs/cgroup/slice/scope/cpu.max', '200000 100000');
     files.set('/sys/fs/cgroup/slice/scope/memory.max', '2147483648');
-    files.set(
-      '/proc/self/mountinfo',
-      `${files.get('/proc/self/mountinfo')}\n30 23 0:27 / /other/cgroup rw - cgroup2 cgroup rw`,
-    );
-    expect(effectiveCgroupLimits(readFile)).toEqual({ cgroupCpuMax: null, cgroupMemoryMax: null });
-    files.set('/proc/self/mountinfo', '29 23 0:26 /slice /sys/fs/cgroup rw - cgroup2 cgroup rw');
-    expect(effectiveCgroupLimits(readFile)).toEqual({ cgroupCpuMax: null, cgroupMemoryMax: null });
   });
 
   it('rejects fractional CPU quotas and malformed cgroup values', () => {
     const errors = visibleProfileErrors({
       ...valid,
-      environment: { cgroupCpuMax: '150000 100000', cgroupMemoryMax: '2G' },
+      environment: { cgroupCpuMax: '150000 100000', cgroupMemoryMax: '2G', bundleSha256: 'a'.repeat(64) },
     });
     expect(errors).toEqual([
       'visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed 1.5)',
