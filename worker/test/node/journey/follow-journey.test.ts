@@ -5,6 +5,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { checkResponse } from '../../acceptance/support/openapi';
 import { ALICE, BOB, closeWorlds, SCROBBLE, type Signed, startWorld, T0 } from './world';
 
+interface Listen {
+  uri: string;
+  cid: string;
+  did: string;
+  artist: string;
+  track: string;
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(T0);
@@ -147,11 +155,26 @@ it('public_lists: followers and following hold the confirmed Alice edge while Ca
 it('upstream_offline: with the PDS and Jetstream down, a write stays queued with bounded requests, health is 200 and the feed says stale', async () => {
   const { w, alice } = await startWorld();
   const owner = await w.signIn(alice);
+  const existing = await w.send('POST', '/api/v1/scrobbles', {
+    as: owner,
+    body: { artist: 'Björk', track: 'Old data', listenedAt: '2026-01-15T11:57:00Z' },
+    headers: { 'idempotency-key': 'upstream-offline-existing' },
+  });
+  expect(existing.status).toBe(202);
+  await w.until(() => w.count('scrobbles', 'did = ?', alice.did) === 1);
+  const beforeFeed = await w.send('GET', '/api/v1/feed?scope=global');
+  expect(beforeFeed.status).toBe(200);
+  const old = (beforeFeed.body as { items: Listen[] }).items;
+  expect(old).toMatchObject([{ did: alice.did, artist: 'Björk', track: 'Old data' }]);
+
   const down = { kind: 'status', status: 503, error: 'UpstreamUnavailable', message: 'offline' } as const;
   w.pds.fail({}, down, Number.POSITIVE_INFINITY);
   w.jetstream.faults.add({ nsid: SUBSCRIBE_NSID }, down, Number.POSITIVE_INFINITY);
   for (const c of w.jetstream.live()) c.close(1011, 'fixture outage');
   await w.pump();
+  expect(w.db.one<{ connected: number }>("SELECT connected FROM ingest_checkpoint WHERE stream = 'jetstream'")).toEqual(
+    { connected: 0 },
+  );
 
   const pdsCalls = w.pds.calls.entries.length;
   const jetstreamCalls = w.jetstream.calls.entries.length;
@@ -162,6 +185,7 @@ it('upstream_offline: with the PDS and Jetstream down, a write stays queued with
   });
   expect(accepted.status).toBe(202);
   const { id } = (accepted.body as { operation: { id: string } }).operation;
+  expect(w.count('operations', 'id = ? AND state = ?', id, 'queued')).toBe(1);
   const sent = () => [w.pds.calls.entries.length - pdsCalls, w.jetstream.calls.entries.length - jetstreamCalls];
   const rounds = 12;
   for (let i = 0; i < rounds; i++) {
@@ -184,8 +208,36 @@ it('upstream_offline: with the PDS and Jetstream down, a write stays queued with
 
   expect(await w.send('GET', '/health/live')).toMatchObject({ status: 200, body: { status: 'live' } });
   expect(await w.send('GET', '/health/ready')).toMatchObject({ status: 200, body: { status: 'ready' } });
+  const meta = await w.send('GET', '/api/v1/meta');
+  expect(meta.status).toBe(200);
+  expect(meta.body).toMatchObject({ indexing: { state: 'stale', caughtUp: false } });
   const feed = await w.send('GET', '/api/v1/feed?scope=global');
   expect(feed.status).toBe(200);
   expect(checkResponse('GET', '/api/v1/feed', feed)).toBe('valid');
-  expect(feed.body).toMatchObject({ items: [], indexing: { state: 'stale', caughtUp: false } });
+  expect(feed.body).toMatchObject({ indexing: { state: 'stale', caughtUp: false } });
+  expect((feed.body as { items: Listen[] }).items).toEqual(old);
+  const historyItems = async () => {
+    const history = await w.send('GET', `/api/v1/users/${alice.did}/scrobbles?limit=10`);
+    expect(history.status).toBe(200);
+    return (history.body as { items: Listen[] }).items;
+  };
+  const [kept, ...rest] = await historyItems();
+  expect(rest).toEqual([]);
+  expect(kept).toMatchObject({ uri: old[0]!.uri, cid: old[0]!.cid, track: 'Old data' });
+
+  w.pds.faults.clear();
+  w.jetstream.faults.clear();
+  await w.until(() => w.count('operations', 'id = ? AND state = ?', id, 'succeeded') === 1);
+  await w.until(() => w.count('scrobbles', 'track = ?', 'Unison') === 1);
+  const recoveredFeed = await w.send('GET', '/api/v1/feed?scope=global');
+  expect(recoveredFeed.status).toBe(200);
+  // Exactly the two listens: the one sent after the outage, then the older one unchanged.
+  const recovered = (recoveredFeed.body as { items: Listen[] }).items;
+  expect(recovered).toHaveLength(2);
+  expect(recovered[0]).toMatchObject({ did: alice.did, artist: 'Björk', track: 'Unison' });
+  expect(recovered[1]).toEqual(old[0]);
+  const history = await historyItems();
+  expect(history.map((item) => item.uri)).toEqual(recovered.map((item) => item.uri));
+  expect(history[1]).toEqual(kept);
+  expect(w.pds.calls.count({ nsid: 'com.atproto.repo.createRecord', status: 200 })).toBe(2);
 }, 60_000);

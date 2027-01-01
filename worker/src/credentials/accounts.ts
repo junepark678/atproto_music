@@ -24,8 +24,8 @@
 //   handle, a stale name) does not resolve, so it is never handed out as the
 //   protocol name.
 //
-// "Verified handle" means `users.handle` (the column the identity sweeps keep
-// bidirectionally verified, unique where not NULL), unless the caller passes
+// "Verified handle" means `users.handle` (the column every sign-in and the
+// identity sweeps keep bidirectionally verified, unique where not NULL), unless the caller passes
 // the handle it has just verified itself (the OAuth callback does).
 //
 // The module also holds what the other credential modules share: the deps

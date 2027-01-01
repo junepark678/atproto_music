@@ -39,8 +39,10 @@
 //      exchange (403 `oauth_binding_mismatch`, the state consumed), exchanges
 //      the code and runs the binding check (§5.5): a definite mismatch revokes
 //      the new session (403 `oauth_binding_mismatch`); an identity-resolution
-//      error keeps it and is 502 `oauth_upstream`; an AS-reported error (such
-//      as access_denied) is 303 to `/signin?error=denied`.
+//      error keeps it and is 502 `oauth_upstream`; an AS-reported error is
+//      303 to `/signin?error=denied` (access_denied) or `?error=provider`.
+//      A browser navigation that accepts HTML gets the 403 and 502 refusals as
+//      303 to `/signin?error=<SignInErrorCode>` instead of the JSON body.
 //   2. The sign-in policy on the session's `sub`: a refused DID has its new
 //      OAuth session revoked upstream and deleted, and the answer is 403
 //      `signin_not_allowed` with nothing stored (no account, no users row, no
@@ -51,7 +53,9 @@
 //      snapshot (imports wait for its indexing_state, §11.2). A `busy` answer
 //      (the queue_full condition) is not an error: the import timer or the
 //      outbox's first write admits the DID later. An admitted DID's snapshot
-//      timer is armed at once (`IndexRpc.ensureRunning`).
+//      timer is armed at once (`IndexRpc.ensureRunning`). The handle of the
+//      binding check replaces `users.handle`, so a renamed account is not
+//      shown under its former handle until the next identity sweep.
 //   4. A web session (`__Host-atmusic_session`, bff/sessions.ts) and 303 to
 //      `/`. (The contract's closed AuthStartInput carries no `returnTo`, so
 //      the redirect is always `/`.)
@@ -59,8 +63,9 @@
 // **auth/session** (cookie; no CSRF on GET): `{did, handle, username,
 // csrfToken, status, expiresAt}`, `Cache-Control: no-store`, plus the
 // renewal Set-Cookie when the session was renewed. `handle` is the verified
-// handle the index holds (`users.handle`), else the identity module's cached
-// verified handle, else null; `status` is `active` while the account's OAuth
+// handle the index holds (`users.handle`, which every sign-in and the daily
+// identity sweep refresh), else the identity module's cached verified handle,
+// else null; `status` is `active` while the account's OAuth
 // session is usable and `reauth_required` otherwise.
 //
 // **auth/logout** (cookie plus CSRF): deletes this web session, or every web
@@ -101,14 +106,14 @@
 // `options.oauth`.
 
 import type { DeadlineTimer } from '@atmusic/atproto/net/safe-fetch';
-import { isDisallowedHandleTld, isHandle } from '@atmusic/core/syntax';
+import { isDisallowedHandleTld, isHandle, normalizeHandle } from '@atmusic/core/syntax';
 import { fromMs, toDto } from '@atmusic/core/timestamp';
 import type { Revocations } from '../app/revocations';
 import { clientMetadataFor } from '../bff/client-metadata';
 import { checkOrigin, csrfToken } from '../bff/csrf';
 import { requireSession, type SessionGuardCtx, withSessionCookie } from '../bff/guard';
 import { loadOAuthKeyset, type OAuthKeyset } from '../bff/keyset';
-import { createOAuthService, OAuthFlowError, type OAuthService } from '../bff/oauth-client';
+import { createOAuthService, type OAuthFailureReason, OAuthFlowError, type OAuthService } from '../bff/oauth-client';
 import { type SignInPolicy, signInAllowed } from '../bff/reconcile';
 import { clearSessionCookie, createWebSessions, type WebSessions } from '../bff/sessions';
 import { ensureAccount, getAccount, storedVerifiedHandle } from '../credentials/accounts';
@@ -117,6 +122,7 @@ import { hashToken, newOAuthBindingToken } from '../crypto/tokens';
 import type { Logger } from '../do/contracts';
 import type { Db } from '../do/db';
 import { admit } from '../do/ingest/admission';
+import { storeVerifiedHandle } from '../do/write/account-state';
 import { rateKeyOf } from '../node/client-ip';
 import type { Feature, FeatureContext } from '../node/compose';
 import { createPolicyFetch } from '../node/policy-fetch';
@@ -151,9 +157,18 @@ export const AUTH_START_RATE: Readonly<RateRule> = Object.freeze({ capacity: 10,
 /** Request bodies of the auth routes (x-maxBodyBytes in the contract). */
 export const AUTH_BODY_MAX_BYTES = 65_536;
 
-/** Where the callback sends a signed-in browser, and a refused one. */
+/** Where the callback sends a signed-in browser. */
 export const SIGNED_IN_LOCATION = '/';
-export const DENIED_LOCATION = '/signin?error=denied';
+/** Why a browser is back on /signin; web/src/routes/signin.tsx explains each code. */
+export type SignInErrorCode = 'denied' | 'expired' | 'mismatch' | 'not_allowed' | 'provider';
+
+/** The refusals of a sign-in this browser can no longer finish, as opposed to one that named another account. */
+const STALE_SIGN_IN: ReadonlySet<OAuthFailureReason> = new Set([
+  'state_missing',
+  'state_unknown',
+  'state_expired',
+  'cookie_mismatch',
+]);
 
 const EXPECTED_HANDLE = 'Expected a handle.';
 const HANDLE_UNRESOLVED = 'The handle does not resolve to an account.';
@@ -206,6 +221,39 @@ function redirect(location: string, cookies: readonly string[]): Response {
   const headers = new Headers({ location, 'cache-control': 'no-store' });
   for (const c of cookies) headers.append('set-cookie', c);
   return new Response(null, { status: 303, headers });
+}
+
+function signInErrorRedirect(code: SignInErrorCode, cookies: readonly string[]): Response {
+  return redirect(`/signin?error=${code}`, cookies);
+}
+
+/** A page load by a browser that shows HTML. Browsers without Fetch Metadata send no Sec-Fetch-Mode. */
+function isPageNavigation(headers: Headers): boolean {
+  const mode = headers.get('sec-fetch-mode');
+  return (mode === null || mode === 'navigate') && acceptsHtml(headers.get('accept') ?? '');
+}
+
+/** Whether an Accept header lists `text/html` itself with a quality above zero. */
+function acceptsHtml(accept: string): boolean {
+  return accept.split(',').some((range) => {
+    const [type, ...params] = range.split(';').map((part) => part.trim().toLowerCase());
+    const quality = params.find((param) => param.startsWith('q='));
+    return type === 'text/html' && (quality === undefined || Number(quality.slice(2)) > 0);
+  });
+}
+
+/** The sign-in page's code for a refused callback. */
+function signInErrorOf(error: OAuthFlowError): SignInErrorCode {
+  switch (error.code) {
+    case 'oauth_denied':
+      return error.upstreamError === 'access_denied' ? 'denied' : 'provider';
+    case 'signin_not_allowed':
+      return 'not_allowed';
+    case 'oauth_binding_mismatch':
+      return STALE_SIGN_IN.has(error.reason) ? 'expired' : 'mismatch';
+    default:
+      return 'provider';
+  }
 }
 
 function noContent(cookies: readonly string[]): Response {
@@ -356,13 +404,17 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
   const clear = [clearOAuthBindingCookie()];
   const binding = oauthBindingFromCookies(req.headers.get('cookie'));
   const params = new URL(req.url).searchParams;
+  const refuse = (code: AuthErrorCode, page: SignInErrorCode): Response =>
+    isPageNavigation(req.headers) ? signInErrorRedirect(page, clear) : authErrorResponse(code, ctx.requestId, clear);
 
   let did: string;
   let verifiedHandle: string | null;
+  let startedFrom: string | null;
   try {
     const result = await auth.oauth.callback(params, { bindingHash: binding === null ? null : hashToken(binding) });
     did = result.did;
     verifiedHandle = result.handle;
+    startedFrom = result.startedFrom;
   } catch (error) {
     if (!(error instanceof OAuthFlowError)) {
       log.log('error', 'oauth_callback_failed', { requestId: ctx.requestId, error: errorName(error) });
@@ -371,13 +423,12 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     log.log('warn', 'oauth_callback_refused', { requestId: ctx.requestId, code: error.code, reason: error.reason });
     switch (error.code) {
       case 'oauth_denied':
-        return redirect(DENIED_LOCATION, clear);
+        return signInErrorRedirect(signInErrorOf(error), clear);
       case 'oauth_binding_mismatch':
-        return authErrorResponse('oauth_binding_mismatch', ctx.requestId, clear);
       case 'signin_not_allowed':
-        return authErrorResponse('signin_not_allowed', ctx.requestId, clear);
+        return refuse(error.code, signInErrorOf(error));
       default:
-        return authErrorResponse('oauth_upstream', ctx.requestId, clear);
+        return refuse('oauth_upstream', signInErrorOf(error));
     }
   }
 
@@ -386,13 +437,14 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     if (!signInAllowed(auth.signIn, did)) {
       log.log('warn', 'oauth_callback_refused', { requestId: ctx.requestId, code: 'signin_not_allowed', did });
       await auth.oauth.revoke(did);
-      return authErrorResponse('signin_not_allowed', ctx.requestId, clear);
+      return refuse('signin_not_allowed', 'not_allowed');
     }
 
     const { db, clock } = deps;
     ensureAccount({ db, clock }, { did, verifiedHandle });
     const admitted = admit(db, did, 'notify', clock.nowMs());
     if (admitted.status === 'busy') log.log('info', 'signin_admission_deferred', { did, reason: admitted.reason });
+    recordSignInHandle(db, did, verifiedHandle, startedFrom);
     if (admitted.status === 'admitted') await armSnapshot(ctx, log);
     const issued = auth.sessions.create(did);
     log.log('info', 'signed_in', { requestId: ctx.requestId, did, admission: admitted.status });
@@ -401,6 +453,18 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     // No session cookie; the login-binding cookie is still cleared.
     log.log('error', 'oauth_callback_failed', { requestId: ctx.requestId, did, error: errorName(error) });
     return withCookies(toErrorResponse(error, ctx.requestId), clear);
+  }
+}
+
+/**
+ * Bring `users.handle` up to date with the sign-in. Without a verified handle
+ * (also a failed lookup), a stored one stays only if the sign-in started from
+ * it: auth/start verified that one, so any other is a former handle.
+ */
+function recordSignInHandle(db: Db, did: string, verified: string | null, startedFrom: string | null): void {
+  if (verified !== null && isHandle(verified)) storeVerifiedHandle(db, did, normalizeHandle(verified));
+  else if (startedFrom !== null) {
+    db.run('UPDATE users SET handle = NULL WHERE did = ? AND handle != ?', did, startedFrom);
   }
 }
 

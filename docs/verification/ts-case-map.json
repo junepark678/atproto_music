@@ -623,7 +623,10 @@
     },
     {
       "case": "M3.2.3/five_retries",
-      "target": "worker/test/node/http/writes.test.ts › five identical POSTs with one Idempotency-Key, two of them after the operation succeeded, return one operation and the fake PDS holds one record"
+      "target": "worker/test/node/http/writes.test.ts › five identical POSTs with one Idempotency-Key, two of them after the operation succeeded, return one operation and the fake PDS holds one record",
+      "also": [
+        "scripts/test/node-recovery.test.ts › five_retries: five identical POSTs around an unacknowledged create and restart keep one operation, rkey, PDS record and listen"
+      ]
     },
     {
       "case": "M3.3.1/wrong_owner",
@@ -722,7 +725,10 @@
     },
     {
       "case": "M3.4.2/cursor_faults",
-      "target": "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database"
+      "target": "scripts/test/node-recovery.test.ts › cursor_faults: a cursor taken before SIGKILL continues its traversal without the row inserted above its anchor or the unreturned row deleted since",
+      "also": [
+        "worker/test/read/cursor-http.test.ts › arrival above anchor absent until fresh traversal; deleted unreturned record disappears"
+      ]
     },
     {
       "case": "M3.4.3/live_create_read",
@@ -1059,7 +1065,7 @@
     },
     {
       "case": "M5.3.1/restart_follow",
-      "target": "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome",
+      "target": "worker/test/node/outbox/recovery.test.ts › crash after follow createRecord before local ack reconciles one indexed Alice to Bob edge, both counts and both public lists",
       "also": [
         "packages/core/test/record-key.test.ts › followRkey equals follow_rkeys.json"
       ]
@@ -1157,8 +1163,9 @@
     },
     {
       "case": "M5.4.3/durable_delete",
-      "target": "worker/test/write/apply-record.test.ts › older revision proof after newer delete is noop (no resurrection)",
+      "target": "scripts/test/node-recovery.test.ts › durable_delete: a previously absent record and a delete still awaiting PDS acknowledgement stay hidden across restart",
       "also": [
+        "worker/test/write/apply-record.test.ts › older revision proof after newer delete is noop (no resurrection)",
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume",
         "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome"
       ]
@@ -1312,15 +1319,23 @@
     },
     {
       "case": "M6.3.1/backup_during_write",
-      "target": "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check"
+      "target": "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check",
+      "note": "The test restores that same copy through the real restore CLI into a fresh state directory, then checks integrity and the consistent prefix by comparing scrobbles with users.stats_version."
     },
     {
       "case": "M6.3.1/restore_state",
-      "target": "scripts/test/restore.test.ts › a restored database whose OAuth sessions and linked credentials open with the configured keys reports ready"
+      "target": "scripts/test/restore.test.ts › a restored database whose OAuth sessions and linked credentials open with the configured keys reports ready",
+      "also": [
+        "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint"
+      ],
+      "note": "The restore unit test proves encrypted session opening; the built guarded child process adds the online-backup, process-kill and restore entry point with injected systemd control."
     },
     {
       "case": "M6.3.1/wrong_key",
-      "target": "scripts/test/restore.test.ts › restoring with secrets that lack the backup's encryption key id starts the server, marks undecryptable sessions reauth_required and prints no ciphertext or key material"
+      "target": "scripts/test/restore.test.ts › restoring with secrets that lack the backup's encryption key id starts the server, marks undecryptable sessions reauth_required and prints no ciphertext or key material",
+      "also": [
+        "scripts/test/restore.test.ts › wrong_key_bytes: an existing encryption key id with different bytes fails decryption without altering sealed data, and the right key restores it afterward"
+      ]
     },
     {
       "case": "M6.3.2/export_owner",
@@ -1380,11 +1395,12 @@
     },
     {
       "case": "M6.4.2/packaged_recovery",
-      "target": "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume",
+      "target": "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint",
       "also": [
-        "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database"
+        "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database",
+        "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume"
       ],
-      "note": "Additional current-Node SIGKILL subprocess coverage, with shared production-input guard. Full packaged backup restore/installer acceptance is not established by this target."
+      "note": "The guarded e2e.mjs child runs against deterministic OAuth/PDS fixtures; the journey takes an online backup through the child’s admin socket, SIGKILLs it, invokes the restore entry point with injected systemd control, then restarts the child and checks the exact backup checkpoint and projection before replay. It then replays a fixture commit for the post-backup create and compares Alice’s public history, global feed and stats with her PDS records."
     },
     {
       "case": "M6.4.2/unrun_gate",
@@ -1460,15 +1476,21 @@
     },
     {
       "case": "M7.2.1/signin_success",
-      "target": "web/test/routes/shell.test.tsx › shows server session identity and the re-sign-in notice without browser OAuth state",
+      "target": "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack",
       "also": [
+        "web/test/routes/signin.test.tsx › shows the handle of the session while the new account has no profile yet",
+        "worker/test/node/http/auth.test.ts › a renamed account that signs in again has its new handle in the session at once, without a resolver read per session request",
+        "web/test/routes/shell.test.tsx › shows server session identity and the re-sign-in notice without browser OAuth state",
         "worker/test/node/journey/web-journey.test.ts › sign-in through the fake AS, POST /api/v1/scrobbles, operation succeeded, record indexed and visible in /api/v1/users/{did}/scrobbles"
       ]
     },
     {
       "case": "M7.2.1/signin_failures",
-      "target": "web/test/routes/signin.test.tsx › shows fixed recovery text for callback errors and never renders a code or token",
+      "target": "web/tests/mvp.spec.ts › an unknown handle and a replayed callback each explain themselves and let the user sign in again",
       "also": [
+        "worker/test/node/http/auth.test.ts › a refused callback sends a page load to /signin with a short code and every other client the JSON refusal, with the same cookies and stored rows",
+        "web/test/routes/signin.test.tsx › a refused start tells an unknown handle from a lookup that failed, and lets the user try again",
+        "web/test/routes/signin.test.tsx › shows fixed recovery text for callback errors and never renders a code or token",
         "worker/test/node/bff/oauth-client.test.ts › invalid_grant on refresh deletes the session and marks the account reauth_required; a TransportError keeps the session",
         "web/test/session/client.test.ts › ignores a stale refresh response when a newer refresh has restored the active session",
         "web/test/session/client.test.ts › ignores a stale session body that finishes parsing after a newer refresh",
@@ -1494,8 +1516,9 @@
     },
     {
       "case": "M7.2.2/submit_retry",
-      "target": "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome",
+      "target": "web/tests/publishing.spec.ts › retrying a scrobble whose accepted response was lost repeats its key and publishes one record",
       "also": [
+        "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome",
         "web/test/routes/scrobble.test.tsx › submitting the form posts with a fresh Idempotency-Key and shows queued, published, then indexed from operation and record-status polling"
       ]
     },
@@ -1503,6 +1526,7 @@
       "case": "M7.2.2/poll_terminal",
       "target": "web/test/routes/scrobble.test.tsx › excluded or failed status shows the failure code, stops polling and never shows published success",
       "also": [
+        "web/tests/publishing.spec.ts › a scrobble the PDS refuses for good is shown as failed and never as published",
         "web/test/components/outbox-service.test.ts › refresh notifies subscribers only after server state changes"
       ]
     },
@@ -1530,7 +1554,10 @@
     },
     {
       "case": "M7.3.1/feed_order",
-      "target": "web/test/routes/feed.test.tsx › renders items and loads the next page via the opaque nextCursor"
+      "target": "web/tests/listening.spec.ts › the global feed keeps the server order of the TESTING.md records across pages without duplicates",
+      "also": [
+        "web/test/routes/feed.test.tsx › renders items and loads the next page via the opaque nextCursor"
+      ]
     },
     {
       "case": "M7.3.1/anonymous_following",
@@ -1543,7 +1570,10 @@
     },
     {
       "case": "M7.3.2/profile_stats",
-      "target": "web/test/routes/profile.test.tsx › stats window switch fetches the requested window and renders the server-ranked top lists"
+      "target": "web/tests/listening.spec.ts › each statistics window of the TESTING.md listener shows its exact totals and rankings",
+      "also": [
+        "web/test/routes/profile.test.tsx › stats window switch fetches the requested window and renders the server-ranked top lists"
+      ]
     },
     {
       "case": "M7.3.2/handle_change",
@@ -1551,18 +1581,28 @@
     },
     {
       "case": "M7.3.2/empty_states",
-      "target": "web/test/routes/profile.test.tsx › recordless profiles show explicit empty history and unknown DIDs show not found"
+      "target": "web/tests/listening.spec.ts › a listener without records, a period without albums and an unknown account each say so",
+      "also": [
+        "web/test/routes/profile.test.tsx › recordless profiles show explicit empty history and unknown DIDs show not found"
+      ]
     },
     {
       "case": "M7.3.3/follow_state",
-      "target": "web/test/routes/profile.test.tsx › follow is confirmed only after indexing and a failed unfollow never claims removal",
+      "target": "web/test/routes/profile.test.tsx › following another person stays pending until the index confirms it, and a failed unfollow keeps the follow and can be retried",
       "also": [
+        "web/tests/publishing.spec.ts › a follow waits for its confirmation, and a refused unfollow keeps it and can be retried",
+        "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack",
+        "web/test/routes/profile.test.tsx › follow is confirmed only after indexing and a failed unfollow never claims removal",
         "worker/test/node/outbox/follows.test.ts › follow rkey is f+hex(sha256(subject)); unfollow deletes every matching listed record and keeps unrelated ones; PUT, DELETE, PUT run in order"
       ]
     },
     {
       "case": "M7.3.3/unfollow_failure",
-      "target": "web/test/routes/profile.test.tsx › follow is confirmed only after indexing and a failed unfollow never claims removal"
+      "target": "web/test/routes/profile.test.tsx › following another person stays pending until the index confirms it, and a failed unfollow keeps the follow and can be retried",
+      "also": [
+        "web/tests/publishing.spec.ts › a follow waits for its confirmation, and a refused unfollow keeps it and can be retried",
+        "web/test/routes/profile.test.tsx › follow is confirmed only after indexing and a failed unfollow never claims removal"
+      ]
     },
     {
       "case": "M7.3.3/self_and_auth",
