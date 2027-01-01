@@ -908,7 +908,7 @@ it('federation_process_recovery: second-PDS create/update/delete survive SIGKILL
   }
 }, 120_000);
 
-async function cursorFaultJourney() {
+it('cursor_faults: a cursor taken before SIGKILL continues its traversal without the row inserted above its anchor or the unreturned row deleted since', async () => {
   const w = await world();
   try {
     await w.start();
@@ -1010,7 +1010,7 @@ async function cursorFaultJourney() {
   } finally {
     await w.close();
   }
-}
+}, 120_000);
 
 it('five_retries: five identical POSTs around an unacknowledged create and restart keep one operation, rkey, PDS record and listen', async () => {
   const w = await world();
@@ -1137,7 +1137,7 @@ it('durable_delete: a previously absent record and a delete still awaiting PDS a
     await w.start();
     const retry = (async () => {
       for (let attempt = 0; attempt < 10; attempt++) {
-        const result = await Promise.race([retryHold.reached.then((request) => request), w.pump().then(() => null)]);
+        const result = await Promise.race([retryHold.reached, w.pump().then(() => null)]);
         if (result !== null) return result;
       }
       throw new Error(`delete retry was not sent after restart\n${JSON.stringify(await w.inspect())}`);
@@ -1190,7 +1190,6 @@ it('durable_delete: a previously absent record and a delete still awaiting PDS a
 }, 120_000);
 
 it('packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database', async () => {
-  await cursorFaultJourney();
   const w = await world();
   try {
     await w.start();

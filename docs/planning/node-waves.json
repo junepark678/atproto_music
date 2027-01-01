@@ -1106,6 +1106,7 @@
      "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database",
      "scripts/test/node-recovery.test.ts › packaged_follow_feed_recovery: second-PDS create, update and delete persist through process restarts",
      "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint",
+     "scripts/test/node-recovery.test.ts › cursor_faults: a cursor taken before SIGKILL continues its traversal without the row inserted above its anchor or the unreturned row deleted since",
      "scripts/test/node-recovery.test.ts › five_retries: five identical POSTs around an unacknowledged create and restart keep one operation, rkey, PDS record and listen",
      "scripts/test/node-recovery.test.ts › durable_delete: a previously absent record and a delete still awaiting PDS acknowledgement stay hidden across restart",
      "scripts/test/node-recovery.test.ts › federation_process_recovery: second-PDS create/update/delete survive SIGKILL during proof and converge",
