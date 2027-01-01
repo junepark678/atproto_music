@@ -202,6 +202,11 @@ export class World {
   private current: { server: RunningServer; result: Promise<ExitCode>; signals: EventEmitter } | null = null;
   private readonly users: User[] = [];
 
+  get listenerAddress(): RunningServer['address'] {
+    if (this.current === null) throw new Error('the world is not running');
+    return this.current.server.address;
+  }
+
   constructor(options: WorldOptions = {}) {
     this.options = options;
     this.dir = mkdtempSync(join(tmpdir(), 'atmusic-journey-'));

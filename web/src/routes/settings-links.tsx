@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { addListenbrainzLink, type Link, listLinks, patchLink, startLastfmLink, unlink } from '../api/account';
 import { formatLocalTime, scrubDids } from '../components/format';
+import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import { useAppState } from '../state/store';
 
@@ -196,6 +197,7 @@ export default function SettingsLinks() {
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Connected services</h1>
+        <SettingsNav />
         <SignInPrompt>Sign in to manage connected services.</SignInPrompt>
       </section>
     );
@@ -338,6 +340,7 @@ export default function SettingsLinks() {
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Connected services</h1>
+      <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing connected services.</p>}
       {displayMessage && <p role="status">{displayMessage}</p>}
       {displayError && (
