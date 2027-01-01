@@ -527,9 +527,8 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
       await cleanup();
       return configFailure([{ field: error.variable, message: error.message }]);
     }
-    return fail(EXIT_FAILURE, 'run.listen_failed', `cannot listen (${errorName(error)})`, {
-      error: errorName(error),
-    });
+    const reason = (error as NodeJS.ErrnoException).code ?? errorName(error);
+    return fail(EXIT_FAILURE, 'run.listen_failed', `cannot listen (${reason})`, { error: reason });
   }
 
   // 8. READY=1, the watchdog, the signals.

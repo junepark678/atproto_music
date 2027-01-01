@@ -254,7 +254,10 @@ function databaseReleased(path: string): boolean {
 }
 
 describe('shutdown', () => {
-  it('drain_success acknowledges three distinct writes before SIGTERM and all three remain after reopening the same database', async () => {
+  it('drain_success: SIGTERM closes the listener, lets an in-flight write finish, and all three acknowledged writes remain after reopening the same database', async () => {
+    // Two writes finish before the signal; the third is still in flight when it arrives.
+    const entered = deferred();
+    const release = deferred();
     let activeDb: Db | null = null;
     const writeRoute: RouteDef = {
       method: 'POST',
@@ -262,6 +265,10 @@ describe('shutdown', () => {
       handler: async (req) => {
         if (activeDb === null) throw new Error('database is not ready');
         const id = new URL(req.url).searchParams.get('id')!;
+        if (id === 'write-three') {
+          entered.resolve();
+          await release.promise;
+        }
         insertOperation(
           activeDb,
           {
@@ -300,14 +307,19 @@ describe('shutdown', () => {
     expect(s.jetstream.links[0]?.closes).toEqual([]);
     expect(databaseReleased(s.dbPath)).toBe(false);
 
-    for (const id of ['write-one', 'write-two', 'write-three'])
+    for (const id of ['write-one', 'write-two'])
       expect(await post(port, `/api/v1/write?id=${id}`)).toEqual({ status: 201, body: id });
+    const inFlight = post(port, '/api/v1/write?id=write-three');
+    await entered.promise;
     const signalledAt = Date.now();
     s.signals.emit('SIGTERM');
     // The listener closes at once: new connections are refused.
     const deadline = Date.now() + 1_000;
     while ((await accepts(port)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
     expect(await accepts(port)).toBe(false);
+    expect(s.exits).toEqual([]);
+    release.resolve();
+    expect(await inFlight).toEqual({ status: 201, body: 'write-three' });
     expect(await s.result).toBe(0);
     expect(Date.now() - signalledAt).toBeLessThan(DRAIN_MS + 2_000);
     expect(s.exits).toEqual([0]);

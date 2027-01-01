@@ -124,7 +124,7 @@
       "case": "M1.2.3/packaged_http",
       "target": "scripts/test/build-server.test.ts › packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM",
       "also": [
-        "scripts/test/build-server.test.ts › packaged_bind_retry retries a child only after its output confirms EADDRINUSE",
+        "scripts/test/build-server.test.ts › packaged_bind_retry: an occupied port is reported as EADDRINUSE and the smoke harness retries on a free one",
         "worker/test/http/health-meta.test.ts › live 200; ready 503 when index reports too_new; meta capabilities omit publication without owned prefix"
       ],
       "note": "The Node process migrates before it listens, so an uninitialised process never serves; 503 is asserted at the health route."
@@ -253,7 +253,7 @@
     },
     {
       "case": "M1.4.3/drain_success",
-      "target": "worker/test/node/shutdown.test.ts › drain_success acknowledges three distinct writes before SIGTERM and all three remain after reopening the same database",
+      "target": "worker/test/node/shutdown.test.ts › drain_success: SIGTERM closes the listener, lets an in-flight write finish, and all three acknowledged writes remain after reopening the same database",
       "note": "ADR 0005 §3.10 restores the SIGTERM drain that ADR 0004 §9.3 dropped (N3-07); durability across a restart is close-and-reopen of the same database file plus a recomposed app (N4-03).",
       "also": [
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume"

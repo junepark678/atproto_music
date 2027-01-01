@@ -204,25 +204,19 @@ function startMain(env: Record<string, string>, args: string[] = [], cwd = REPO,
   return { child, output: () => output, exited };
 }
 
-async function startMainAfterVerifiedBindRetry(
-  env: Record<string, string>,
-  ready: () => boolean,
-  args: string[] = [],
-  cwd = REPO,
-  entry = MAIN,
-  verifiedBindCollision?: (attemptEnv: Record<string, string>, output: string) => boolean,
-): Promise<Proc> {
-  let attemptEnv = { ...env };
+/**
+ * Starts main.mjs and waits for READY=1. Another process can take the free port
+ * first, so a bind failure is retried on a new one, and `portOf(f)` follows it.
+ */
+async function startReady(f: Fixture, args: string[] = [], cwd = REPO, entry = MAIN): Promise<Proc> {
   for (let attempt = 0; attempt < 4; attempt++) {
-    const proc = startMain(attemptEnv, args, cwd, entry);
-    await waitFor(() => ready() || proc.child.exitCode !== null, 30_000, 'server startup or bind failure');
-    if (ready()) return proc;
-    const output = proc.output();
-    if (!/EADDRINUSE|address already in use/.test(output) && !verifiedBindCollision?.(attemptEnv, output))
-      throw new Error(`packaged server exited before readiness without a bind collision:\n${proc.output()}`);
-    attemptEnv = { ...attemptEnv, ATMUSIC_LISTEN: `127.0.0.1:${await freePort()}` };
+    const proc = startMain(f.env, args, cwd, entry);
+    await waitFor(() => notes(f).includes('READY=1') || proc.child.exitCode !== null, 30_000, 'READY=1');
+    if (proc.child.exitCode === null) return proc;
+    if (!proc.output().includes('EADDRINUSE')) throw new Error(`main.mjs exited before READY=1:\n${proc.output()}`);
+    f.env.ATMUSIC_LISTEN = `127.0.0.1:${await freePort()}`;
   }
-  throw new Error('packaged server hit EADDRINUSE on all four bounded bind attempts');
+  throw new Error('main.mjs hit EADDRINUSE on all four attempts');
 }
 
 async function runMain(env: Record<string, string>, args: string[] = [], cwd = REPO) {
@@ -461,23 +455,10 @@ describe('build-server and main.mjs', () => {
     const packagedMain = join(extracted, 'worker', 'dist', 'node', 'main.mjs');
     expect(existsSync(packagedMain)).toBe(true);
     const smoke = await fixture();
-    const smokeEnv = { ...smoke.env };
-    delete smokeEnv.ATMUSIC_ASSETS_DIR;
+    delete smoke.env.ATMUSIC_ASSETS_DIR;
     const emptyCwd = mkdtempSync(join(tmpdir(), 'atmusic-candidate-empty-cwd-'));
     dirs.push(emptyCwd);
-    const packaged = await startMainAfterVerifiedBindRetry(
-      smokeEnv,
-      () => notes(smoke).includes('READY=1'),
-      ['--init'],
-      emptyCwd,
-      packagedMain,
-    );
-    await waitFor(
-      () => notes(smoke).includes('READY=1') || packaged.child.exitCode !== null,
-      30_000,
-      'candidate READY=1',
-    );
-    expect(notes(smoke), packaged.output()).toContain('READY=1');
+    const packaged = await startReady(smoke, ['--init'], emptyCwd, packagedMain);
     const packagedReady = await get({ port: portOf(smoke) }, '/health/ready');
     expect([packagedReady.status, JSON.parse(packagedReady.body)]).toEqual([200, { status: 'ready' }]);
     const packagedHome = await get({ port: portOf(smoke) }, '/');
@@ -552,9 +533,7 @@ describe('build-server and main.mjs', () => {
 
   it('the bundled main.mjs started with --init on a temporary state directory answers /health/ready, then on SIGTERM sends STOPPING=1 and exits 0 within 30 s', async () => {
     const f = await fixture();
-    const p = await startMainAfterVerifiedBindRetry(f.env, () => notes(f).includes('READY=1'), ['--init']);
-    await waitFor(() => notes(f).includes('READY=1') || p.child.exitCode !== null, 30_000, 'READY=1');
-    expect(notes(f), p.output()).toContain('READY=1');
+    const p = await startReady(f, ['--init']);
     const ready = await get({ port: portOf(f) }, '/health/ready');
     expect([ready.status, JSON.parse(ready.body)]).toEqual([200, { status: 'ready' }]);
     expect(statSync(f.dbPath).mode & 0o777).toBe(0o600);
@@ -575,17 +554,7 @@ describe('build-server and main.mjs', () => {
     const f = await fixture();
     const emptyCwd = mkdtempSync(join(tmpdir(), 'atmusic-empty-cwd-'));
     dirs.push(emptyCwd);
-    const env = { ...f.env };
-    const p = await startMainAfterVerifiedBindRetry(
-      env,
-      () => notes(f).includes('READY=1'),
-      ['--init'],
-      emptyCwd,
-      MAIN,
-    );
-    await waitFor(() => notes(f).includes('READY=1') || p.child.exitCode !== null, 30_000, 'packaged READY=1');
-    expect(p.child.exitCode, p.output()).toBeNull();
-    expect(notes(f), p.output()).toContain('READY=1');
+    const p = await startReady(f, ['--init'], emptyCwd);
 
     const live = await get({ port: portOf(f) }, '/health/live');
     expect([live.status, JSON.parse(live.body)]).toEqual([200, { status: 'live' }]);
@@ -616,7 +585,7 @@ describe('build-server and main.mjs', () => {
     expect(notes(f)).toContain('STOPPING=1');
   }, 60_000);
 
-  it('packaged_bind_retry retries a child only after its output confirms EADDRINUSE', async () => {
+  it('packaged_bind_retry: an occupied port is reported as EADDRINUSE and the smoke harness retries on a free one', async () => {
     const f = await fixture();
     const occupiedPort = portOf(f);
     const holder = createNetServer();
@@ -625,19 +594,9 @@ describe('build-server and main.mjs', () => {
       holder.listen(occupiedPort, '127.0.0.1', resolveListen);
     });
     try {
-      const p = await startMainAfterVerifiedBindRetry(
-        f.env,
-        () => notes(f).includes('READY=1'),
-        ['--init'],
-        REPO,
-        MAIN,
-        (attemptEnv, output) =>
-          attemptEnv.ATMUSIC_LISTEN === `127.0.0.1:${occupiedPort}` &&
-          holder.listening &&
-          output.includes('"event":"run.listen_failed"'),
-      );
-      expect(notes(f), p.output()).toContain('READY=1');
-      expect(p.output()).not.toMatch(/EADDRINUSE|address already in use/);
+      const p = await startReady(f, ['--init']);
+      expect(portOf(f)).not.toBe(occupiedPort);
+      expect((await get({ port: portOf(f) }, '/health/ready')).status).toBe(200);
       expect(holder.listening).toBe(true);
       expect(p.child.kill('SIGTERM')).toBe(true);
       expect(await p.exited).toMatchObject({ code: 0, signal: null });
@@ -705,9 +664,7 @@ describe('build-server and main.mjs', () => {
 
   it('a second main.mjs on the same database exits 75 database_locked after the production busy timeout even with a different ATMUSIC_ADMIN_SOCKET, and a stale socket file is replaced', async () => {
     const f = await fixture();
-    const first = await startMainAfterVerifiedBindRetry(f.env, () => notes(f).includes('READY=1'), ['--init']);
-    await waitFor(() => notes(f).includes('READY=1') || first.child.exitCode !== null, 30_000, 'READY=1');
-    expect(notes(f), first.output()).toContain('READY=1');
+    const first = await startReady(f, ['--init']);
     const socketA = join(f.dir, 'run', 'atmusic', 'admin.sock');
 
     // The second instance: same database, its own socket and port.
@@ -737,8 +694,7 @@ describe('build-server and main.mjs', () => {
     await expect(get({ socketPath: socketA }, '/admin/status')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
 
     // A new instance replaces the stale socket and serves on it.
-    const thirdEnv = { ...f.env, NOTIFY_SOCKET: join(f.dir, 'notify3') };
-    const third = await startMainAfterVerifiedBindRetry(thirdEnv, () => existsSync(join(f.dir, 'notify3.log')));
+    const third = startMain({ ...f.env, NOTIFY_SOCKET: join(f.dir, 'notify3') });
     await waitFor(
       () => third.output().includes('"event":"run.ready"') || third.child.exitCode !== null,
       30_000,
