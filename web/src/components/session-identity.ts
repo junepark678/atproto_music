@@ -4,18 +4,31 @@
 // for the session DID's profile once per session and record a verified
 // handle. A profile that is not indexed yet (404) leaves the DID alone shown.
 
-import type { Handle } from '@atmusic/core/api-types';
+import type { Profile } from '@atmusic/core/api-types';
 import { useEffect } from 'preact/hooks';
 import type { Session } from '../session/client';
 import { type AppState, useAppState } from '../state/store';
 
 const asked = new WeakMap<AppState, Session>();
 
-/** Records a verified handle for the session DID, when the profile reports one. */
-export function recordVerifiedHandle(state: AppState, did: string, handle: Handle | null): void {
+let lastRequest = 0;
+const recordedRequest = new WeakMap<AppState, number>();
+
+/**
+ * Call when a profile request starts; pass its response to the returned
+ * function, which records the session DID's verified handle. It ignores a
+ * response to a request that began in an earlier session, or that a later
+ * request has already answered.
+ */
+export function handleRecorder(state: AppState): (profile: Profile) => void {
   const session = state.session.value;
-  if (session === null || session.did !== did) return;
-  if (state.handle.value !== handle) state.handle.value = handle;
+  const request = ++lastRequest;
+  return ({ did, handle }) => {
+    if (session === null || state.session.value !== session || session.did !== did) return;
+    if (request < (recordedRequest.get(state) ?? 0)) return;
+    recordedRequest.set(state, request);
+    state.handle.value = handle;
+  };
 }
 
 export function useSessionHandle(): void {
@@ -24,9 +37,6 @@ export function useSessionHandle(): void {
   useEffect(() => {
     if (session === null || asked.get(state) === session) return;
     asked.set(state, session);
-    state.api.profile(session.did).then(
-      (profile) => recordVerifiedHandle(state, profile.did, profile.handle),
-      () => undefined,
-    );
+    state.api.profile(session.did).then(handleRecorder(state), () => undefined);
   }, [state, session]);
 }

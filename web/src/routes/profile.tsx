@@ -24,7 +24,7 @@ import { isPending, OperationStatus, withDueAt } from '../components/operation-s
 import type { OutboxService } from '../components/outbox-service';
 import { usePaged } from '../components/paged';
 import { type ListItem, ScrobbleList, ScrobbleText } from '../components/scrobble-list';
-import { recordVerifiedHandle, useSessionHandle } from '../components/session-identity';
+import { handleRecorder, useSessionHandle } from '../components/session-identity';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt, StaleNotice } from '../components/state-views';
 import { StatsPanel } from '../components/stats-panel';
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
@@ -76,10 +76,11 @@ function ProfileForDid({ did }: { did: Did }) {
   useEffect(() => {
     const abort = new AbortController();
     setLoad({ kind: 'loading' });
+    const recordHandle = handleRecorder(state);
     state.api.profile(did, { signal: abort.signal }).then(
       (profile) => {
         if (abort.signal.aborted) return;
-        recordVerifiedHandle(state, profile.did, profile.handle);
+        recordHandle(profile);
         setLoad({ kind: 'ready', profile, refreshing: false, refreshError: null });
       },
       (error: unknown) => {
@@ -93,9 +94,10 @@ function ProfileForDid({ did }: { did: Did }) {
   /** Re-reads the profile in place (header only; history and statistics stay). */
   const refresh = useCallback(() => {
     setLoad((current) => (current.kind === 'ready' ? { ...current, refreshing: true, refreshError: null } : current));
+    const recordHandle = handleRecorder(state);
     state.api.profile(did).then(
       (profile) => {
-        recordVerifiedHandle(state, profile.did, profile.handle);
+        recordHandle(profile);
         setLoad((current) =>
           current.kind === 'ready' && current.profile.did === did
             ? { kind: 'ready', profile, refreshing: false, refreshError: null }
