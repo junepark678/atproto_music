@@ -821,7 +821,9 @@ function affinityCount(list: string): number | null {
   for (const part of list.split(',')) {
     const m = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(part);
     if (m === null) return null;
-    for (let cpu = Number(m[1]); cpu <= Number(m[2] ?? m[1]); cpu++) ids.add(cpu);
+    const [first, last] = [Number(m[1]), Number(m[2] ?? m[1])];
+    if (last < first) return null;
+    for (let cpu = first; cpu <= last; cpu++) ids.add(cpu);
   }
   return ids.size;
 }

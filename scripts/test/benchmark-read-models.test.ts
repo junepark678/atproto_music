@@ -166,7 +166,7 @@ describe('M6.2.3 visible process-profile subgate', () => {
     expect(visibleProfileErrors({ ...valid, environment: { ...valid.environment, cpuAffinity } })).toEqual([]);
   });
 
-  it.each(['0', '0-2', '0-1,4', '0,0', 'unknown', ''])('rejects the CPU affinity %j', (cpuAffinity) => {
+  it.each(['0', '0-2', '0-1,4', '0-1,7-3', '0,0', 'unknown', ''])('rejects the CPU affinity %j', (cpuAffinity) => {
     expect(visibleProfileErrors({ ...valid, environment: { ...valid.environment, cpuAffinity } })).toEqual([
       `the process must be pinned to exactly 2 CPUs (observed ${cpuAffinity})`,
     ]);

@@ -1407,7 +1407,7 @@
      "worker/test/bench/read-models.bench.test.ts › the benchmark report records node and sqlite versions and has no workerd, wrangler or vitestPlugin field",
      "scripts/test/benchmark-read-models.test.ts › accepts the exact 2-vCPU/2-GiB host and paced 30 s + 60 s request schedule",
      "scripts/test/benchmark-read-models.test.ts › rejects unbounded resources, unpaced requests, the wrong counts, duration, errors, and report verdict",
-     "scripts/test/benchmark-read-models.test.ts › rejects fractional CPU quotas and malformed cgroup values",
+     "scripts/test/benchmark-read-models.test.ts › fails closed when a limit file below the root is missing or malformed",
      "scripts/test/benchmark-read-models.test.ts › uses the tightest current or ancestor cgroup limit and fails closed when hierarchy data is missing"
     ]
    },
