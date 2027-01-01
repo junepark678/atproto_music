@@ -283,7 +283,7 @@ const code = await run({
   // systemd sets LISTEN_PID to the service's own pid.
   env: { ...process.env, LISTEN_PID: String(process.pid) },
   configOptions: { allowFixturePrefix: true },
-  busyTimeoutMs: 200,
+  busyTimeoutMs: 5000,
   drainMs: 200,
   exit: (status) => process.exit(status),
 });
@@ -350,6 +350,45 @@ process.exit(code);
     expect(configuredPortReservation.listening).toBe(true);
     child.kill('SIGTERM');
     expect(await exited).toBe(0);
+
+    // A migration process closes a matching inherited descriptor before it
+    // waits for the database lock, so socket activation cannot queue clients.
+    const lockedFixture = fixture({ env: { ATMUSIC_LISTEN: `127.0.0.1:${await freePort()}` } });
+    mkdirSync(dirname(lockedFixture.dbPath), { recursive: true });
+    const seed = openSqliteDb(lockedFixture.dbPath, { create: true, busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+    migrate(seed);
+    seed.close();
+    const lock = openSqliteDb(lockedFixture.dbPath, { create: false, busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+    const migrationListener = createNetServer();
+    netServers.push(migrationListener);
+    await new Promise<void>((resolve) => migrationListener.listen(0, '127.0.0.1', resolve));
+    const migrationPort = (migrationListener.address() as { port: number }).port;
+    const migrationFd = (migrationListener as unknown as { _handle: { fd: number } })._handle.fd;
+    const migrationChild = spawn(process.execPath, [join(dir, 'entry.mjs'), '--migrate-only'], {
+      stdio: ['ignore', 'pipe', 'pipe', migrationFd],
+      env: { ...lockedFixture.env, LISTEN_PID: '0', LISTEN_FDS: '1' },
+    });
+    let migrationOutput = '';
+    migrationChild.stdout?.on('data', (c: Buffer) => {
+      migrationOutput += c.toString();
+    });
+    migrationChild.stderr?.on('data', (c: Buffer) => {
+      migrationOutput += c.toString();
+    });
+    const migrationExited = new Promise<number | null>((resolve) => migrationChild.on('exit', resolve));
+    await new Promise<void>((resolve) => migrationListener.close(() => resolve()));
+    netServers.splice(netServers.indexOf(migrationListener), 1);
+    // The inherited fd is verified against the child's actual pid by the
+    // entry point's run() environment setup. Probe while the child is waiting
+    // on the exclusive lock, before releasing it.
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(migrationChild.exitCode).toBeNull();
+      expect(await accepts(migrationPort)).toBe(false);
+    } finally {
+      lock.close();
+    }
+    expect(await migrationExited, migrationOutput).toBe(0);
   }, 60_000);
 
   it('startup with an ATMUSIC_ASSETS_DIR lacking index.html exits 78 naming ATMUSIC_ASSETS_DIR and never listens', async () => {
@@ -404,6 +443,64 @@ process.exit(code);
     const again = start(f.env, []);
     const reopened = await again.server;
     expect(readSchemaState(reopened.db).status).toBe('ready');
+  });
+
+  it('--migrate-only validates the complete ledger when the newest version is already recorded without making a backup', async () => {
+    const latest = MIGRATIONS.at(-1)!;
+    for (const corrupt of [
+      (db: ReturnType<typeof openSqliteDb>) =>
+        db.run('UPDATE schema_migrations SET name = ? WHERE version = ?', 'renamed_migration', latest.version),
+      (db: ReturnType<typeof openSqliteDb>) => {
+        db.run('DELETE FROM schema_migrations WHERE version < ?', latest.version);
+        db.exec('DROP TABLE counters');
+      },
+    ]) {
+      const f = fixture();
+      mkdirSync(dirname(f.dbPath), { recursive: true });
+      const db = openSqliteDb(f.dbPath, { create: true, busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+      migrate(db);
+      corrupt(db);
+      const expectedLedger = db.all('SELECT version, name FROM schema_migrations ORDER BY version');
+      const expectedCounters = db.one(
+        "SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'counters'",
+      );
+      db.close();
+
+      const started = start(f.env, ['--migrate-only']);
+      expect(await started.result).toBe(1);
+      expect(started.stderr.join('')).toContain('the migration failed (MigrationLedgerError)');
+      expect(started.stderr.join('')).not.toContain('\n    at ');
+      expect(started.log.logs.some((entry) => entry.event === 'backup.completed')).toBe(false);
+      const reopened = openSqliteDb(f.dbPath, { create: false, busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+      expect(reopened.all('SELECT version, name FROM schema_migrations ORDER BY version')).toEqual(expectedLedger);
+      expect(
+        reopened.one("SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'counters'"),
+      ).toEqual(expectedCounters);
+      reopened.close();
+    }
+  });
+
+  it('an unreadable migration ledger exits through cleanup on startup and --migrate-only', async () => {
+    for (const args of [[], ['--migrate-only']]) {
+      const f = fixture();
+      mkdirSync(dirname(f.dbPath), { recursive: true });
+      const malformed = openSqliteDb(f.dbPath, { create: true, busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+      malformed.exec('CREATE TABLE schema_migrations (not_version TEXT)');
+      malformed.close();
+
+      const started = start(f.env, args);
+      expect(await started.result).toBe(1);
+      expect(started.stderr.join('')).toContain('the migration ledger cannot be read');
+      expect(started.stderr.join('')).not.toContain('\n    at ');
+      expect(started.log.logs.some((entry) => entry.event === 'run.migration_ledger_read_failed')).toBe(true);
+      const reopened = openSqliteDb(f.dbPath, { create: false, busyTimeoutMs: TEST_BUSY_TIMEOUT_MS });
+      expect(
+        reopened.one("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"),
+      ).toEqual({
+        name: 'schema_migrations',
+      });
+      reopened.close();
+    }
   });
 
   it('with NODE_OPTIONS or NODE_TLS_REJECT_UNAUTHORIZED in the injected environment run() exits 78 naming it before opening the database', async () => {
