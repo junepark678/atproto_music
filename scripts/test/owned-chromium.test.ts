@@ -297,7 +297,11 @@ test('owner discovers and reaps Chromium when its driver stops before the PID ha
     }
     expect(evidence.pid).toBeDefined();
     expect(processExists(evidence.pid, true)).toBe(true);
-    expect(await readFile(`/proc/${evidence.driverPid}/stat`, 'utf8')).toMatch(/\) T /);
+    // The driver stops itself just after it publishes the handoff.
+    while (!/\) T /.test(await readFile(`/proc/${evidence.driverPid}/stat`, 'utf8'))) {
+      if (Date.now() >= until) throw new Error('driver did not stop after the handoff');
+      await realDelay(10);
+    }
     // No Chromium IPC message has arrived: discovery must use pre-spawn ownership.
     await owner.cleanup();
     await driverResult;
