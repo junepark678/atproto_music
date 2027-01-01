@@ -609,6 +609,7 @@ test('Tab and Enter reach every navigation destination with visible focus', asyn
   await page.keyboard.press('Enter');
   await page.waitForURL((u) => u.pathname === '/feed');
   await settled(page, 'Feed');
+  await visit('Settings', '/settings', 'Settings', 'anonymous');
   await visit('Sign in', '/signin', 'Sign in', 'anonymous');
   await page.goto('/signin');
   await settled(page, 'Sign in');
@@ -732,5 +733,5 @@ test('keyboard-only journey reaches sign-in, scrobble submit, window tabs, follo
   await page.keyboard.press('Enter');
   await expect(page.locator('[data-state="signed-out"]')).toBeVisible({ timeout: 30_000 });
   await expect(nav(page).getByRole('link', { name: 'Sign in' })).toBeVisible();
-  await expect(nav(page).getByRole('link', { name: 'Settings' })).toHaveCount(0);
+  await expect(nav(page).getByRole('link', { name: 'My profile' })).toHaveCount(0);
 });

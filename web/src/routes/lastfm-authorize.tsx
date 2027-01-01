@@ -11,6 +11,7 @@ export default function LastfmAuthorize() {
   const session = useAppState().session.value;
   const scope = useSessionScope();
   const ownerDid = useRef(session?.did ?? null);
+  const [requestedAtMs] = useState(() => Date.now());
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
   if (!session || !scope)
     return (
@@ -19,11 +20,26 @@ export default function LastfmAuthorize() {
         <SignInPrompt>Sign in before authorizing a Last.fm application.</SignInPrompt>
       </section>
     );
-  return <SessionAuthorization key={scope.id} session={session} expectedDid={ownerDid.current ?? session.did} />;
+  return (
+    <SessionAuthorization
+      key={scope.id}
+      session={session}
+      expectedDid={ownerDid.current ?? session.did}
+      requestedAtMs={requestedAtMs}
+    />
+  );
 }
 
 /** The application details, the approval and its outcome belong to one session and are unmounted with it. */
-function SessionAuthorization({ session, expectedDid }: { session: Session; expectedDid: Did }) {
+function SessionAuthorization({
+  session,
+  expectedDid,
+  requestedAtMs,
+}: {
+  session: Session;
+  expectedDid: Did;
+  requestedAtMs: number;
+}) {
   const state = useAppState();
   const [isCurrent] = useState(() => sessionGuard(state));
   const params = new URLSearchParams(window.location.search);
@@ -102,7 +118,7 @@ function SessionAuthorization({ session, expectedDid }: { session: Session; expe
               )}
             </dd>
             <dt>Requested</dt>
-            <dd>{formatLocalTimeMs(Date.now(), { zone: true })}</dd>
+            <dd>{formatLocalTimeMs(requestedAtMs, { zone: true })}</dd>
             <dt>Callback host</dt>
             <dd>
               <strong>{callbackHost}</strong>
