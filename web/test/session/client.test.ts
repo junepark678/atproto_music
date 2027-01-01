@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
+import { listImports } from '../../src/api/account';
 import { bootstrapSession } from '../../src/session/bootstrap';
 import { type Session, SessionClient, sessionClient, sessionFetch } from '../../src/session/client';
-import { finishReauthPopup, listenForSessionReady, REAUTH_POPUP_MARKER } from '../../src/session/reauth-channel';
+import {
+  announceSignIn,
+  finishReauthPopup,
+  listenForSessionReady,
+  REAUTH_POPUP_MARKER,
+  SIGN_IN_MARKER,
+} from '../../src/session/reauth-channel';
 import { createAppState, setScrobbleDraft, setSession } from '../../src/state/store';
 
 const sources = import.meta.glob<string>('../../src/**/*.{ts,tsx,js,jsx}', {
@@ -269,19 +276,76 @@ describe('web/test/session/client.test.ts', () => {
 
   it('refreshes a cached expired session on focus when BroadcastChannel is unavailable', async () => {
     const reauth = { ...dto, handle: null, status: 'reauth_required' as const };
-    const client = new SessionClient({ fetch: vi.fn().mockResolvedValue(Response.json(reauth)) });
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json(reauth)).mockResolvedValueOnce(Response.json(dto));
+    const client = new SessionClient({ fetch: fetcher });
     await client.getSession();
     vi.stubGlobal('BroadcastChannel', undefined);
-    const refresh = vi.spyOn(client, 'refresh').mockResolvedValue(dto);
-    const visibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     const stop = listenForSessionReady(client);
     window.dispatchEvent(new Event('focus'));
-    await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(client.current()).toEqual(dto));
+    expect(fetcher).toHaveBeenCalledTimes(2);
     stop();
-    if (visibility) Object.defineProperty(document, 'visibilityState', visibility);
-    else Reflect.deleteProperty(document, 'visibilityState');
+    window.dispatchEvent(new Event('focus'));
+    expect(fetcher).toHaveBeenCalledTimes(2);
     vi.unstubAllGlobals();
+  });
+
+  it('announces an ordinary sign-in to other tabs once', () => {
+    const notify = vi.fn();
+    sessionStorage.removeItem(SIGN_IN_MARKER);
+    announceSignIn(sessionStorage, notify);
+    expect(notify).not.toHaveBeenCalled();
+    sessionStorage.setItem(SIGN_IN_MARKER, '1');
+    announceSignIn(sessionStorage, notify);
+    announceSignIn(sessionStorage, notify);
+    expect(notify).toHaveBeenCalledOnce();
+  });
+
+  it('reconciles a changed cookie once, keeps an unchanged session, and ends one the server no longer knows', async () => {
+    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
+    const changed = vi.fn();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(dto))
+      .mockResolvedValueOnce(Response.json({ ...dto, expiresAt: '2026-12-02T00:00:00Z' }))
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockResolvedValueOnce(Response.json(bob))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }));
+    const client = new SessionClient({ fetch: fetcher, onChange: changed });
+    await client.getSession();
+    await Promise.all([client.reconcile(), client.reconcile()]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(client.current()?.expiresAt).toBe('2026-12-02T00:00:00Z');
+
+    await expect(client.reconcile()).rejects.toThrow('offline');
+    expect(changed).toHaveBeenCalledTimes(1);
+    await expect(client.verifiedDid()).resolves.toBe(bob.did);
+    expect(changed).toHaveBeenLastCalledWith(bob, false, 'authenticated');
+    await expect(client.verifiedDid()).resolves.toBe(bob.did);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+
+    await client.reconcile();
+    expect(changed).toHaveBeenLastCalledWith(null, true, 'reauth_required');
+  });
+
+  it('withholds an account read whose cookie changed while it was in flight', async () => {
+    const client = sessionClient();
+    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
+    const list = Promise.withResolvers<Response>();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(dto))
+      .mockImplementationOnce(() => list.promise)
+      .mockResolvedValueOnce(Response.json(bob));
+    vi.stubGlobal('fetch', fetcher);
+    await client.refresh();
+    const read = listImports();
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    void client.reconcile();
+    list.resolve(Response.json({ items: [] }));
+    await expect(read).rejects.toThrow('The signed-in account changed');
+    client.unauthorized();
   });
 
   it('keeps the reauthentication notice through an anonymous refresh and clears it after the cookie session returns', async () => {

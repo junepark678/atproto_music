@@ -23,6 +23,8 @@ export class SessionClient {
   #sessionReadGeneration = 0;
   #sessionReadPromise: Promise<Session | null> | null = null;
   #sessionRevision = 0;
+  /** True from the moment the cookie may belong to another account until a read settles whose it is. */
+  #unverified = false;
 
   constructor(options: { fetch?: typeof fetch; onChange?: SessionChangeListener } = {}) {
     this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -43,14 +45,41 @@ export class SessionClient {
   async getSession(): Promise<Session | null> {
     if (this.#current !== null) return this.#current;
     if (this.#sessionReadPromise !== null) return this.#sessionReadPromise;
-    const generation = ++this.#sessionReadGeneration;
-    const read = this.#readSession(generation);
-    this.#sessionReadPromise = read;
-    try {
-      return await read;
-    } finally {
+    return this.#startRead();
+  }
+
+  #startRead(): Promise<Session | null> {
+    const read = this.#readSession(++this.#sessionReadGeneration).finally(() => {
       if (this.#sessionReadPromise === read) this.#sessionReadPromise = null;
+    });
+    this.#sessionReadPromise = read;
+    return read;
+  }
+
+  /**
+   * Check whose cookie this is after another tab may have changed it. Unlike
+   * `refresh()`, the current session stays published while the read is in
+   * flight and listeners hear only a change, so returning to an unchanged tab
+   * keeps its drafts. `restart` discards a read that may predate the change.
+   */
+  async reconcile(options: { restart?: boolean } = {}): Promise<void> {
+    if (this.#sessionReadPromise === null || options.restart) {
+      this.#sessionRevision++;
+      this.#unverified = true;
+      void this.#startRead();
     }
+    await this.#sessionReadPromise;
+  }
+
+  /** The check in flight, if any. */
+  reconciling(): Promise<unknown> | null {
+    return this.#unverified ? this.#sessionReadPromise : null;
+  }
+
+  /** The account the cookie belongs to. Rejects while that cannot be confirmed. */
+  async verifiedDid(): Promise<Did | null> {
+    if (this.#unverified) await this.reconcile();
+    return this.#current?.did ?? null;
   }
 
   async #readSession(generation: number): Promise<Session | null> {
@@ -65,7 +94,9 @@ export class SessionClient {
     }
     if (generation !== this.#sessionReadGeneration) return currentOrReplacement();
     if (response.status === 401) {
-      this.#set(null, this.#reauthRequired, this.#reauthRequired ? 'reauth_required' : 'anonymous');
+      // Only reconcile() reads with a session still published: that session has ended.
+      const reauth = this.#reauthRequired || this.#current !== null;
+      this.#set(null, reauth, reauth ? 'reauth_required' : 'anonymous');
       return null;
     }
     if (!response.ok) throw new Error(`Session request failed (${response.status})`);
@@ -87,6 +118,11 @@ export class SessionClient {
       typeof value.expiresAt !== 'string'
     )
       throw new Error('Invalid session response');
+    if (this.#current !== null && sameSession(this.#current, value)) {
+      this.#unverified = false;
+      this.#current = value;
+      return value;
+    }
     this.#csrfToken = value.csrfToken;
     this.#set(
       value,
@@ -183,13 +219,8 @@ export class SessionClient {
   }
 
   #set(session: Session | null, reauth: boolean, kind: SessionChangeKind): void {
-    if (
-      this.#current?.did !== session?.did ||
-      this.#current?.csrfToken !== session?.csrfToken ||
-      this.#current?.status !== session?.status ||
-      this.#reauthRequired !== reauth
-    )
-      this.#sessionRevision++;
+    if (!sameSession(this.#current, session) || this.#reauthRequired !== reauth) this.#sessionRevision++;
+    this.#unverified = false;
     this.#current = session;
     this.#published = session;
     this.#csrfToken = session?.csrfToken ?? null;
@@ -197,6 +228,10 @@ export class SessionClient {
     this.#onChange(session, reauth, kind);
     for (const listener of this.#listeners) listener(session, reauth, kind);
   }
+}
+
+function sameSession(a: Session | null, b: Session | null): boolean {
+  return a?.did === b?.did && a?.csrfToken === b?.csrfToken && a?.status === b?.status;
 }
 
 /** A fixed, non-secret error used when a stale account view tries to write. */
@@ -230,6 +265,8 @@ export async function sessionFetch(
   const client = sessionClient();
   const method = (init.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    const check = client.reconciling();
+    if (check !== null) await check.catch(() => undefined);
     const requestRevision = client.sessionRevision();
     const response = await globalThis.fetch(input, { ...init, credentials: 'same-origin' });
     if (response.status === 401) client.unauthorized(requestRevision);

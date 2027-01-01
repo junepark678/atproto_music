@@ -3,7 +3,7 @@ import { App } from './app';
 import { removeLegacyDatabases } from './migration';
 import { bootstrapSession } from './session/bootstrap';
 import { sessionClient } from './session/client';
-import { finishReauthPopup, listenForSessionReady } from './session/reauth-channel';
+import { announceSignIn, finishReauthPopup, listenForSessionReady } from './session/reauth-channel';
 import { createAppState, setSession } from './state/store';
 import './styles/base.css';
 import './components/screens.css';
@@ -19,7 +19,9 @@ void bootstrapSession(client, (session, reauth, kind) => {
   setSession(state, session, null, { reauthRequired: reauth, kind });
 })
   .then((session) => {
-    if (session?.status === 'active') finishReauthPopup(sessionStorage);
+    if (session?.status !== 'active') return;
+    finishReauthPopup(sessionStorage);
+    announceSignIn(sessionStorage);
   })
   .catch((error: unknown) => {
     console.error('session restore failed', error);

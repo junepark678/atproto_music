@@ -1,5 +1,5 @@
 import type { Did, Link as LinkDto } from '@atmusic/core/api-types';
-import { sessionClient, sessionFetch } from '../session/client';
+import { SessionIdentityChangedError, sessionClient, sessionFetch } from '../session/client';
 
 export type Link = LinkDto;
 export type ImportJob = {
@@ -29,10 +29,14 @@ export type CreatedSecret =
   | { id: string; label: string; password: string; createdAt: string }
   | { id: string; label: string; token: string; createdAt: string };
 export type CreatedLastfmApp = { apiKey: string; sharedSecret: string; name: string; createdAt: string };
+/** Every read here is private to the cookie's account, so its answer is withheld when that account changed meanwhile. */
 async function get<T>(path: string): Promise<T> {
+  const did = await sessionClient().verifiedDid();
   const r = await sessionFetch(path, { method: 'GET', cache: 'no-store' });
   if (!r.ok) throw new Error(`${path} (${r.status})`);
-  return r.json() as Promise<T>;
+  const body = (await r.json()) as T;
+  if (did !== null && (await sessionClient().verifiedDid()) !== did) throw new SessionIdentityChangedError();
+  return body;
 }
 async function mutate<T = void>(path: string, method: string, expectedDid: Did, body?: unknown): Promise<T> {
   const r = await sessionClient().mutate(

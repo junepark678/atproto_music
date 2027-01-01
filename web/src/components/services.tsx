@@ -4,7 +4,7 @@ import { useContext } from 'preact/hooks';
 import type { ApiClient } from '../api/client';
 import type { Session } from '../session/client';
 import { sessionClient } from '../session/client';
-import { REAUTH_POPUP_MARKER } from '../session/reauth-channel';
+import { REAUTH_POPUP_MARKER, SIGN_IN_MARKER } from '../session/reauth-channel';
 import { OutboxService } from './outbox-service';
 
 export interface SessionPort {
@@ -45,7 +45,13 @@ export function createDefaultServices(): ScreenServices {
     ticker: intervalTicker,
     session: async () => ({
       signIn: async (handle) => {
-        location.assign(await sessionClient().start(handle));
+        const authorizeUrl = await sessionClient().start(handle);
+        try {
+          sessionStorage.setItem(SIGN_IN_MARKER, '1');
+        } catch {
+          // Other tabs still check the session when they are next shown or focused.
+        }
+        location.assign(authorizeUrl);
       },
       signOut: async () => sessionClient().logout(),
       expiry: async () => {
