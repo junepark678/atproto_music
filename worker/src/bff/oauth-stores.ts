@@ -64,6 +64,8 @@ import { type Box, BoxError, oauthSessionAad, oauthStateAad } from '../crypto/bo
 import type { Logger } from '../do/contracts';
 import type { Db } from '../do/db';
 
+export type { NodeSavedSession };
+
 /** ADR §5.5: covers the reference AS's 5-minute PAR and authorization inactivity windows. */
 export const OAUTH_STATE_TTL_MS = 600_000;
 
@@ -311,6 +313,9 @@ export type ConditionalDeleteOutcome = 'deleted' | 'absent' | 'superseded';
 
 export class OAuthSessionStore implements NodeSavedSessionStore {
   private readonly held = new Map<string, Held>();
+  private readonly disconnected = new Set<string>();
+  private readonly disconnectEpoch = new Map<string, number>();
+  private readonly callbackEpoch = new Map<string, number>();
   /** Bumped by every set() and del() of a DID (the conditional-delete check). */
   private readonly versions = new Map<string, number>();
   /** DIDs whose deletions are not journaled right now (the callback's replacement of the old session). */
@@ -385,6 +390,10 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
 
   /** Writes unconditionally; on a storage failure keeps the session in memory. Never throws. */
   set(did: string, session: NodeSavedSession): void {
+    if (this.disconnected.has(did)) {
+      if (this.callbackEpoch.get(did) !== this.currentDisconnectEpoch(did)) return;
+      this.disconnected.delete(did);
+    }
     this.bump(did);
     const atMs = this.deps.clock.nowMs();
     this.flush();
@@ -395,6 +404,55 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
       this.held.set(did, { session, atMs });
       this.deps.log.log('error', 'oauth_store_write_failed', { did, held: this.held.size, ...errorClass(error) });
     }
+  }
+
+  /** Delete the local grant immediately, retaining only a copy for best-effort revocation. */
+  disconnect(did: string): { session: NodeSavedSession | undefined; commit: () => void } {
+    const held = this.held.get(did);
+    let session = held?.session;
+    if (session === undefined) {
+      const row = this.deps.db.one<{ ciphertext: ArrayBuffer }>(
+        'SELECT ciphertext FROM oauth_sessions WHERE did = ?',
+        did,
+      );
+      if (row !== null) {
+        try {
+          session = JSON.parse(
+            this.deps.box.openText('oauth-session', new Uint8Array(row.ciphertext), oauthSessionAad(did)),
+          ) as NodeSavedSession;
+        } catch (error) {
+          if (!(error instanceof BoxError) && !(error instanceof SyntaxError)) throw error;
+          this.deps.log.log('warn', 'oauth_session_unreadable', { did, ...errorClass(error) });
+        }
+      }
+    }
+    const deleted = this.deps.db.all<{ one: number }>(
+      'DELETE FROM oauth_sessions WHERE did = ? RETURNING 1 AS one',
+      did,
+    ).length;
+    if (deleted > 0 || held !== undefined) this.deps.revocations.record({ kind: 'oauth_session', did });
+    return {
+      session,
+      commit: () => {
+        this.disconnected.add(did);
+        this.disconnectEpoch.set(did, (this.disconnectEpoch.get(did) ?? 0) + 1);
+        this.bump(did);
+        this.held.delete(did);
+      },
+    };
+  }
+
+  /** Mark the library's callback set() as a deliberate new connection. */
+  beginCallback(did: string, epoch: number): void {
+    this.callbackEpoch.set(did, epoch);
+  }
+
+  endCallback(did: string): void {
+    this.callbackEpoch.delete(did);
+  }
+
+  currentDisconnectEpoch(did: string): number {
+    return this.disconnectEpoch.get(did) ?? 0;
   }
 
   get(did: string): NodeSavedSession | undefined {

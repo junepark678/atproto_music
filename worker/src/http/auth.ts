@@ -78,10 +78,11 @@
 // app of the DID is journaled and deleted, its pending Last.fm desktop tokens
 // and link states are deleted, its linked accounts are journaled and deleted
 // together with their forward rows, its never-sent operations are cancelled
-// (`cancelUnsentForDid`), an `account_disconnect` event is journaled and the
-// account is set `signed_out`. Then the OAuth session is revoked upstream and
-// deleted (journaled as `oauth_session` by the session store). 204 with the
-// cookie cleared. Records on the PDS and the public index are not touched.
+// (`cancelUnsentForDid`), the OAuth grant is deleted, an `account_disconnect`
+// event is journaled and the account is set `signed_out`. After commit, one
+// bounded best-effort upstream revocation uses the captured grant. 204 with
+// the cookie cleared regardless of the provider result. Records on the PDS
+// and the public index are not touched.
 //
 // The v1.2 codes that are not in the frozen v1.1 ErrorCode union
 // (csrf_failed, unauthenticated, signin_not_allowed, oauth_binding_mismatch,
@@ -109,6 +110,7 @@ import { checkOrigin, csrfToken } from '../bff/csrf';
 import { requireSession, type SessionGuardCtx, withSessionCookie } from '../bff/guard';
 import { loadOAuthKeyset, type OAuthKeyset } from '../bff/keyset';
 import { createOAuthService, OAuthFlowError, type OAuthService } from '../bff/oauth-client';
+import type { NodeSavedSession } from '../bff/oauth-stores';
 import { type SignInPolicy, signInAllowed } from '../bff/reconcile';
 import { clearSessionCookie, createWebSessions, type WebSessions } from '../bff/sessions';
 import { ensureAccount, getAccount, storedVerifiedHandle } from '../credentials/accounts';
@@ -524,15 +526,21 @@ export interface DisconnectReport {
   changed: Record<string, number>;
   /** The cancelled operation ids. */
   cancelled: string[];
+  /** The captured sealed grant, retained only until the upstream revoke attempt. */
+  oauthSession?: NodeSavedSession;
 }
 
 /**
  * The local half of a disconnect (module comment), in one transaction: every
  * deletion is journaled before the transaction commits, so a journal failure
- * rolls everything back.
+ * rolls everything back. The grant is captured for later upstream revocation.
  */
 export function disconnectLocally(
-  deps: { db: Db; revocations: Revocations },
+  deps: {
+    db: Db;
+    revocations: Revocations;
+    disconnectOAuth?: () => { session: NodeSavedSession | undefined; commit: () => void };
+  },
   did: string,
   nowMs: number,
 ): DisconnectReport {
@@ -542,7 +550,14 @@ export function disconnectLocally(
     if (n > 0) changed[table] = (changed[table] ?? 0) + n;
   };
   let cancelled: string[] = [];
+  let oauthSession: NodeSavedSession | undefined;
+  let completeOAuthDisconnect: (() => void) | undefined;
   db.tx(() => {
+    const oauthRows = db.one<{ n: number }>('SELECT count(*) AS n FROM oauth_sessions WHERE did = ?', did)?.n ?? 0;
+    const oauthDisconnect = deps.disconnectOAuth?.();
+    oauthSession = oauthDisconnect?.session;
+    completeOAuthDisconnect = oauthDisconnect?.commit;
+    add('oauth_sessions', oauthRows);
     for (const r of db.all<{ token_hash: ArrayBuffer }>(
       'SELECT token_hash FROM web_sessions WHERE did = ? ORDER BY created_at_ms, token_hash',
       did,
@@ -566,6 +581,7 @@ export function disconnectLocally(
     // Never-sent operations first: cancelling one also deletes its unsent forward rows.
     cancelled = cancelUnsentForDid(db, did, nowMs);
     add('operations', cancelled.length);
+    db.run("UPDATE operations SET state = 'blocked', updated_at_ms = ? WHERE did = ? AND state = 'queued'", nowMs, did);
     for (const r of db.all<{ id: string }>('SELECT id FROM linked_accounts WHERE did = ? ORDER BY id', did)) {
       revocations.record({ kind: 'linked_account', id: r.id, did });
     }
@@ -596,7 +612,8 @@ export function disconnectLocally(
       ).rowsWritten,
     );
   });
-  return { changed, cancelled };
+  completeOAuthDisconnect?.();
+  return { changed, cancelled, oauthSession };
 }
 
 export async function deleteAccountConnection(req: Request, ctx: RequestCtx): Promise<Response> {
@@ -606,14 +623,19 @@ export async function deleteAccountConnection(req: Request, ctx: RequestCtx): Pr
   const did = guard.session.did;
   const { db, clock, log } = need(ctx, 'deps');
   // Local first: nothing of the DID is usable while the upstream revocation awaits the AS.
-  const report = disconnectLocally({ db, revocations: auth.revocations }, did, clock.nowMs());
-  const outcome = await auth.oauth.revoke(did);
+  const report = disconnectLocally(
+    { db, revocations: auth.revocations, disconnectOAuth: () => auth.oauth.disconnectLocal(did) },
+    did,
+    clock.nowMs(),
+  );
+  const outcome = await auth.oauth.revokeDisconnected(did, report.oauthSession);
   log.log('info', 'account_disconnected', {
     requestId: ctx.requestId,
     did,
     changed: report.changed,
     cancelled: report.cancelled.length,
-    oauth: outcome,
+    localOutcome: 'deleted',
+    upstreamOutcome: outcome,
   });
   return noContent([clearSessionCookie()]);
 }

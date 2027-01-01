@@ -653,7 +653,7 @@ export async function productionFeatures(options: ProductionFeatureOptions): Pro
       try {
         const session = await service.restore(did);
         const { scope } = await session.getTokenInfo();
-        return { ...sessionWriter(session), scope };
+        return { ...sessionWriter(session, () => service.sessionStore.has(did)), scope };
       } catch (error) {
         if (error instanceof ReauthRequiredError || REAUTH_ERRORS.has(errorName(error))) return null;
         throw error;

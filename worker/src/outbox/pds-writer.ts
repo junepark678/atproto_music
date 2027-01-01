@@ -66,15 +66,19 @@ function isReauthError(error: unknown): boolean {
 }
 
 /** Adapts an OAuth session (`{did, fetchHandler}`) to PdsWriter. */
-export function sessionWriter(session: {
-  readonly did: string;
-  readonly tokenSet?: { readonly scope?: string };
-  fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
-}): PdsWriter {
+export function sessionWriter(
+  session: {
+    readonly did: string;
+    readonly tokenSet?: { readonly scope?: string };
+    fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
+  },
+  connected: () => boolean = () => true,
+): PdsWriter {
   return {
     did: session.did,
     ...(typeof session.tokenSet?.scope === 'string' ? { scope: session.tokenSet.scope } : {}),
     fetchHandler: async (pathname, init) => {
+      if (!connected()) throw new ReauthRequiredError();
       try {
         return await session.fetchHandler(pathname, init);
       } catch (error) {

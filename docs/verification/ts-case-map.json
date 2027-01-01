@@ -1265,7 +1265,7 @@
     },
     {
       "case": "M6.3.3/disconnect_effect",
-      "target": "worker/test/write/suppression.test.ts › disabled settings deletes local data and keeps only suppression marker; other owners' follows to DID hidden"
+      "target": "worker/test/node/http/auth.test.ts › disconnect_effect: deletes the grant and cancels pending work before revocation finishes; a reconnect survives the late revoke"
     },
     {
       "case": "M6.3.3/suppression",
@@ -1273,7 +1273,7 @@
     },
     {
       "case": "M6.3.3/explicit_reconnect",
-      "target": "worker/test/write/suppression.test.ts › enabled/absent settings with newer rev clears suppression and requests admission"
+      "target": "worker/test/acceptance/federation.test.ts › settings disabled disconnects Carol; settings deleted reconnects after snapshot"
     },
     {
       "case": "M6.4.1/tag_version",

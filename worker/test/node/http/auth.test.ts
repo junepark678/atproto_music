@@ -177,7 +177,7 @@ async function world(o: WorldOptions = {}) {
               if (app === null) return null;
               const session = await app.composed.app.auth.oauth.restore(did);
               const { scope } = await session.getTokenInfo();
-              return { ...sessionWriter(session), scope };
+              return { ...sessionWriter(session, () => app!.composed.app.auth.oauth.sessionStore.has(did)), scope };
             },
           },
         }),
@@ -1145,6 +1145,138 @@ describe('the auth routes', () => {
     // The cookie no longer works.
     expect((await w.sessionGet(token)).status).toBe(401);
     expect((await w.sessionGet(first)).status).toBe(401);
+  });
+
+  it('disconnect_effect: deletes the grant and cancels pending work before revocation finishes; a reconnect survives the late revoke', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const token = await w.signIn(alice);
+    const csrf = await w.csrf(token);
+    let guardedWrites = 0;
+    const writer = sessionWriter(
+      {
+        did: ALICE,
+        fetchHandler: async () => {
+          guardedWrites++;
+          return new Response(null, { status: 200 });
+        },
+      },
+      () => w.app.composed.app.auth.oauth.sessionStore.has(ALICE),
+    );
+    const queued = await enqueueScrobbleCreates(w.app.composed.core.deps, {
+      did: ALICE,
+      origin: 'web',
+      inputs: [{ artist: 'A', track: 'Pending', listenedAt: '2026-01-15T11:00:00Z' }],
+    });
+    if (!queued.ok) throw new Error('enqueue failed');
+    const operation = queued.operations[0]!;
+    const recordsBefore = w.pds.count('com.atproto.repo.createRecord', ALICE);
+    let markReached!: () => void;
+    const reached = new Promise<void>((resolve) => (markReached = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    w.state.intercept = (req) => {
+      if (new URL(req.url).pathname !== '/oauth/revoke') return null;
+      markReached();
+      return held.then(() => new Response(null, { status: 200 }));
+    };
+    const disconnect = w.app.fetch('/api/v1/account/connection', {
+      method: 'DELETE',
+      headers: { cookie: `${SESSION_COOKIE}=${token}`, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': csrf },
+    });
+    await reached;
+    const localGone =
+      w.count('oauth_sessions', 'did = ?', ALICE) === 0 &&
+      w.count('web_sessions', 'did = ?', ALICE) === 0 &&
+      w.db.one<{ state: string }>('SELECT state FROM operations WHERE id = ?', operation.id)?.state === 'cancelled';
+    const pdsUntouched = w.pds.count('com.atproto.repo.createRecord', ALICE) === recordsBefore;
+    await expect(writer.fetchHandler('/x')).rejects.toThrow('sign-in required');
+    expect(guardedWrites).toBe(0);
+    const replacement = await w.signIn(alice);
+    expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(1);
+    release();
+    const response = await read(await disconnect);
+    expect(response.status).toBe(204);
+    expect(localGone).toBe(true);
+    expect(pdsUntouched).toBe(true);
+    expect(w.app.log.logs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          event: 'account_disconnected',
+          localOutcome: 'deleted',
+          upstreamOutcome: 'unconfirmed',
+        }),
+      ]),
+    );
+    expect((await w.sessionGet(token)).status).toBe(401);
+    expect((await w.sessionGet(replacement)).status).toBe(200);
+    expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(1);
+    expect(w.pds.count('com.atproto.repo.createRecord', ALICE)).toBe(recordsBefore);
+  });
+
+  it('disconnect_effect: a refresh already in flight cannot restore the deleted grant', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const token = await w.signIn(alice);
+    const csrf = await w.csrf(token);
+    let markRefresh!: () => void;
+    const refreshReached = new Promise<void>((resolve) => (markRefresh = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    w.state.intercept = (req) => {
+      if (new URL(req.url).pathname !== '/oauth/token') return null;
+      markRefresh();
+      return held.then(() => w.as.fetch(req));
+    };
+    const refresh = w.app.composed.app.auth.oauth.restore(ALICE, true);
+    await refreshReached;
+    const disconnected = await read(
+      await w.app.fetch('/api/v1/account/connection', {
+        method: 'DELETE',
+        headers: { cookie: `${SESSION_COOKIE}=${token}`, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': csrf },
+      }),
+    );
+    expect(disconnected.status).toBe(204);
+    expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(0);
+    expect(w.count('web_sessions', 'did = ?', ALICE)).toBe(0);
+    release();
+    await expect(refresh).rejects.toThrow();
+    expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(0);
+    expect(w.app.composed.app.auth.oauth.sessionStore.heldDids()).not.toContain(ALICE);
+    expect((await w.sessionGet(token)).status).toBe(401);
+  });
+
+  it('disconnect_effect: an upstream revocation failure still returns 204 after local deletion', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const token = await w.signIn(alice);
+    const csrf = await w.csrf(token);
+    const secretBody = 'provider-error-body-must-not-be-logged';
+    w.state.intercept = (req) =>
+      new URL(req.url).pathname === '/oauth/revoke' ? Promise.resolve(new Response(secretBody, { status: 500 })) : null;
+    const response = await read(
+      await w.app.fetch('/api/v1/account/connection', {
+        method: 'DELETE',
+        headers: { cookie: `${SESSION_COOKIE}=${token}`, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': csrf },
+      }),
+    );
+    expect(response.status).toBe(204);
+    expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(0);
+    expect(w.count('web_sessions', 'did = ?', ALICE)).toBe(0);
+    expect((await w.sessionGet(token)).status).toBe(401);
+    expect(w.as.sessions(ALICE).some((session) => session.revoked === null)).toBe(true);
+    const logText = JSON.stringify(w.app.log.logs);
+    expect(logText).not.toContain(secretBody);
+    expect(logText).not.toContain(token);
+    expect(w.app.log.logs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          event: 'account_disconnected',
+          localOutcome: 'deleted',
+          upstreamOutcome: 'unconfirmed',
+        }),
+      ]),
+    );
   });
 
   it('signing in again while operations are queued and blocked ends with oauth_status active and the operations sent to the fake PDS, never reauth_required', async () => {

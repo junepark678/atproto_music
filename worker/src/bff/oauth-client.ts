@@ -99,6 +99,7 @@ import {
   ClockTtlStore,
   type ConditionalDeleteOutcome,
   encodeAppState,
+  type NodeSavedSession,
   OAuthSessionStore,
   OAuthStateStore,
 } from './oauth-stores';
@@ -346,6 +347,13 @@ export interface OAuthService {
    * `unless()` was true and nothing was done.
    */
   revoke(did: string, options?: RevokeOptions): Promise<RevokeOutcome>;
+  /** Delete local grant state synchronously and return its revocation copy. */
+  disconnectLocal(did: string): { session: NodeSavedSession | undefined; commit: () => void };
+  /** Best-effort upstream revocation of the captured disconnect grant. */
+  revokeDisconnected(
+    did: string,
+    session: NodeSavedSession | undefined,
+  ): Promise<'unconfirmed' | 'not_attempted' | 'failed'>;
   /** `oauth_store_degraded` (§5.5). */
   degraded(): boolean;
   /** Retry the held session writes; true when none is left. */
@@ -506,6 +514,22 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     return outcome;
   }
 
+  async function revokeDisconnected(
+    did: string,
+    saved: NodeSavedSession | undefined,
+  ): Promise<'unconfirmed' | 'not_attempted' | 'failed'> {
+    if (saved === undefined) return 'not_attempted';
+    try {
+      const dpopKey = await JoseKey.fromJWK(saved.dpopJwk);
+      const server = await client.serverFactory.fromIssuer(saved.tokenSet.iss, saved.authMethod, dpopKey);
+      await server.revoke(saved.tokenSet.access_token);
+      return 'unconfirmed';
+    } catch (error) {
+      log.log('warn', 'oauth_revoke_failed', { did, error: errorClass(error) });
+      return 'failed';
+    }
+  }
+
   /** The binding check's revocation of the session this callback just stored. */
   async function revokeNewSession(did: string): Promise<void> {
     const outcome = await withDidLock(did, () => revokeCurrent(did));
@@ -591,6 +615,8 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     const expected = seen.app;
 
     let result: Awaited<ReturnType<NodeOAuthClient['callback']>>;
+    const disconnectEpoch = sessionStore.currentDisconnectEpoch(expected.did);
+    sessionStore.beginCallback(expected.did, disconnectEpoch);
     enter(inCallback, expected.did);
     try {
       result = await client.callback(params);
@@ -611,6 +637,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       }
       throw classify(error, 'callback');
     } finally {
+      sessionStore.endCallback(expected.did);
       leave(inCallback, expected.did);
       settlePendingSignOut(expected.did);
     }
@@ -699,8 +726,14 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     sessionStore,
     authorize,
     callback,
-    restore: (did, refresh = 'auto') => client.restore(did, refresh),
+    restore: async (did, refresh = 'auto') => {
+      const session = await client.restore(did, refresh);
+      if (!sessionStore.has(did)) throw new OAuthFlowError('oauth_upstream', 'the local connection was removed');
+      return session;
+    },
     revoke,
+    disconnectLocal: (did) => sessionStore.disconnect(did),
+    revokeDisconnected,
     degraded: () => sessionStore.degraded(),
     flush: () => sessionStore.flush(),
     sweepExpiredStates: (nowMs) => stateStore.sweepExpired(nowMs),
