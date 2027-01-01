@@ -37,8 +37,11 @@ afterEach(() => {
   setTimeZonePreference('auto');
 });
 
+/** Lets a pending render finish. */
+const settle = () => new Promise((done) => setTimeout(done, 20));
+
 /** The form alone, with an outbox that only records what it is given. */
-function openForm() {
+function openForm(nowMs = Date.parse('2026-01-15T12:00:00Z')) {
   const state = createAppState();
   setSession(state, session);
   const outbox = new OutboxService(session, 'com.example.atmusic');
@@ -48,7 +51,7 @@ function openForm() {
     throw new Error('not sent in this test');
   };
   const services: ScreenServices = {
-    clock: { nowMs: () => Date.parse('2026-01-15T12:00:00Z') },
+    clock: { nowMs: () => nowMs },
     random: { bytes: (n) => new Uint8Array(n), float: () => 0 },
     ticker: { every: () => () => undefined },
     session: async () => ({
@@ -76,6 +79,7 @@ function openForm() {
       field(name).value = value;
       field(name).dispatchEvent(new Event('input', { bubbles: true }));
     },
+    leave: (name: string) => field(name).dispatchEvent(new FocusEvent('blur')),
     submit: async () => {
       const before = sent.length;
       root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -188,7 +192,10 @@ describe('web/test/routes/scrobble.test.tsx', () => {
     const second = openForm();
     // The input drops zero seconds.
     expect(second.field('listenedAt').value).toBe('2026-01-15T06:00');
-    expect(second.label()).toBe('Listened at (EST)');
+    const newYork = new Intl.DateTimeFormat(undefined, { timeZone: 'America/New_York', timeZoneName: 'short' })
+      .formatToParts(Date.parse('2026-01-15T11:00:00Z'))
+      .find((part) => part.type === 'timeZoneName')?.value;
+    expect(second.label()).toBe(`Listened at (${newYork})`);
     expect(await second.submit()).toMatchObject({ listenedAt: '2026-01-15T11:00:00Z' });
     await second.close();
   });
@@ -220,7 +227,48 @@ describe('web/test/routes/scrobble.test.tsx', () => {
     );
     const form = openForm();
     expect(form.field('listenedAt').value).toBe('2026-01-15T20:00');
-    expect(await form.submit()).toMatchObject({ listenedAt: '2026-01-15T11:00:00Z' });
+    expect(JSON.parse(sessionStorage.getItem('atmusic:scrobble-draft')!)).toMatchObject({
+      revision: 1,
+      values: { listenedAt: '2026-01-15T12:00:00', timeZone: 'Europe/Berlin' },
+    });
+
+    // The draft keeps that zone when the browser's own changes later, here and after a reload.
+    form.type('artist', 'Other artist');
+    setTimeZone('America/New_York');
+    expect(form.field('listenedAt').value).toBe('2026-01-15T20:00');
+    expect(await form.submit()).toMatchObject({ artist: 'Other artist', listenedAt: '2026-01-15T11:00:00Z' });
+    await form.close();
+    const reloaded = openForm();
+    expect(reloaded.field('listenedAt').value).toBe('2026-01-15T20:00');
+    expect(await reloaded.submit()).toMatchObject({ listenedAt: '2026-01-15T11:00:00Z' });
+    await reloaded.close();
+  });
+
+  it('a time the clock skips is shown as the time it really is, once the field is left or the form is sent', async () => {
+    setTimeZonePreference('Europe/Berlin');
+    const form = openForm(Date.parse('2026-03-29T12:00:00Z'));
+    form.type('artist', 'Artist');
+    form.type('track', 'Track');
+    form.type('listenedAt', '2026-03-29T02:30:00');
+    await settle();
+    expect(form.field('listenedAt').value).toBe('2026-03-29T02:30');
+    form.leave('listenedAt');
+    await vi.waitFor(() => expect(form.field('listenedAt').value).toBe('2026-03-29T03:30'));
+    expect(await form.submit()).toMatchObject({ listenedAt: '2026-03-29T01:30:00Z' });
+
+    form.type('listenedAt', '2026-03-29T02:45:00');
+    expect(await form.submit()).toMatchObject({ listenedAt: '2026-03-29T01:45:00Z' });
+    expect(form.field('listenedAt').value).toBe('2026-03-29T03:45');
+
+    // Nothing to correct: an ordinary time, a repeated one and an empty field stay as typed.
+    for (const typed of ['2026-03-29T01:30:15', '2025-10-26T02:30:15', '']) {
+      form.type('listenedAt', typed);
+      const draft = sessionStorage.getItem('atmusic:scrobble-draft');
+      form.leave('listenedAt');
+      await settle();
+      expect(form.field('listenedAt').value).toBe(typed);
+      expect(sessionStorage.getItem('atmusic:scrobble-draft')).toBe(draft);
+    }
     await form.close();
   });
 

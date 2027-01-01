@@ -11,7 +11,7 @@ import {
   zoneName,
 } from '../../src/components/format';
 import { emptyForm, formInput, validateForm } from '../../src/routes/scrobble';
-import { setTimeZonePreference } from '../../src/state/time-zone';
+import { activeTimeZone, setTimeZonePreference } from '../../src/state/time-zone';
 import { setTimeZone } from '../setup';
 
 const AT = Date.UTC(2026, 0, 15, 11, 0, 0); // 2026-01-15T11:00:00Z
@@ -21,6 +21,7 @@ const values = (listenedAt: string) => ({
   track: 'Track',
   album: '',
   listenedAt,
+  timeZone: activeTimeZone(),
   durationSeconds: '',
   recordingMbid: '',
 });

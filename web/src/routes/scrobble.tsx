@@ -32,7 +32,7 @@ import { ErrorState, LoadingState, PublishingUnavailable, SignInPrompt } from '.
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
 import type { OutboxOperation } from '../outbox/overlay';
 import { clearScrobbleDraft, type ScrobbleDraftValues, setScrobbleDraft, useAppState } from '../state/store';
-import { activeTimeZone, detectedTimeZone } from '../state/time-zone';
+import { activeTimeZone } from '../state/time-zone';
 
 export type FieldName = 'artist' | 'track' | 'album' | 'listenedAt' | 'durationSeconds' | 'recordingMbid';
 
@@ -83,7 +83,7 @@ export function emptyForm(clock: Clock): FormValues {
 
 /** The moment the form names, as UTC: its text read in the zone it was typed in. */
 function listenedAtUtc(values: FormValues): string {
-  return localInputToUtc(values.listenedAt, values.timeZone ?? detectedTimeZone());
+  return localInputToUtc(values.listenedAt, values.timeZone);
 }
 
 /** The input object the core builder takes: empty optional fields are omitted. */
@@ -183,6 +183,15 @@ export function ScrobbleForm({ outbox }: { outbox: OutboxService }) {
     setValuesState(next);
     setScrobbleDraft(state, next);
   };
+  /** Replaces a time the clock skips by the one it shows instead, which is what is sent. */
+  const settleListenedAt = () => {
+    const typed = valuesRef.current;
+    const ms = Date.parse(listenedAtUtc(typed));
+    if (Number.isNaN(ms)) return;
+    const real = toLocalInput(ms, typed.timeZone);
+    // The input leaves out zero seconds.
+    if (!real.startsWith(typed.listenedAt)) setValues({ ...typed, listenedAt: real });
+  };
   const [errors, setErrors] = useState<FieldErrors>({});
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState<string[]>([]);
@@ -192,6 +201,7 @@ export function ScrobbleForm({ outbox }: { outbox: OutboxService }) {
   const onSubmit = async (event: Event) => {
     event.preventDefault();
     if (submitting) return;
+    settleListenedAt();
     const current = valuesRef.current;
     const found = validateForm(current, outbox.prefix, services.clock);
     setErrors(found);
@@ -274,7 +284,7 @@ export function ScrobbleForm({ outbox }: { outbox: OutboxService }) {
                 aria-describedby={[hintId, errorId].filter(Boolean).join(' ') || undefined}
                 value={
                   field.name === 'listenedAt'
-                    ? convertLocalInput(values.listenedAt, values.timeZone ?? detectedTimeZone(), timeZone)
+                    ? convertLocalInput(values.listenedAt, values.timeZone, timeZone)
                     : values[field.name]
                 }
                 onInput={(e) => {
@@ -282,6 +292,7 @@ export function ScrobbleForm({ outbox }: { outbox: OutboxService }) {
                   const typedIn = field.name === 'listenedAt' ? { timeZone } : {};
                   setValues({ ...valuesRef.current, ...typedIn, [field.name]: value });
                 }}
+                onBlur={field.name === 'listenedAt' ? settleListenedAt : undefined}
               />
               {field.hint ? (
                 <span class="field-hint" id={hintId}>
