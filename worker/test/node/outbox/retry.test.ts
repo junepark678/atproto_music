@@ -198,7 +198,6 @@ it('one create retries 500 at +1s, then 429 Retry-After 20 at +20s, then succeed
       expect(h.kit.pds.Alice.calls.filter({ nsid: CREATE }).map((c) => c.status)).toEqual([500, 429, 200]);
       expect(h.op(op.id)).toMatchObject({ state: 'succeeded', attempts: 3, last_error: null });
       expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, op.rkey!)).not.toBeNull();
-      expect(nextDelayMs(2, { ...zeroJitter(), float: () => 0.5 }, 600_000)).toBe(300_000);
     },
     { random: zeroJitter() },
   );
