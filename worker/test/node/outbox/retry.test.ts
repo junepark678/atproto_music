@@ -68,6 +68,10 @@ it('retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After
       // The tenth delay would be capped at 300 s; there is no eleventh attempt to wait for.
       expect(nextDelayMs(MAX_ATTEMPTS, zeroJitter())).toBe(300_000);
       expect(nextDelayMs(20, zeroJitter())).toBe(300_000);
+      const jitter = { ...zeroJitter(), float: () => 0.5 };
+      expect(nextDelayMs(1, jitter)).toBe(1_125);
+      expect(nextDelayMs(2, jitter, 20_000)).toBe(20_000);
+      expect(nextDelayMs(2, jitter, 600_000)).toBe(300_000);
       expect(h.op(op.id)).toMatchObject({ state: 'failed', last_error: 'upstream_unavailable', attempts: 10 });
       h.kit.clock.advance(3_600_000);
       expect(await h.run()).toMatchObject({ attempted: 0, nextDueMs: null });
@@ -194,6 +198,7 @@ it('one create retries 500 at +1s, then 429 Retry-After 20 at +20s, then succeed
       expect(h.kit.pds.Alice.calls.filter({ nsid: CREATE }).map((c) => c.status)).toEqual([500, 429, 200]);
       expect(h.op(op.id)).toMatchObject({ state: 'succeeded', attempts: 3, last_error: null });
       expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, op.rkey!)).not.toBeNull();
+      expect(nextDelayMs(2, { ...zeroJitter(), float: () => 0.5 }, 600_000)).toBe(300_000);
     },
     { random: zeroJitter() },
   );

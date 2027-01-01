@@ -131,6 +131,20 @@ it('validation.json vectors match Rust verdicts and reasons', () => {
   });
 });
 
+it('empty and whitespace-only artist and track inputs are rejected with their field names', () => {
+  const clock = fixedClock('2026-01-15T12:00:00Z');
+  const cases = [
+    [{ ...base, track: '' }, 'track'],
+    [{ ...base, track: ' \t\u3000 ' }, 'track'],
+    [{ ...base, artist: '' }, 'artist'],
+    [{ ...base, artist: ' \t\u3000 ' }, 'artist'],
+  ] as const;
+  for (const [input, field] of cases) {
+    const result = buildScrobbleRecord(input, P, clock);
+    expect(result).toMatchObject({ ok: false, reason: { code: 'invalid_field', field } });
+  }
+});
+
 it('now+300s accepted and now+301s rejected at 2026-01-15T12:00:00Z receipt', () => {
   const clock = fixedClock('2026-01-15T12:00:00Z');
   const local = (listenedAt: string) => buildScrobbleRecord({ ...base, listenedAt }, P, clock);
