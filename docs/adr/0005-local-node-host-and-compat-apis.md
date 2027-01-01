@@ -1434,7 +1434,7 @@ Each test file gets its own database file, through the shim and after it.
 
 **Playwright** runs against the e2e bundle `worker/dist/node/e2e.mjs` (§3.9), with the fake AS, PDS, PLC, Jetstream, Last.fm and ListenBrainz behind the stack proxy (N6-01).
 
-**Gate duration.** Large-fixture suites live only in `worker-bench` (`worker/test/bench/**`), seeded with direct SQL as `acceptance/query-plans` is, with a small sample through the apply path; nothing under `worker/test/node/**` builds a 100k-listen user. The nested negative controls in `scripts/test/check-ts.test.ts` run the disposable gate with `--projects` limited to the project they exercise, and `check-ts.sh` writes a per-step duration report (`work/gate-durations.json`).
+**Gate duration.** Large-fixture suites live only in `worker-bench` (`worker/test/bench/**`), seeded with direct SQL as `acceptance/query-plans` is, with a small sample through the apply path; nothing under `worker/test/node/**` builds a 100k-listen user. The nested negative controls in `scripts/test/check-ts.test.ts` run the disposable gate with `--projects` limited to the project they exercise; the worker-node controls retain a named set of test files because the outer gate runs the full project. `check-ts.sh` writes a per-step duration report (`work/gate-durations.json`).
 
 ### 15.2 Determinism and fakes
 - `fixedClock` and seeded `Random` everywhere. Timers are stepped, and nothing sleeps.
