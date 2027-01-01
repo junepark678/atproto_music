@@ -474,15 +474,19 @@
     },
     {
       "case": "M3.1.1/key_validation",
-      "target": "worker/test/node/http/writes.test.ts › an Idempotency-Key of 129 characters or containing a character outside [A-Za-z0-9._~-] is 400 invalid_idempotency_key"
+      "target": "worker/test/node/http/writes.test.ts › an Idempotency-Key of 129 characters or containing a character outside [A-Za-z0-9._~-] is 400 invalid_idempotency_key",
+      "also": [
+        "worker/test/node/http/writes.test.ts › POST /api/v1/scrobbles with Idempotency-Key returns 202 Operation; the same key and body returns the same operation; a different body is 409 idempotency_conflict; no key is 400"
+      ]
     },
     {
       "case": "M3.1.1/retry_collision",
-      "target": "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
+      "target": "worker/test/node/http/writes.test.ts › POST /api/v1/scrobbles with Idempotency-Key returns 202 Operation; the same key and body returns the same operation; a different body is 409 idempotency_conflict; no key is 400",
       "also": [
+        "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
         "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome"
       ],
-      "note": "A11: a changed payload at the same rkey is the client-side terminal remote_record_conflict instead of 409."
+      "note": "The server answers a changed payload under the same key with 409. The recovery tests cover the other collision, a different record already at the allocated rkey (A11)."
     },
     {
       "case": "M3.1.1/owner_and_validation",
@@ -503,7 +507,7 @@
       "also": [
         "worker/test/node/http/writes.test.ts › public v1.1 read responses are byte-identical with and without the owner's session cookie"
       ],
-      "note": "A12: a pending record exists only in the SPA outbox, so the index never holds it."
+      "note": "A pending create is an operation, not an index row, so no public read returns it."
     },
     {
       "case": "M3.1.2/lookup_and_limits",

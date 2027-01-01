@@ -276,7 +276,8 @@ describe('scrobbler journeys', () => {
 
     // The resend (a client retrying after a timeout) is the same listen: nothing new anywhere.
     const resent = await w.lastfm2(form);
-    expect(resent.status).toBe(200);
+    // Accepted again as far as the client can tell, not reported as ignored.
+    expect([resent.status, resent.body]).toEqual([200, first.body]);
     const tokenResponse = await w.send('POST', '/api/v1/account/listenbrainz-tokens', {
       as: session,
       body: { label: 'same-time duplicate test' },

@@ -400,8 +400,10 @@ describe('POST /api/v1/scrobbles', () => {
       [{ ...LISTEN, track: '' }, 'track'],
       [{ ...LISTEN, track: ' \t\u3000 ' }, 'track'],
       [{ ...LISTEN, artist: 'a'.repeat(257) }, 'artist'],
+      [{ ...LISTEN, track: 'a'.repeat(257) }, 'track'],
+      [{ ...LISTEN, album: 'a'.repeat(257) }, 'album'],
       [{ ...LISTEN, listenedAt: 'yesterday' }, 'listenedAt'],
-      [{ ...LISTEN, listenedAt: '2026-01-15T12:06:00Z' }, 'listenedAt'],
+      [{ ...LISTEN, listenedAt: '2026-01-15T12:05:01Z' }, 'listenedAt'],
       [{ ...LISTEN, listenedAt: '1969-12-31T23:59:59Z' }, 'listenedAt'],
       [{ ...LISTEN, album: '' }, 'album'],
       [{ ...LISTEN, durationSeconds: 0 }, 'durationSeconds'],
@@ -976,10 +978,17 @@ async function seedIndexed(db: Db, prefix = 'com.example.atmusic'): Promise<void
   await apply(repos[ALICE]!, follow, rkey);
 }
 
+/** Puts Alice's indexed r01 in her fixture PDS too: the same record, so the same CID. */
+async function publishR01(w: { kit: { repos: { Alice: SignedRepo } } }): Promise<void> {
+  const r01 = fixture.scrobbles.find((s) => s.owner === ALICE && s.rkey === 'r01')!;
+  await w.kit.repos.Alice.put(SCROBBLE, 'r01', { ...r01.record, $type: SCROBBLE });
+}
+
 describe('public reads', () => {
   it('an HTTP delete failure hides the local record while reporting failure without claiming remote absence', async () => {
     const w = await world();
     await seedIndexed(w.app.db, OWNED);
+    await publishR01(w);
     const alice = w.signIn(ALICE, 'alice.test');
     const uri = `at://${ALICE}/${OWNED}.scrobble/r01`;
     const path = `/api/v1/scrobbles/${encodeURIComponent(uri)}`;
@@ -1016,10 +1025,12 @@ describe('public reads', () => {
     expect(operation.body).toMatchObject({ state: 'failed', error: 'invalid_record' });
     expect(contract('GET', `/api/v1/operations/${id}`, operation)).toBe('valid');
 
-    expect((await w.kit.repos.Alice.getRecord(`${OWNED}.scrobble`, 'r01'))?.cid).not.toBeNull();
+    expect(w.kit.pds.Alice.count('com.atproto.repo.deleteRecord')).toBe(1);
+    const remote = await w.kit.repos.Alice.getRecord(SCROBBLE, 'r01');
+    expect(remote).not.toBeNull();
     expect(
       w.app.db.one<{ state: string; cid: string }>('SELECT state, cid FROM record_state WHERE uri = ?', uri),
-    ).toMatchObject({ state: 'present' });
+    ).toEqual({ state: 'present', cid: remote!.cid });
     const hiddenHistory = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=100`);
     expect((hiddenHistory.body as { items: { uri: string }[] }).items.map((item) => item.uri)).not.toContain(uri);
     const feed = await w.send('GET', '/api/v1/feed?scope=global');
@@ -1032,6 +1043,7 @@ describe('public reads', () => {
 
     const offline = await world();
     await seedIndexed(offline.app.db, OWNED);
+    await publishR01(offline);
     const offlineAlice = offline.signIn(ALICE, 'alice.test');
     const offlineUri = `at://${ALICE}/${OWNED}.scrobble/r01`;
     const offlinePath = `/api/v1/scrobbles/${encodeURIComponent(offlineUri)}`;
@@ -1042,18 +1054,37 @@ describe('public reads', () => {
     const queuedOffline = await offline.send('DELETE', offlinePath, { as: offlineAlice });
     expect(queuedOffline.status).toBe(202);
     expect(opOf(queuedOffline).state).toBe('queued');
-    for (const path of [`/api/v1/users/${ALICE}/scrobbles?limit=100`, '/api/v1/feed?scope=global', offlineStatsPath]) {
-      const res = await offline.send('GET', path);
-      expect(res.status).toBe(200);
-      if (path === offlineStatsPath) {
-        expect((res.body as { totalScrobbles: number }).totalScrobbles).toBe(
-          (cachedStats.body as { totalScrobbles: number }).totalScrobbles - 1,
-        );
-      } else {
-        expect((res.body as { items: { uri: string }[] }).items.map((item) => item.uri)).not.toContain(offlineUri);
+    const expectHidden = async () => {
+      for (const path of [
+        `/api/v1/users/${ALICE}/scrobbles?limit=100`,
+        '/api/v1/feed?scope=global',
+        offlineStatsPath,
+      ]) {
+        const res = await offline.send('GET', path);
+        expect(res.status).toBe(200);
+        if (path === offlineStatsPath) {
+          expect((res.body as { totalScrobbles: number }).totalScrobbles).toBe(
+            (cachedStats.body as { totalScrobbles: number }).totalScrobbles - 1,
+          );
+        } else {
+          expect((res.body as { items: { uri: string }[] }).items.map((item) => item.uri)).not.toContain(offlineUri);
+        }
       }
-    }
+    };
+    await expectHidden();
     expect(offline.kit.pds.Alice.count('com.atproto.repo.deleteRecord')).toBe(0);
+
+    // The PDS is down for the first attempt: the record stays there, hidden here, until the retry removes it.
+    await offline.drain();
+    expect(offline.kit.pds.Alice.count('com.atproto.repo.deleteRecord')).toBe(1);
+    expect(offline.ops('id = ?', opOf(queuedOffline).id)[0]).toMatchObject({ state: 'queued', attempts: 1 });
+    expect(await offline.kit.repos.Alice.getRecord(SCROBBLE, 'r01')).not.toBeNull();
+    await expectHidden();
+    offline.kit.clock.advance(300_000);
+    await offline.drain();
+    expect(offline.ops('id = ?', opOf(queuedOffline).id)[0]).toMatchObject({ state: 'succeeded', attempts: 2 });
+    expect(await offline.kit.repos.Alice.getRecord(SCROBBLE, 'r01')).toBeNull();
+    await expectHidden();
   });
 
   it("public v1.1 read responses are byte-identical with and without the owner's session cookie", async () => {
