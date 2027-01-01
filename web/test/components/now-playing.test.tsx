@@ -709,3 +709,89 @@ it('starts no poll while the session is in doubt, and one read once it is confir
   expect(app.nowPlaying).toHaveBeenCalledTimes(2);
   app.cleanup();
 });
+
+const visible = (value: boolean) => {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: !value });
+  document.dispatchEvent(new Event('visibilitychange'));
+};
+
+it.each([
+  ['a signed-out visitor’s profile', null],
+  ['the listening feed of a session', alice],
+])('keeps a track that expired while hidden off %s, whatever the answer from before says', async (_name, session) => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
+  const answer = () => (session === null ? new Response(null, { status: 401 }) : Response.json(session));
+  let check: PromiseWithResolvers<Response> | null = null;
+  vi.stubGlobal('fetch', async () => check?.promise ?? answer());
+  await sessionClient().refresh();
+  onTestFinished(() => sessionClient().unauthorized());
+  const older = deferred<object>();
+  const newer = deferred<object>();
+  const shown = { ...response, items: [feedItem] };
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(shown)
+    .mockReturnValueOnce(older.promise)
+    .mockReturnValueOnce(newer.promise);
+  const api = { nowPlaying: read, nowPlayingFeed: read } as unknown as ApiClient;
+  const root = document.createElement('div');
+  document.body.append(root);
+  onTestFinished(() => {
+    render(null, root);
+    root.remove();
+  });
+  render(
+    session === null ? <NowPlayingCard api={api} did={did} owner={false} /> : <ListeningNow api={api} viewer={did} />,
+    root,
+  );
+  await settle();
+  expect(root.textContent).toContain('Jóga');
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(read).toHaveBeenCalledTimes(2);
+
+  visible(false);
+  vi.setSystemTime(new Date('2026-01-15T12:04:00Z'));
+  check = Promise.withResolvers<Response>();
+  visible(true);
+  await settle();
+  expect(root.textContent).not.toContain('Jóga');
+  // The check of the session is still out, and so is the read that follows the return.
+  older.resolve({ ...shown, serverTime: '2026-01-15T12:00:30Z' });
+  await settle();
+  expect(root.textContent).not.toContain('Jóga');
+  check.resolve(answer());
+  await settle();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(root.textContent).not.toContain('Jóga');
+  newer.reject(new Error('503'));
+  await settle();
+  expect(root.textContent).not.toContain('Jóga');
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+it('reads once for a visitor whose session ended elsewhere after a return check had failed', async () => {
+  let answer = async () => Response.json(alice);
+  vi.stubGlobal('fetch', () => answer());
+  await sessionClient().refresh();
+  const app = await setup(response, 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Did);
+  await settle();
+  answer = async () => new Response(null, { status: 503 });
+  visible(true);
+  await settle();
+  expect(sessionClient().lock.value).toBe('failed');
+  visible(false);
+  sessionClient().signedOutElsewhere(alice.csrfToken);
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(1);
+
+  const check = Promise.withResolvers<Response>();
+  answer = () => check.promise;
+  visible(true);
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(2);
+  check.resolve(new Response(null, { status: 401 }));
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(2);
+  app.cleanup();
+});

@@ -26,7 +26,8 @@ export function useCatchUp(catchUp: () => void): void {
 /**
  * Reads at once, on every return, and every `ms` while the tab is in sight
  * (never when null). Other `inputs` start over. `isLive` tells the read
- * whether its answer still has a place.
+ * whether its answer still has a place: not once the client's epoch has moved,
+ * because the lane then reads again (see catchUp).
  */
 export function usePolledRead(
   read: (isLive: () => boolean) => Promise<void>,
@@ -35,7 +36,12 @@ export function usePolledRead(
 ): RefreshLane {
   const polled = useMemo(() => {
     const live = { value: true };
-    return { live, lane: new RefreshLane(() => read(() => live.value)) };
+    const { epoch } = sessionClient();
+    const lane = new RefreshLane(() => {
+      const asked = epoch.peek();
+      return read(() => live.value && asked === epoch.peek());
+    });
+    return { live, lane };
   }, inputs);
   const { lane } = polled;
   useEffect(() => {

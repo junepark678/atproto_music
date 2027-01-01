@@ -636,6 +636,8 @@ describe('web/test/session/client.test.ts', () => {
     window.dispatchEvent(new Event('focus'));
     expect(h.checks).toHaveLength(2);
     expect(h.client.lock.value).toBe('checking');
+    // At once, so that no answer asked for before the return still counts.
+    expect(returns()).toBe(1);
     await answer(dto);
     expect(returns()).toBe(1);
 
@@ -648,11 +650,11 @@ describe('web/test/session/client.test.ts', () => {
     expect(h.checks).toHaveLength(4);
     h.checks[2]!.resolve(Response.json(dto));
     await h.settle();
-    expect(returns()).toBe(1);
+    expect(returns()).toBe(3);
     await answer(bob);
     expect(h.client.current()).toEqual(bob);
-    // Whatever the check found: a screen that is still there has to catch up.
-    expect(returns()).toBe(2);
+    // The check replaced the session too.
+    expect(returns()).toBe(4);
 
     document.dispatchEvent(new Event('visibilitychange'));
     window.dispatchEvent(new Event('blur'));

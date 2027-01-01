@@ -28,10 +28,8 @@ export class SessionClient {
   /** False from the start of a check of the published session until one succeeds. */
   readonly confirmed = computed(() => this.#trust.value === 'open');
   #epoch = signal(0);
-  /** Moves when what a screen has read may be out of date: after a return to the tab, and when a check replaced a session. */
+  /** Moves when what a screen has read or asked for may be out of date: on a return to the tab, and when a check replaced a session. */
   readonly epoch: ReadonlySignal<number> = this.#epoch;
-  /** The user came back, so the next check that succeeds moves the epoch. */
-  #returning = false;
   /** The open check. Reads that overtake one another share it, and only the newest settles it. */
   #check: Deferred<Session | null> | null = null;
   #reads = 0;
@@ -75,10 +73,9 @@ export class SessionClient {
     return this.#check.promise;
   }
 
-  /** The user is back: check the session, then let the screens catch up. Without one there is nothing to wait for. */
+  /** The user is back: check the session. The screens catch up once it is confirmed, and at once without one. */
   returned(options: { hide: boolean }): Promise<Session | null> {
-    if (this.#current === null) this.#epoch.value++;
-    else this.#returning = true;
+    this.#epoch.value++;
     return this.refresh(options);
   }
 
@@ -113,10 +110,8 @@ export class SessionClient {
       const reauth =
         value === null ? !this.#signingOut && (this.#reauthRequired || before !== null) : value.status !== 'active';
       this.#publish(value, reauth, reauth ? 'reauth_required' : value === null ? 'anonymous' : 'authenticated');
-      if (before !== null) this.#returning = true;
+      if (before !== null) this.#epoch.value++;
     }
-    if (this.#returning) this.#epoch.value++;
-    this.#returning = false;
   }
 
   async #fetchSession(): Promise<Session | null> {
