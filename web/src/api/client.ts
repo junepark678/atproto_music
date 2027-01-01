@@ -116,8 +116,6 @@ class DecodeIssue extends Error {
   constructor(
     readonly path: string,
     readonly reason: string,
-    /** Parsed `Retry-After` of a refusal without a valid envelope, such as one from a proxy. */
-    readonly retryAfterSeconds: number | null = null,
   ) {
     super(`${path} ${reason}`);
   }
