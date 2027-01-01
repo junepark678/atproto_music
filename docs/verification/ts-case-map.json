@@ -1247,7 +1247,7 @@
       "also": [
         "scripts/test/benchmark-read-models.test.ts › accepts the exact 2-vCPU/2-GiB host and paced 30 s + 60 s request schedule",
         "scripts/test/benchmark-read-models.test.ts › rejects unbounded resources, unpaced requests, the wrong counts, duration, errors, and report verdict",
-        "scripts/test/benchmark-read-models.test.ts › rejects fractional CPU quotas and malformed cgroup values",
+        "scripts/test/benchmark-read-models.test.ts › fails closed when a limit file below the root is missing or malformed",
         "scripts/test/benchmark-read-models.test.ts › uses the tightest current or ancestor cgroup limit and fails closed when hierarchy data is missing"
       ],
       "note": "The --require-visible-profile option checks only the paced schedule and visible 2-vCPU/2-GiB cgroup limits; it does not verify host-level effective limits or operator attestation. A constrained run plus separately reviewed host-resource attestation is still required for M6.2.3 acceptance."
