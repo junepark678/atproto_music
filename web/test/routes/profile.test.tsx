@@ -7,10 +7,78 @@ import type { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import type { OutboxOperation } from '../../src/outbox/overlay';
 import type { Session } from '../../src/session/client';
-import { AppStateContext, createAppState } from '../../src/state/store';
+import { AppStateContext, createAppState, setSession } from '../../src/state/store';
 import { DID, example, META, mountOwned, ownTest, SESSION, settleRouteImport } from './support';
 
+/** The owner's profile page with every profile read held until the test answers it with a handle. */
+async function mountOwnProfile(signal: AbortSignal) {
+  const held: Array<(handle: string | null) => Promise<void>> = [];
+  const app = mountOwned(ownTest(signal), `/u/${DID}`, async (input) => {
+    if (!new URL(String(input), 'https://music.test').pathname.endsWith('/profile')) return undefined;
+    return new Promise<Response>((resolve) => {
+      held.push(async (handle) => {
+        resolve(Response.json({ ...example<Record<string, unknown>>('profile'), did: DID, handle }));
+        await new Promise((done) => setTimeout(done, 20));
+      });
+    });
+  });
+  setSession(app.state, { ...SESSION, handle: null });
+  await settleRouteImport();
+  // The profile screen's read, then the identity hook's.
+  await vi.waitFor(() => expect(held).toHaveLength(2));
+  return {
+    ...app,
+    held,
+    heading: () => app.root.querySelector('.profile-header h1')?.textContent,
+    shell: () => app.root.querySelector('.session-identity .handle')?.textContent,
+  };
+}
+
 describe('web/test/routes/profile.test.tsx', () => {
+  it('the owner’s heading keeps the newest handle when an older profile read answers last', async ({ signal }) => {
+    const { held, heading, shell, cleanup } = await mountOwnProfile(signal);
+    await held[1]!('current.test');
+    await held[0]!('former.test');
+    expect(heading()).toBe('@current.test');
+    expect(shell()).toBe('@current.test');
+    cleanup();
+  });
+
+  it('the owner’s heading follows a newest response without a handle', async ({ signal }) => {
+    const { held, heading, shell, cleanup } = await mountOwnProfile(signal);
+    await held[1]!(null);
+    await held[0]!('former.test');
+    expect(heading()).toBe('Unknown account');
+    expect(shell()).toBe('your account');
+    cleanup();
+  });
+
+  it('the owner’s heading follows the profile read of a refreshed session', async ({ signal }) => {
+    const { state, held, heading, shell, cleanup } = await mountOwnProfile(signal);
+    await held[0]!('former.test');
+    expect(heading()).toBe('@former.test');
+    setSession(state, { ...SESSION, handle: null, csrfToken: 'csrf-refreshed' });
+    await vi.waitFor(() => expect(held).toHaveLength(3));
+    await held[2]!('current.test');
+    expect(heading()).toBe('@current.test');
+    expect(shell()).toBe('@current.test');
+    await held[1]!('former.test');
+    expect(heading()).toBe('@current.test');
+    cleanup();
+  });
+
+  it('the owner’s heading never takes the handle an earlier session asked for', async ({ signal }) => {
+    const { root, state, held, heading, cleanup } = await mountOwnProfile(signal);
+    setSession(state, { ...SESSION, handle: null, csrfToken: 'csrf-refreshed' });
+    await vi.waitFor(() => expect(held).toHaveLength(3));
+    await held[0]!('former.test');
+    expect(heading()).toBe('Profile');
+    expect(root.textContent).not.toContain('former.test');
+    await held[2]!('current.test');
+    expect(heading()).toBe('@current.test');
+    cleanup();
+  });
+
   it('renders the indexed profile and its reads from the Node AppView routes', async ({ signal }) => {
     const owner = ownTest(signal);
     const app = mountOwned(owner, `/u/${DID}`);

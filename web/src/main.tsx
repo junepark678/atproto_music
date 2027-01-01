@@ -6,6 +6,7 @@ import { sessionClient } from './session/client';
 import { finishReauthPopup, listenForSessionReady } from './session/reauth-channel';
 import { createAppState, setSession } from './state/store';
 import './styles/base.css';
+import './components/screens.css';
 
 const root = document.getElementById('app');
 if (!root) throw new Error('index.html must contain <div id="app">');

@@ -19,6 +19,7 @@ import { OperationStatus } from '../components/operation-status';
 import type { OutboxService } from '../components/outbox-service';
 import { useServices } from '../components/services';
 import { useSessionHandle } from '../components/session-identity';
+import { SettingsNav } from '../components/settings-nav';
 import { ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
 import type { OutboxOperation } from '../outbox/overlay';
@@ -35,19 +36,7 @@ export default function Settings() {
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Settings</h1>
-      <nav aria-label="Settings sections">
-        <ul>
-          <li>
-            <a href="/settings/links">Connected services</a>
-          </li>
-          <li>
-            <a href="/settings/imports">Import listening history</a>
-          </li>
-          <li>
-            <a href="/settings/credentials">Credentials</a>
-          </li>
-        </ul>
-      </nav>
+      <SettingsNav />
       {signedOut ? (
         <p role="status" data-state="signed-out">
           You have signed out. This browser no longer holds your server session.
