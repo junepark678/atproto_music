@@ -97,7 +97,7 @@ function AccountSection({ did, onSignedOut }: { did: Did; onSignedOut(): void })
 
   useEffect(() => {
     let live = true;
-    getAccount().then(
+    getAccount(did).then(
       (account) => {
         if (live) setShareNowPlayingState(account.shareNowPlaying);
       },

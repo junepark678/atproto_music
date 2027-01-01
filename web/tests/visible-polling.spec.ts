@@ -1,3 +1,4 @@
+import { SESSION_DID_HEADER } from '@atmusic/core/api-types';
 import type { BrowserContext, Page } from '@playwright/test';
 import { chromium } from '@playwright/test';
 import { account, authorizeOnFixtureAs, type E2eAccount, portsFromEnv, readNetwork } from '../../scripts/e2e/dev-env';
@@ -107,12 +108,14 @@ test('returning by focus or visibility after the cookie changed never shows both
 test('import polling runs while visible, stops while hidden, catches up once, and ends with the import', async ({
   page,
 }) => {
-  await signIn(page, account(readNetwork(), 'alice'));
+  const alice = account(readNetwork(), 'alice');
+  await signIn(page, alice);
   let state = 'fetching';
   let reads = 0;
   await page.route('**/api/v1/imports', (route) => {
     reads += 1;
     return route.fulfill({
+      headers: { [SESSION_DID_HEADER]: alice.did },
       json: {
         items: [
           {

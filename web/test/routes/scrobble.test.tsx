@@ -9,6 +9,7 @@ import { ScrobbleForm } from '../../src/routes/scrobble';
 import { type Session, sessionClient } from '../../src/session/client';
 import { announceSessionReady, listenForSessionReady } from '../../src/session/reauth-channel';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { answerFor, signIn, stubServer } from '../cookie-session';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -157,15 +158,9 @@ describe('web/test/routes/scrobble.test.tsx', () => {
         if (writeCount === 1) {
           return Response.json({ error: { code: 'session_expired', message: 'session expired' } }, { status: 401 });
         }
-        return Response.json(
-          {
-            operation: {
-              ...operation,
-              id: 'op-after-reauth',
-              state: 'queued',
-            },
-          },
-          { status: 202 },
+        return answerFor(
+          session.did,
+          Response.json({ operation: { ...operation, id: 'op-after-reauth', state: 'queued' } }, { status: 202 }),
         );
       }
       throw new Error(`unexpected request ${url.pathname}`);
@@ -273,7 +268,6 @@ describe('web/test/routes/scrobble.test.tsx', () => {
     const fetcher = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
       const path = new URL(String(input), 'https://music.test').pathname;
       requests.push({ path, init });
-      if (path === '/api/v1/auth/session') return Response.json(session);
       if (path === '/api/v1/scrobbles')
         return Response.json({ operation: { ...operation, state: 'queued' } }, { status: 202 });
       if (path === '/api/v1/operations/op-123') {
@@ -287,7 +281,8 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       if (path === '/api/v1/records/status') return Response.json({ uri, state: 'indexed' });
       throw new Error(`unexpected request ${path}`);
     };
-    vi.stubGlobal('fetch', fetcher);
+    stubServer(fetcher);
+    await signIn(session);
     const outbox = new OutboxService(session, 'com.example.atmusic');
     const result = await outbox.scrobble({ artist: 'Artist', track: 'Track', listenedAt: '2026-01-15T12:00:00Z' });
     expect(result.ok).toBe(true);
@@ -306,9 +301,8 @@ describe('web/test/routes/scrobble.test.tsx', () => {
   });
 
   it('excluded or failed status shows the failure code, stops polling and never shows published success', async () => {
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    stubServer(async (input: RequestInfo | URL) => {
       const path = new URL(String(input), 'https://music.test').pathname;
-      if (path === '/api/v1/auth/session') return Response.json(session);
       if (path === '/api/v1/scrobbles')
         return Response.json({ operation: { ...operation, id: 'op-excluded', state: 'queued' } }, { status: 202 });
       if (path === '/api/v1/operations/op-excluded')
@@ -317,6 +311,7 @@ describe('web/test/routes/scrobble.test.tsx', () => {
         return Response.json({ uri, state: 'excluded', reason: 'record_not_visible' });
       throw new Error(`unexpected request ${path}`);
     });
+    await signIn(session);
     const outbox = new OutboxService(session, 'com.example.atmusic');
     await outbox.scrobble({ artist: 'Artist', track: 'Track', listenedAt: '2026-01-15T12:00:00Z' });
     await outbox.refresh();
@@ -344,15 +339,15 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       createdAt: '2026-01-15T12:00:00Z',
       updatedAt: '2026-01-15T12:00:00Z',
     };
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const path = new URL(String(input), 'https://music.test').pathname;
-      if (path === '/api/v1/auth/session') return Response.json(session);
       if (path === '/api/v1/scrobbles') return Response.json({ operation: row }, { status: 202 });
       return new Promise<Response>((_resolve, reject) => {
         pollSignal = init.signal ?? undefined;
         pollSignal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
       });
     });
+    await signIn(session);
     const outbox = new OutboxService(session, 'com.example.atmusic');
     await outbox.scrobble({ artist: 'Artist', track: 'Track', listenedAt: '2026-01-15T12:00:00Z' });
     const poll = outbox.refresh();

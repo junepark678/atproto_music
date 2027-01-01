@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { listImports } from '../../src/api/account';
+import { createDefaultServices } from '../../src/components/services';
 import { bootstrapSession } from '../../src/session/bootstrap';
 import { type Session, SessionClient, sessionClient, sessionFetch } from '../../src/session/client';
 import {
@@ -10,6 +11,7 @@ import {
   SIGN_IN_MARKER,
 } from '../../src/session/reauth-channel';
 import { createAppState, setScrobbleDraft, setSession } from '../../src/state/store';
+import { answerFor } from '../cookie-session';
 
 const sources = import.meta.glob<string>('../../src/**/*.{ts,tsx,js,jsx}', {
   eager: true,
@@ -25,6 +27,15 @@ const dto: Session = {
   status: 'active',
   expiresAt: '2026-12-01T00:00:00Z',
 };
+
+const bob: Session = {
+  ...dto,
+  did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb',
+  handle: 'bob.test',
+  username: 'bob',
+  csrfToken: 'bob-csrf',
+};
+const named = (session: Session, response: Response) => answerFor(session.did, response);
 
 describe('web/test/session/client.test.ts', () => {
   it('only announces and closes the marked reauthentication popup, not a normal bootstrap', () => {
@@ -93,7 +104,7 @@ describe('web/test/session/client.test.ts', () => {
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(named(dto, new Response(null, { status: 204 })))
       .mockResolvedValueOnce(new Response(null, { status: 401 }));
     const client = new SessionClient({ fetch: fetcher, onChange: changed });
     await client.getSession();
@@ -115,52 +126,38 @@ describe('web/test/session/client.test.ts', () => {
     expect(changed).toHaveBeenLastCalledWith(null, false, 'anonymous');
   });
 
-  it('coalesces concurrent mutation session reads so every caller uses the resolved session', async () => {
-    let resolveSession!: (response: Response) => void;
-    const pendingSession = new Promise<Response>((resolve) => (resolveSession = resolve));
-    const fetcher = vi.fn((input: RequestInfo | URL) => {
-      if (String(input) === '/api/v1/auth/session') return pendingSession;
-      return Promise.resolve(new Response(null, { status: 204 }));
+  it('coalesces concurrent session reads and has superseded callers await the replacement read', async () => {
+    const reads: PromiseWithResolvers<Response>[] = [];
+    const client = new SessionClient({
+      fetch: () => {
+        reads.push(Promise.withResolvers<Response>());
+        return reads.at(-1)!.promise;
+      },
     });
-    const client = new SessionClient({ fetch: fetcher });
-
-    const first = client.mutate('/api/v1/write/first', { method: 'POST' }, dto.did);
-    const second = client.mutate('/api/v1/write/second', { method: 'POST' }, dto.did);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-
-    resolveSession(Response.json(dto));
-    const results = await Promise.all([first, second]);
-
-    expect(results.map((result) => result.status)).toEqual([204, 204]);
-    expect(fetcher).toHaveBeenCalledTimes(3);
-    expect(fetcher.mock.calls.slice(1).map(([url]) => String(url))).toEqual([
-      '/api/v1/write/first',
-      '/api/v1/write/second',
-    ]);
+    const first = client.getSession();
+    const second = client.getSession();
+    expect(reads).toHaveLength(1);
+    const refresh = client.refresh();
+    reads[0]!.resolve(Response.json(dto));
+    await Promise.resolve();
+    expect(reads).toHaveLength(2);
+    reads[1]!.resolve(Response.json(bob));
+    await expect(Promise.all([first, second, refresh])).resolves.toEqual([bob, bob, bob]);
   });
 
-  it('makes superseded session-read callers await the replacement read', async () => {
-    let resolveFirst!: (response: Response) => void;
-    let resolveSecond!: (response: Response) => void;
-    const firstRead = new Promise<Response>((resolve) => (resolveFirst = resolve));
-    const secondRead = new Promise<Response>((resolve) => (resolveSecond = resolve));
+  it('a superseded session read fails with its replacement instead of reporting the older account', async () => {
+    const older = Promise.withResolvers<Response>();
     const fetcher = vi
       .fn()
-      .mockImplementationOnce(() => firstRead)
-      .mockImplementationOnce(() => secondRead)
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      .mockResolvedValueOnce(Response.json(dto))
+      .mockImplementationOnce(() => older.promise)
+      .mockRejectedValueOnce(new TypeError('offline'));
     const client = new SessionClient({ fetch: fetcher });
-
-    const mutation = client.mutate('/api/v1/write', { method: 'POST' }, dto.did);
-    const refresh = client.refresh();
-    resolveFirst(Response.json(dto));
-    await Promise.resolve();
-    expect(fetcher).toHaveBeenCalledTimes(2);
-
-    resolveSecond(Response.json(dto));
-    await expect(refresh).resolves.toEqual(dto);
-    await expect(mutation).resolves.toMatchObject({ status: 204 });
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    await client.getSession();
+    const superseded = client.refresh();
+    await expect(client.refresh()).rejects.toThrow('offline');
+    older.resolve(Response.json(dto));
+    await expect(superseded).rejects.toThrow('offline');
   });
 
   it('accepts reauth_required DTOs but blocks writes except sign-out', async () => {
@@ -169,7 +166,7 @@ describe('web/test/session/client.test.ts', () => {
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(reauth))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(named(dto, new Response(null, { status: 204 })))
       .mockResolvedValueOnce(new Response(null, { status: 401 }));
     const client = new SessionClient({ fetch: fetcher, onChange: changed });
     await expect(client.getSession()).resolves.toEqual(reauth);
@@ -214,7 +211,7 @@ describe('web/test/session/client.test.ts', () => {
     setScrobbleDraft(state, values);
     const logout = client.logout();
     const refresh = client.refresh();
-    resolveLogout(new Response(null, { status: 204 }));
+    resolveLogout(named(dto, new Response(null, { status: 204 })));
     await logout;
     resolveRefresh(new Response(null, { status: 401 }));
     await expect(refresh).resolves.toBeNull();
@@ -259,7 +256,7 @@ describe('web/test/session/client.test.ts', () => {
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(named(dto, new Response(null, { status: 204 })))
       .mockRejectedValueOnce(new TypeError('offline'));
     const client = new SessionClient({
       fetch: fetcher,
@@ -301,8 +298,7 @@ describe('web/test/session/client.test.ts', () => {
     expect(notify).toHaveBeenCalledOnce();
   });
 
-  it('reconciles a changed cookie once, keeps an unchanged session, and ends one the server no longer knows', async () => {
-    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
+  it('hears only a changed cookie on a re-read, and ends a session the server no longer knows', async () => {
     const changed = vi.fn();
     const fetcher = vi
       .fn()
@@ -313,39 +309,131 @@ describe('web/test/session/client.test.ts', () => {
       .mockResolvedValueOnce(new Response(null, { status: 401 }));
     const client = new SessionClient({ fetch: fetcher, onChange: changed });
     await client.getSession();
-    await Promise.all([client.reconcile(), client.reconcile()]);
+    await Promise.all([client.refresh(), client.refresh({ join: true })]);
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(changed).toHaveBeenCalledTimes(1);
     expect(client.current()?.expiresAt).toBe('2026-12-02T00:00:00Z');
-
-    await expect(client.reconcile()).rejects.toThrow('offline');
+    await expect(client.refresh()).rejects.toThrow('offline');
     expect(changed).toHaveBeenCalledTimes(1);
-    await expect(client.verifiedDid()).resolves.toBe(bob.did);
-    expect(changed).toHaveBeenLastCalledWith(bob, false, 'authenticated');
-    await expect(client.verifiedDid()).resolves.toBe(bob.did);
-    expect(fetcher).toHaveBeenCalledTimes(4);
 
-    await client.reconcile();
+    await client.refresh();
+    expect(changed).toHaveBeenLastCalledWith(bob, false, 'authenticated');
+    await client.refresh();
     expect(changed).toHaveBeenLastCalledWith(null, true, 'reauth_required');
   });
 
-  it('withholds an account read whose cookie changed while it was in flight', async () => {
+  it.each([
+    ['names another account', () => named(bob, Response.json({ items: [] }))],
+    ['names no account', () => Response.json({ items: [] })],
+  ])('discards a private answer that %s and reads the session again', async (_name, answer) => {
     const client = sessionClient();
-    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
-    const list = Promise.withResolvers<Response>();
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))
-      .mockImplementationOnce(() => list.promise)
+      .mockImplementationOnce(async () => answer())
       .mockResolvedValueOnce(Response.json(bob));
     vi.stubGlobal('fetch', fetcher);
     await client.refresh();
-    const read = listImports();
-    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
-    void client.reconcile();
-    list.resolve(Response.json({ items: [] }));
-    await expect(read).rejects.toThrow('The signed-in account changed');
+    await expect(listImports(dto.did)).rejects.toThrow('The signed-in account changed');
+    expect(client.current()).toEqual(bob);
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      '/api/v1/auth/session',
+      '/api/v1/imports',
+      '/api/v1/auth/session',
+    ]);
     client.unauthorized();
+  });
+
+  it('sends no private read for an account that is not signed in, and passes on a failure that names nobody', async () => {
+    const client = sessionClient();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(bob))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }));
+    vi.stubGlobal('fetch', fetcher);
+    await client.refresh();
+    await expect(listImports(dto.did)).rejects.toThrow('The signed-in account changed');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await expect(listImports(bob.did)).rejects.toThrow('/api/v1/imports (502)');
+    expect(client.current()).toEqual(bob);
+    client.unauthorized();
+    await expect(listImports(bob.did)).rejects.toThrow('The signed-in account changed');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts a public answer for the account a first session read finds, and no other', async () => {
+    const answers = [named(dto, Response.json({})), named(bob, Response.json({})), Response.json({})];
+    const client = new SessionClient({
+      fetch: async (path) => (path === '/api/v1/auth/session' ? Response.json(dto) : answers.shift()!),
+    });
+    const nowPlaying = () => client.request('/api/v1/users/x/now-playing');
+    await expect(nowPlaying()).resolves.toMatchObject({ status: 200 });
+    expect(client.current()).toEqual(dto);
+    await expect(nowPlaying()).rejects.toThrow('The signed-in account changed');
+    await expect(nowPlaying()).resolves.toMatchObject({ status: 200 });
+  });
+
+  it('keeps a write’s 401 through a concurrent session re-read until a replacement is confirmed', async () => {
+    for (const replacement of [null, bob]) {
+      const write = Promise.withResolvers<Response>();
+      const overtaken = Promise.withResolvers<Response>();
+      const changed = vi.fn();
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(dto))
+        .mockImplementationOnce(() => write.promise)
+        .mockImplementationOnce(() => overtaken.promise)
+        .mockResolvedValueOnce(replacement ? Response.json(replacement) : new Response(null, { status: 503 }));
+      const client = new SessionClient({ fetch: fetcher, onChange: changed });
+      await client.getSession();
+      const sent = client.mutate('/api/v1/write', { method: 'POST' }, dto.did);
+      const reread = client.refresh().catch(() => null);
+      write.resolve(new Response(null, { status: 401 }));
+      expect((await sent).status).toBe(401);
+      expect(changed).toHaveBeenNthCalledWith(2, null, true, 'reauth_required');
+      overtaken.resolve(Response.json(dto));
+      await reread;
+      expect(client.current()).toEqual(replacement);
+    }
+  });
+
+  it('never sends a write under a session that replaced the one it was submitted in', async () => {
+    const reread = Promise.withResolvers<Response>();
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(dto))
+      .mockImplementationOnce(() => reread.promise)
+      .mockResolvedValue(named(dto, new Response(null, { status: 403 })));
+    const client = new SessionClient({ fetch: fetcher });
+    await client.getSession();
+    const refresh = client.refresh();
+    const write = client.mutate('/api/v1/account/app-passwords', { method: 'POST' }, dto.did);
+    reread.resolve(Response.json({ ...dto, csrfToken: 'replacement-csrf' }));
+    await Promise.all([refresh, write]);
+    const writes = fetcher.mock.calls.filter(([path]) => path === '/api/v1/account/app-passwords');
+    expect(writes.map(([, init]) => new Headers(init?.headers).get('X-CSRF-Token'))).toEqual([dto.csrfToken]);
+  });
+
+  it('a sign-out tells the other tabs to read the session again', async () => {
+    const other = new SessionClient({
+      fetch: vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(dto))
+        .mockResolvedValue(new Response(null, { status: 401 })),
+    });
+    await other.getSession();
+    const stop = listenForSessionReady(other);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(dto))
+        .mockResolvedValueOnce(named(dto, new Response(null, { status: 204 })))
+        .mockResolvedValue(new Response(null, { status: 401 })),
+    );
+    await sessionClient().refresh();
+    await (await createDefaultServices().session()).signOut();
+    await vi.waitFor(() => expect(other.current()).toBeNull());
+    stop();
   });
 
   it('keeps the reauthentication notice through an anonymous refresh and clears it after the cookie session returns', async () => {
@@ -431,6 +519,7 @@ describe('web/test/session/client.test.ts', () => {
     const other = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
     const fetcher = vi.fn().mockResolvedValueOnce(Response.json(other));
     const client = new SessionClient({ fetch: fetcher });
+    await client.getSession();
 
     await expect(client.mutate('/api/v1/scrobbles', { method: 'POST', body: '{}' }, dto.did)).rejects.toThrow(
       'The signed-in account changed. Reload before continuing.',
@@ -442,7 +531,6 @@ describe('web/test/session/client.test.ts', () => {
   it('does not let a mutation 401 from the previous account clear a newer session', async () => {
     let resolveWrite!: (response: Response) => void;
     const pendingWrite = new Promise<Response>((resolve) => (resolveWrite = resolve));
-    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))
@@ -462,7 +550,6 @@ describe('web/test/session/client.test.ts', () => {
     const pendingLogout = new Promise<Response>((resolve) => (resolveLogout = resolve));
     let resolveRefresh!: (response: Response) => void;
     const pendingRefresh = new Promise<Response>((resolve) => (resolveRefresh = resolve));
-    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))
@@ -488,7 +575,7 @@ describe('web/test/session/client.test.ts', () => {
     await expect(client.refresh()).resolves.toEqual(bob);
     setScrobbleDraft(state, values);
     const refresh = client.refresh();
-    resolveLogout(new Response(null, { status: 204 }));
+    resolveLogout(named(dto, new Response(null, { status: 204 })));
     await logout;
     resolveRefresh(Response.json(dto));
     await expect(refresh).resolves.toEqual(bob);
@@ -500,7 +587,6 @@ describe('web/test/session/client.test.ts', () => {
   it('does not let a late 401 logout for one account clear a newer account', async () => {
     let resolveLogout!: (response: Response) => void;
     const pendingLogout = new Promise<Response>((resolve) => (resolveLogout = resolve));
-    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))
@@ -580,7 +666,6 @@ describe('web/test/session/client.test.ts', () => {
   it('re-reads the cookie after logout instead of retaining a cached replacement account', async () => {
     let resolveLogout!: (response: Response) => void;
     const pendingLogout = new Promise<Response>((resolve) => (resolveLogout = resolve));
-    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))
@@ -596,7 +681,7 @@ describe('web/test/session/client.test.ts', () => {
     const logout = client.logout();
     await expect(client.refresh()).resolves.toEqual(bob);
 
-    resolveLogout(new Response(null, { status: 204 }));
+    resolveLogout(named(dto, new Response(null, { status: 204 })));
     await logout;
 
     expect(fetcher).toHaveBeenCalledTimes(4);
@@ -610,7 +695,6 @@ describe('web/test/session/client.test.ts', () => {
     const client = sessionClient();
     let resolveOldGet!: (response: Response) => void;
     const pendingGet = new Promise<Response>((resolve) => (resolveOldGet = resolve));
-    const bob = { ...dto, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Session['did'], csrfToken: 'bob-csrf' };
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce(Response.json(dto))

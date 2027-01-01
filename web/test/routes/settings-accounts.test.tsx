@@ -8,6 +8,7 @@ import SettingsLinks from '../../src/routes/settings-links';
 import { type Session, sessionClient } from '../../src/session/client';
 import { listenForSessionReady } from '../../src/session/reauth-channel';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { answerFor, signIn, stubServer } from '../cookie-session';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -18,12 +19,12 @@ const session: Session = {
   expiresAt: '2026-12-01T00:00:00Z',
 };
 const credentials = { appPasswords: [], listenbrainzTokens: [], lastfmApps: [], lastfmSessions: [] };
-function mount(
+async function mount(
   Component: typeof SettingsCredentials | typeof SettingsImports | typeof SettingsLinks | typeof LastfmAuthorize,
   currentSession: Session = session,
 ) {
   const state = createAppState();
-  setSession(state, currentSession, null, { reauthRequired: currentSession.status === 'reauth_required' });
+  await signIn(currentSession, state);
   const root = document.createElement('div');
   render(
     <AppStateContext.Provider value={state}>
@@ -39,9 +40,8 @@ afterEach(() => {
 });
 
 it('creates an app password and keeps its one-time secret in the screen only', async () => {
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/account/credentials') return Response.json(credentials);
     if (path === '/api/v1/account/app-passwords')
       return Response.json(
@@ -50,7 +50,7 @@ it('creates an app password and keeps its one-time secret in the screen only', a
       );
     throw new Error(`unexpected request ${init.method ?? 'GET'} ${path}`);
   });
-  const root = mount(SettingsCredentials);
+  const root = await mount(SettingsCredentials);
   await vi.waitFor(() => expect(root.textContent).toContain('Create app password'));
   const input = root.querySelector<HTMLInputElement>('#credential-label')!;
   input.value = 'desktop';
@@ -72,7 +72,7 @@ it('cancels an import through the authenticated route and refreshes to the cance
     releaseCancel = resolve;
   });
   const requests: { path: string; method: string; csrf: string | null; idempotency: string | null }[] = [];
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = new URL(String(input), 'https://music.test');
     const method = (init.method ?? 'GET').toUpperCase();
     requests.push({
@@ -81,7 +81,6 @@ it('cancels an import through the authenticated route and refreshes to the cance
       csrf: new Headers(init.headers).get('X-CSRF-Token'),
       idempotency: new Headers(init.headers).get('Idempotency-Key'),
     });
-    if (url.pathname === '/api/v1/auth/session') return Response.json(session);
     if (url.pathname === '/api/v1/imports' && method === 'GET')
       return Response.json({
         items: [
@@ -110,7 +109,7 @@ it('cancels an import through the authenticated route and refreshes to the cance
     }
     throw new Error(`unexpected request ${method} ${url.pathname}`);
   });
-  const root = mount(SettingsImports);
+  const root = await mount(SettingsImports);
   await vi.waitFor(() =>
     expect([...root.querySelectorAll('button')].some((button) => button.textContent === 'Cancel import')).toBe(true),
   );
@@ -155,7 +154,7 @@ it('cancels an import through the authenticated route and refreshes to the cance
 
 it('starts a history import and shows its progress state', async () => {
   let poll: object = { items: [] };
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     if (path === '/api/v1/imports' && init.method === 'POST')
       return Response.json(
@@ -177,11 +176,10 @@ it('starts a history import and shows its progress state', async () => {
         },
         { status: 202 },
       );
-    if (path === '/api/v1/imports' && init.method === 'GET') return Response.json(poll);
-    if (path === '/api/v1/auth/session') return Response.json(session);
+    if (path === '/api/v1/imports') return Response.json(poll);
     throw new Error(`unexpected request ${init.method ?? 'GET'} ${path}`);
   });
-  const root = mount(SettingsImports);
+  const root = await mount(SettingsImports);
   await vi.waitFor(() => expect(root.textContent).toContain('Start import'));
   const username = root.querySelector<HTMLInputElement>('#import-username')!;
   username.value = 'alice';
@@ -234,16 +232,15 @@ it('pauses hidden import polling and catches up once when the tab becomes visibl
   let hidden = true;
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
   let reads = 0;
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     if (path === '/api/v1/imports') {
       reads += 1;
       return Response.json({ items: [] });
     }
-    if (path === '/api/v1/auth/session') return Response.json(session);
     throw new Error(`unexpected request GET ${path}`);
   });
-  const root = mount(SettingsImports);
+  const root = await mount(SettingsImports);
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(reads).toBe(0);
   hidden = false;
@@ -259,7 +256,7 @@ it('ignores a late import list response after the signed-in owner changes', asyn
     release = resolve;
   });
   let reads = 0;
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     if (path === '/api/v1/imports') {
       reads += 1;
@@ -268,7 +265,7 @@ it('ignores a late import list response after the signed-in owner changes', asyn
     throw new Error(`unexpected request GET ${path}`);
   });
   const state = createAppState();
-  setSession(state, session);
+  await signIn(session, state);
   const root = document.createElement('div');
   const draw = () =>
     render(
@@ -279,7 +276,7 @@ it('ignores a late import list response after the signed-in owner changes', asyn
     );
   draw();
   await vi.waitFor(() => expect(reads).toBe(1));
-  setSession(state, { ...session, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' });
+  await signIn(bob, state);
   draw();
   await vi.waitFor(() => expect(reads).toBe(2));
   release(Response.json({ items: [{ id: 'old-job', remoteUser: 'stale', source: 'lastfm_api', state: 'failed' }] }));
@@ -307,22 +304,21 @@ const importJob = (remoteUser: string, state: string) => ({
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
 
 /** The imports page with every list read and import POST held until the test answers it. */
-function importsHarness() {
+async function importsHarness() {
   let hidden = false;
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const reads: ((...items: object[]) => void)[] = [];
   const posts: ((job: object) => void)[] = [];
-  vi.stubGlobal('fetch', (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer((input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Promise.resolve(Response.json(session));
     if (path !== '/api/v1/imports') throw new Error(`unexpected request ${init.method ?? 'GET'} ${path}`);
     const { promise, resolve } = Promise.withResolvers<Response>();
     if (init.method === 'POST') posts.push((job) => resolve(Response.json(job, { status: 202 })));
     else reads.push((...items) => resolve(Response.json({ items })));
     return promise;
   });
-  const root = mount(SettingsImports);
+  const root = await mount(SettingsImports);
   return {
     root,
     reads,
@@ -352,7 +348,7 @@ function importsHarness() {
 }
 
 it('polls an active import, stops while hidden, catches up once on return, and stops on a terminal state', async () => {
-  const h = importsHarness();
+  const h = await importsHarness();
   await settle();
   expect(h.reads).toHaveLength(1);
   h.reads[0]!(importJob('alice', 'fetching'));
@@ -385,7 +381,7 @@ it('polls an active import, stops while hidden, catches up once on return, and s
 });
 
 it('defers the refresh of an import accepted while hidden to one read on return', async () => {
-  const h = importsHarness();
+  const h = await importsHarness();
   await settle();
   h.reads[0]!();
   await settle();
@@ -406,7 +402,7 @@ it('defers the refresh of an import accepted while hidden to one read on return'
 });
 
 it('reads once on return when a list read and an import both finished while hidden', async () => {
-  const h = importsHarness();
+  const h = await importsHarness();
   await settle();
   await h.submit();
   h.show(false);
@@ -426,7 +422,7 @@ it('reads once on return when a list read and an import both finished while hidd
 });
 
 it('keeps Start import disabled until the accepted job is listed', async () => {
-  const h = importsHarness();
+  const h = await importsHarness();
   await settle();
   await h.submit();
   expect(h.posts).toHaveLength(1);
@@ -454,25 +450,26 @@ const bob: Session = {
   csrfToken: 'bob-csrf',
 };
 
-/** The imports page wired to the cookie session as main.tsx does it. */
-async function importsWithCookieSession() {
-  const server = { cookie: session as Session | 'unavailable', sessionReads: 0 };
-  let heldSession: Promise<void> | null = null;
+/** The imports page wired to the cookie session as main.tsx does it, beside a server whose answers can be held. */
+async function importsWithCookieSession(jobState = 'done') {
+  const server = { cookie: session as Session | null | 'unavailable', requests: [] as string[] };
+  const held = new Map<string, Promise<void>>();
+  let hidden = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
   vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     const { cookie } = server;
-    if (path === '/api/v1/auth/session') {
-      server.sessionReads += 1;
-      await heldSession;
+    server.requests.push(hidden ? `${path} while hidden` : path);
+    await held.get(path);
+    if (cookie === null) return new Response(null, { status: 401 });
+    if (path === '/api/v1/auth/session')
       return cookie === 'unavailable' ? new Response(null, { status: 503 }) : Response.json(cookie);
-    }
-    if (path === '/api/v1/imports')
-      return Response.json({
-        items: [importJob(cookie === session ? 'alice-history' : 'bob-history', 'done')],
-      });
-    throw new Error(`unexpected request GET ${path}`);
+    if (path !== '/api/v1/imports') throw new Error(`unexpected request GET ${path}`);
+    const owner = cookie === 'unavailable' ? bob : cookie;
+    return answerFor(owner.did, Response.json({ items: [importJob(`${owner.username}-history`, jobState)] }));
   });
   const client = sessionClient();
+  client.unauthorized();
   const state = createAppState();
   const stopListening = listenForSessionReady(client);
   const unsubscribe = client.subscribe((current, reauthRequired, kind) =>
@@ -480,6 +477,12 @@ async function importsWithCookieSession() {
   );
   await client.refresh();
   const root = document.createElement('div');
+  const draft = () => root.querySelector<HTMLInputElement>('#import-username')?.value;
+  let mixed = false;
+  const observer = new MutationObserver(() => {
+    mixed ||= draft() === 'alice-draft' && root.textContent!.includes('bob-history');
+  });
+  observer.observe(root, { childList: true, subtree: true, characterData: true });
   render(
     <AppStateContext.Provider value={state}>
       <SettingsImports />
@@ -487,54 +490,122 @@ async function importsWithCookieSession() {
     root,
   );
   await vi.waitFor(() => expect(root.textContent).toContain('alice-history'));
-  const draft = root.querySelector<HTMLInputElement>('#import-username')!;
-  draft.value = 'alice-draft';
-  draft.dispatchEvent(new Event('input', { bubbles: true }));
+  const input = root.querySelector<HTMLInputElement>('#import-username')!;
+  input.value = 'alice-draft';
+  input.dispatchEvent(new Event('input', { bubbles: true }));
   await settle();
+  server.requests.length = 0;
   return {
     root,
     server,
     state,
-    draft: () => root.querySelector<HTMLInputElement>('#import-username')?.value,
-    holdSession() {
+    draft,
+    show(visible: boolean) {
+      hidden = !visible;
+      document.dispatchEvent(new Event('visibilitychange'));
+    },
+    /** Holds the answers to later requests for `path`; each keeps the cookie it was sent with. */
+    hold(path: string) {
       const gate = Promise.withResolvers<void>();
-      heldSession = gate.promise;
-      return gate.resolve;
+      held.set(path, gate.promise);
+      return () => {
+        held.delete(path);
+        gate.resolve();
+      };
+    },
+    async becomesBob() {
+      await vi.waitFor(() => expect(root.textContent).toContain('bob-history'));
+      await settle();
+      expect(root.textContent).not.toContain('alice-history');
+      expect(draft() ?? '').toBe('');
+      expect(mixed).toBe(false);
     },
     async stop() {
+      observer.disconnect();
       await act(() => render(null, root));
       stopListening();
       unsubscribe();
       client.unauthorized();
+      delete (document as { hidden?: boolean }).hidden;
     },
   };
 }
+const SESSION_PATH = '/api/v1/auth/session';
+const IMPORTS_PATH = '/api/v1/imports';
 
 it.each([
   ['visibility', () => document.dispatchEvent(new Event('visibilitychange'))],
   ['focus', () => window.dispatchEvent(new Event('focus'))],
 ])('drops the previous account before showing the new one on %s', async (_name, comeBack) => {
   const h = await importsWithCookieSession();
-  const release = h.holdSession();
+  const release = h.hold(SESSION_PATH);
   h.server.cookie = bob;
   comeBack();
   await settle();
   expect(h.root.textContent).not.toContain('bob-history');
   release();
-  await vi.waitFor(() => expect(h.root.textContent).toContain('bob-history'));
+  await h.becomesBob();
+  await h.stop();
+});
+
+it('follows the cookie on return while a check from before the tab was hidden is still out', async () => {
+  const h = await importsWithCookieSession();
+  const releaseAliceCheck = h.hold(SESSION_PATH);
+  window.dispatchEvent(new Event('focus'));
+  h.show(false);
+  h.server.cookie = bob;
+  h.show(true);
+  releaseAliceCheck();
+  await h.becomesBob();
+  await h.stop();
+});
+
+it('never shows another account’s answer to a poll, though no other window announced a change', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const h = await importsWithCookieSession('fetching');
+  h.server.cookie = bob;
+  vi.advanceTimersByTime(2_500);
+  await h.becomesBob();
+  await h.stop();
+  vi.useRealTimers();
+});
+
+it('starts no import read while hidden, even when a session check from before is answered then', async () => {
+  const h = await importsWithCookieSession();
+  const release = h.hold(SESSION_PATH);
+  h.show(true);
+  h.show(false);
+  release();
+  await settle();
+  expect(h.server.requests.filter((request) => request.endsWith('while hidden'))).toEqual([]);
+  await h.stop();
+});
+
+it('sends no import read once a catch-up check has confirmed the sign-out', async () => {
+  const h = await importsWithCookieSession();
+  h.server.cookie = null;
+  const release = h.hold(SESSION_PATH);
+  let sent = -1;
+  const unsubscribe = h.state.session.subscribe((current) => {
+    if (current === null) sent = h.server.requests.length;
+  });
+  h.show(true);
+  release();
+  await vi.waitFor(() => expect(sent).toBeGreaterThan(0));
+  await settle();
+  expect(h.server.requests.slice(sent).filter((path) => path === IMPORTS_PATH)).toEqual([]);
   expect(h.root.textContent).not.toContain('alice-history');
-  expect(h.draft() ?? '').toBe('');
+  unsubscribe();
   await h.stop();
 });
 
 it('keeps the draft and the session object when the same account is still signed in', async () => {
   const h = await importsWithCookieSession();
   const before = h.state.session.value;
-  const reads = h.server.sessionReads;
   document.dispatchEvent(new Event('visibilitychange'));
   window.dispatchEvent(new Event('focus'));
   await settle();
-  expect(h.server.sessionReads).toBe(reads + 1);
+  expect(h.server.requests).toEqual([SESSION_PATH, IMPORTS_PATH]);
   expect(h.state.session.value).toBe(before);
   expect(h.draft()).toBe('alice-draft');
   await h.stop();
@@ -548,14 +619,13 @@ it('shows no catch-up data while the signed-in account cannot be confirmed', asy
   expect(h.root.textContent).not.toContain('bob-history');
   h.server.cookie = bob;
   [...h.root.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Try again')!.click();
-  await vi.waitFor(() => expect(h.root.textContent).toContain('bob-history'));
-  expect(h.draft() ?? '').toBe('');
+  await h.becomesBob();
   await h.stop();
 });
 
 it('reauth_required settings pages show account data without mutation forms', async () => {
   const reauth = { ...session, handle: null, status: 'reauth_required' as const };
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     if (path === '/api/v1/account/credentials') return Response.json(credentials);
     if (path === '/api/v1/imports') return Response.json({ items: [] });
@@ -564,21 +634,21 @@ it('reauth_required settings pages show account data without mutation forms', as
   });
 
   for (const Component of [SettingsCredentials, SettingsImports] as const) {
-    const root = mount(Component, reauth);
+    const root = await mount(Component, reauth);
     await vi.waitFor(() => expect(root.textContent).toContain('Sign in again'));
     expect(root.querySelector('form')).toBeNull();
     expect([...root.querySelectorAll('button')].map((button) => button.textContent?.trim())).not.toContain('Revoke');
     await act(() => render(null, root));
   }
 
-  const links = mount(SettingsLinks, reauth);
+  const links = await mount(SettingsLinks, reauth);
   await vi.waitFor(() => expect(links.textContent).toContain('Sign in again'));
   expect(links.querySelector('form')).toBeNull();
   expect(links.querySelector('button')).toBeNull();
   render(null, links);
 
   window.history.replaceState(null, '', '/lastfm/authorize?api_key=app-key');
-  const authorize = mount(LastfmAuthorize, reauth);
+  const authorize = await mount(LastfmAuthorize, reauth);
   await vi.waitFor(() => expect(authorize.textContent).toContain('Sign in again'));
   expect(authorize.querySelector<HTMLButtonElement>('button:last-child')?.disabled).toBe(true);
   render(null, authorize);
@@ -590,8 +660,8 @@ it('labels unissued Last.fm clients and exposes the callback host without render
     '',
     '/lastfm/authorize?api_key=unissued&token=deadbeef&cb=https%3A%2F%2Fdesktop.example%2Fcallback',
   );
-  vi.stubGlobal('fetch', async () => Response.json(credentials));
-  const root = mount(LastfmAuthorize);
+  stubServer(async () => Response.json(credentials));
+  const root = await mount(LastfmAuthorize);
   await vi.waitFor(() => expect(root.textContent).toContain('Unverified application'));
   expect(root.textContent).toContain('desktop.example');
   expect(root.textContent).not.toContain('deadbeef');

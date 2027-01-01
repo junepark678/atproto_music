@@ -108,6 +108,7 @@ export default function SettingsLinks() {
   const mutationInFlight = useRef(0);
   const refresh = useCallback(async (preserveError = false) => {
     const requestSession = activeSession.current;
+    if (!requestSession) return false;
     const generation = ++requestGeneration.current;
     const isCurrent = () =>
       mounted.current &&
@@ -115,7 +116,7 @@ export default function SettingsLinks() {
       mutationInFlight.current === 0 &&
       generation === requestGeneration.current;
     try {
-      const result = await listLinks();
+      const result = await listLinks(requestSession.did);
       if (!isCurrent()) return false;
       setLinks(result.items);
       setDataSession(requestSession);
@@ -157,7 +158,7 @@ export default function SettingsLinks() {
       const generation = ++requestGeneration.current;
       const pollSession = session;
       try {
-        const result = await listLinks();
+        const result = await listLinks(pollSession.did);
         if (
           mounted.current &&
           activeSession.current === pollSession &&

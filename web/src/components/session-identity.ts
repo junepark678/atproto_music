@@ -10,11 +10,11 @@ import { type Signal, signal } from '@preact/signals';
 import { useEffect } from 'preact/hooks';
 import type { Session } from '../session/client';
 import { type AppState, useAppState } from '../state/store';
-import { sessionGuard } from './session-scope';
+import { sessionGuard, useSessionScope } from './session-scope';
 
 const asked = new WeakMap<AppState, Session>();
 
-type Handles = ReadonlyMap<Did, { request: number; handle: Handle | null }>;
+type Handles = ReadonlyMap<Did, { request: number; handle: Handle | null; isCurrent: () => boolean }>;
 
 let lastRequest = 0;
 const newestHandles = new WeakMap<AppState, Signal<Handles>>();
@@ -43,14 +43,19 @@ export function handleRecorder(state: AppState): (profile: Profile) => void {
     if (asker === did && !isCurrent() && state.session.peek()?.did === did) return;
     const handles = handlesOf(state);
     if (request < (handles.peek().get(did)?.request ?? 0)) return;
-    handles.value = new Map(handles.peek()).set(did, { request, handle });
+    handles.value = new Map(handles.peek()).set(did, { request, handle, isCurrent });
     if (asker === did && isCurrent()) state.handle.value = handle;
   };
 }
 
-/** The newest recorded handle of `did`; undefined while no response has been recorded. */
+/**
+ * The newest recorded handle of `did`; undefined while no response has been
+ * recorded. The signed-in account's own must come from its current session.
+ */
 export function useNewestHandle(did: Did): Handle | null | undefined {
-  return handlesOf(useAppState()).value.get(did)?.handle;
+  const own = useSessionScope()?.did === did;
+  const newest = handlesOf(useAppState()).value.get(did);
+  return own && !newest?.isCurrent() ? undefined : newest?.handle;
 }
 
 export function useSessionHandle(): void {

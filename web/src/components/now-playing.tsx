@@ -261,7 +261,7 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
     const refresh = () => {
       if (document.visibilityState !== 'visible') return;
       const sequence = ++requestSequence;
-      void api.nowPlayingFeed().then(
+      void api.nowPlayingFeed(viewer).then(
         (result) => {
           if (active && sequence === requestSequence) {
             const clientNow = Date.now();

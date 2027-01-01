@@ -5,7 +5,9 @@ import { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
 import { useOutboxOps } from '../../src/components/use-outbox';
 import type { OutboxOperation } from '../../src/outbox/overlay';
-import type { Session } from '../../src/session/client';
+import { type Session, sessionClient } from '../../src/session/client';
+import { listenForSessionReady } from '../../src/session/reauth-channel';
+import { signIn, stubServer } from '../cookie-session';
 
 const pending: OutboxOperation = {
   id: 'op-1',
@@ -34,15 +36,16 @@ const uri = `at://${session.did}/com.example.atmusic.scrobble/r01`;
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
 
 /** A real outbox with one queued row, a ticker driven by the test, and every server read held until answered. */
-function harness() {
+async function harness() {
   let hidden = false;
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
   sessionStorage.setItem(`atmusic:server-operations:${session.did}`, JSON.stringify([pending]));
-  const reads: { path: string; answer: (body: object) => void }[] = [];
-  vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+  const reads: { path: string; hidden: boolean; answer: (body: object) => void }[] = [];
+  stubServer((input: RequestInfo | URL) => {
     const { promise, resolve } = Promise.withResolvers<Response>();
     reads.push({
       path: new URL(String(input), 'https://music.test').pathname,
+      hidden,
       answer: (body) => resolve(Response.json(body)),
     });
     return promise;
@@ -56,6 +59,7 @@ function harness() {
       },
     },
   } as unknown as ScreenServices;
+  await signIn(session);
   const outbox = new OutboxService(session, 'com.example.atmusic');
   function Probe() {
     const ops = useOutboxOps(outbox);
@@ -181,7 +185,7 @@ it('never starts a ticker when the initial refresh finishes after unmount', asyn
 });
 
 it('ticks while active, stops when hidden, catches up once on return, and stops on a terminal state', async () => {
-  const h = harness();
+  const h = await harness();
   const root = h.mount();
   await settle();
   expect(h.reads.map((read) => read.path)).toEqual([operationPath]);
@@ -217,7 +221,7 @@ it('ticks while active, stops when hidden, catches up once on return, and stops 
 });
 
 it('shares one operation read across a remount so an older answer cannot revert a confirmed row', async () => {
-  const h = harness();
+  const h = await harness();
   const first = h.mount();
   await settle();
   expect(h.reads).toHaveLength(1);
@@ -236,7 +240,7 @@ it('shares one operation read across a remount so an older answer cannot revert 
 });
 
 it('starts no record-status read after the tab hides during an operation read', async () => {
-  const h = harness();
+  const h = await harness();
   const root = h.mount();
   await settle();
   h.show(false);
@@ -258,7 +262,7 @@ it('starts no record-status read after the tab hides during an operation read', 
 });
 
 it('reads once more after a read that was already in flight when the tab returned', async () => {
-  const h = harness();
+  const h = await harness();
   const root = h.mount();
   await settle();
   h.show(false);
@@ -273,3 +277,58 @@ it('reads once more after a read that was already in flight when the tab returne
   expect(h.reads).toHaveLength(2);
   await act(() => render(null, root));
 });
+
+it('drops a queued refresh with its last subscriber and keeps the read in flight for a remount', async () => {
+  const h = await harness();
+  const first = h.mount();
+  await settle();
+  h.show(false);
+  h.show(true);
+  await act(() => render(null, first));
+  h.reads[0]!.answer(h.operation('queued'));
+  await settle();
+  expect(h.reads).toHaveLength(1);
+
+  const second = h.mount();
+  await settle();
+  expect(h.reads).toHaveLength(2);
+  h.show(false);
+  h.show(true);
+  await act(() => render(null, second));
+  const third = h.mount();
+  await settle();
+  expect(h.reads).toHaveLength(2);
+  h.reads[1]!.answer(h.operation('succeeded'));
+  await settle();
+  h.reads[2]!.answer({ uri, state: 'indexed' });
+  await settle();
+  expect(third.textContent).toBe('indexed');
+  expect(h.reads).toHaveLength(3);
+  await act(() => render(null, third));
+});
+
+it.each(['operation', 'record-status'])(
+  'starts no %s read while hidden, even when a session check from before is answered then',
+  async (kind) => {
+    const h = await harness();
+    const check = Promise.withResolvers<Response>();
+    const serve = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) === '/api/v1/auth/session' ? check.promise : serve(input, init),
+    );
+    const stopListening = listenForSessionReady(sessionClient());
+    const root = h.mount();
+    await settle();
+    if (kind === 'operation') h.reads[0]!.answer(h.operation('queued'));
+    await settle();
+    h.show(true);
+    if (kind === 'record-status') h.reads[0]!.answer(h.operation('succeeded'));
+    await settle();
+    h.show(false);
+    check.resolve(Response.json(session));
+    await settle();
+    expect(h.reads.filter((read) => read.hidden)).toEqual([]);
+    stopListening();
+    await act(() => render(null, root));
+  },
+);

@@ -1,5 +1,5 @@
 import type { Did, Link as LinkDto } from '@atmusic/core/api-types';
-import { SessionIdentityChangedError, sessionClient, sessionFetch } from '../session/client';
+import { sessionClient, sessionFetch } from '../session/client';
 
 export type Link = LinkDto;
 export type ImportJob = {
@@ -29,14 +29,10 @@ export type CreatedSecret =
   | { id: string; label: string; password: string; createdAt: string }
   | { id: string; label: string; token: string; createdAt: string };
 export type CreatedLastfmApp = { apiKey: string; sharedSecret: string; name: string; createdAt: string };
-/** Every read here is private to the cookie's account, so its answer is withheld when that account changed meanwhile. */
-async function get<T>(path: string): Promise<T> {
-  const did = await sessionClient().verifiedDid();
-  const r = await sessionFetch(path, { method: 'GET', cache: 'no-store' });
+async function get<T>(path: string, did: Did): Promise<T> {
+  const r = await sessionFetch(path, { cache: 'no-store' }, did);
   if (!r.ok) throw new Error(`${path} (${r.status})`);
-  const body = (await r.json()) as T;
-  if (did !== null && (await sessionClient().verifiedDid()) !== did) throw new SessionIdentityChangedError();
-  return body;
+  return r.json() as Promise<T>;
 }
 async function mutate<T = void>(path: string, method: string, expectedDid: Did, body?: unknown): Promise<T> {
   const r = await sessionClient().mutate(
@@ -51,7 +47,7 @@ async function mutate<T = void>(path: string, method: string, expectedDid: Did, 
   return (r.status === 204 ? undefined : r.json()) as Promise<T>;
 }
 const segment = (s: string) => encodeURIComponent(s);
-export const listLinks = () => get<{ items: Link[] }>('/api/v1/links');
+export const listLinks = (did: Did) => get<{ items: Link[] }>('/api/v1/links', did);
 export const patchLink = (
   id: string,
   patch: Partial<Pick<Link, 'forwardScrobbles' | 'forwardNowPlaying'>> & { pullEnabled?: boolean },
@@ -64,7 +60,7 @@ export const addListenbrainzLink = (token: string, expectedDid: Did) =>
 export const unlink = (id: string, expectedDid: Did) => mutate(`/api/v1/links/${segment(id)}`, 'DELETE', expectedDid);
 export const startImport = (source: 'lastfm' | 'listenbrainz', username: string, expectedDid: Did) =>
   mutate<ImportJob>('/api/v1/imports', 'POST', expectedDid, { source, username });
-export const listImports = () => get<{ items: ImportJob[] }>('/api/v1/imports');
+export const listImports = (did: Did) => get<{ items: ImportJob[] }>('/api/v1/imports', did);
 export const cancelImport = (id: string, expectedDid: Did) =>
   mutate<ImportJob>(`/api/v1/imports/${segment(id)}/cancel`, 'POST', expectedDid);
 export const resumeImport = (id: string, expectedDid: Did) =>
@@ -79,8 +75,8 @@ export async function uploadImport(
   if (!r.ok) throw new Error(`${path} (${r.status})`);
   return r.json() as Promise<ImportJob>;
 }
-export const listCredentials = () => get<Credentials>('/api/v1/account/credentials');
-export const getAccount = () => get<{ shareNowPlaying: boolean }>('/api/v1/account');
+export const listCredentials = (did: Did) => get<Credentials>('/api/v1/account/credentials', did);
+export const getAccount = (did: Did) => get<{ shareNowPlaying: boolean }>('/api/v1/account', did);
 export const setShareNowPlaying = (shareNowPlaying: boolean, expectedDid: Did) =>
   mutate<{ shareNowPlaying: boolean }>('/api/v1/account', 'PATCH', expectedDid, { shareNowPlaying });
 export const createAppPassword = (label: string, expectedDid: Did) =>

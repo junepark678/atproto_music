@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import type { Did } from '@atmusic/core/api-types';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
 import { scrubDids } from '../components/format';
 import { RefreshLane } from '../components/refresh-lane';
+import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import type { Session } from '../session/client';
@@ -12,9 +14,10 @@ const label = (job: ImportJob) => `${job.source.replaceAll('_', ' ')} import: ${
 
 export default function SettingsImports() {
   const session = useAppState().session.value;
+  const scope = useSessionScope();
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
-  if (!session)
+  if (!session || !scope)
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Import listening history</h1>
@@ -22,36 +25,33 @@ export default function SettingsImports() {
         <SignInPrompt>Sign in to import listening history.</SignInPrompt>
       </section>
     );
-  const expectedDid = ownerDid.current ?? session.did;
-  const canManage = session.status === 'active' && session.did === expectedDid;
-  return <ImportPanel key={session.did} expectedDid={expectedDid} canManage={canManage} />;
+  return <SessionImports key={scope.id} session={session} expectedDid={ownerDid.current ?? session.did} />;
 }
 
-// Remount on account changes so the previous account's jobs and draft fields
-// disappear immediately, even when the new account's first read fails.
-function ImportPanel({ expectedDid, canManage }: { expectedDid: Session['did']; canManage: boolean }) {
+/** The jobs and draft fields belong to one session and are unmounted with it. */
+function SessionImports({ session, expectedDid }: { session: Session; expectedDid: Did }) {
+  const state = useAppState();
+  const [isCurrent] = useState(() => sessionGuard(state));
+  const mounted = useRef(true);
   const [jobs, setJobs] = useState<ImportJob[] | null>(null);
   const [source, setSource] = useState<'lastfm' | 'listenbrainz'>('lastfm');
   const [username, setUsername] = useState('');
   const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  // Bumped when this account can no longer act, so a late mutation leaves the form alone.
-  const epoch = useRef(0);
-  const lane = useMemo(
+  const canManage = session.status === 'active' && session.did === expectedDid;
+  const [lane] = useState(
     () =>
       new RefreshLane(async () => {
         try {
-          setJobs((await listImports()).items);
+          setJobs((await listImports(session.did)).items);
           setError(null);
         } catch (e) {
           setError(e);
         }
       }),
-    [],
   );
   useEffect(() => {
-    setBusy(false);
     const onVisibility = () => {
       if (!document.hidden) void lane.next();
     };
@@ -59,10 +59,10 @@ function ImportPanel({ expectedDid, canManage }: { expectedDid: Session['did']; 
     void lane.next();
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
-      epoch.current += 1;
+      mounted.current = false;
       lane.cancel();
     };
-  }, [canManage, lane]);
+  }, [lane]);
   const polling = jobs?.some((job) => active(job) && job.state !== 'paused');
   useEffect(() => {
     if (!polling) return;
@@ -78,18 +78,18 @@ function ImportPanel({ expectedDid, canManage }: { expectedDid: Session['did']; 
       document.removeEventListener('visibilitychange', sync);
     };
   }, [polling, lane]);
+  /** An action's outcome counts only on the page and in the session that started it. */
   const run = async (fn: () => Promise<unknown>) => {
     if (!canManage) return;
-    const mine = epoch.current;
     setBusy(true);
     setError(null);
     try {
       await fn();
-      if (mine === epoch.current) await lane.next();
+      if (mounted.current && isCurrent()) await lane.next();
     } catch (e) {
-      if (mine === epoch.current) setError(e);
+      setError(e);
     } finally {
-      if (mine === epoch.current) setBusy(false);
+      setBusy(false);
     }
   };
   const upload = async (event: Event) => {

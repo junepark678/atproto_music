@@ -56,7 +56,7 @@ function SessionCredentials({ session, expectedDid }: { session: Session; expect
     const isLatest = () => isCurrent() && generation === readGeneration.current;
     setSettled(false);
     try {
-      const value = await listCredentials();
+      const value = await listCredentials(session.did);
       if (!isLatest()) return;
       setCredentials(value);
       // An action that failed while this read was pending keeps its error.

@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { OperationStatus } from '../../src/components/operation-status';
 import SettingsImports from '../../src/routes/settings-imports';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { signIn, stubServer } from '../cookie-session';
 import { DID, example, mount, SESSION } from './support';
 
 const NAME_ATTRIBUTES = ['title', 'aria-label', 'aria-description', 'alt', 'placeholder', 'value'];
@@ -96,9 +97,8 @@ describe('web/test/routes/no-dids.test.tsx', () => {
     assertNoDid(op);
     render(null, op);
 
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    stubServer(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), 'https://music.test');
-      if (url.pathname === '/api/v1/auth/session') return Response.json(SESSION);
       if (url.pathname === '/api/v1/imports')
         return Response.json({
           items: [
@@ -123,7 +123,7 @@ describe('web/test/routes/no-dids.test.tsx', () => {
       return Response.json({ items: [] });
     });
     const state = createAppState();
-    setSession(state, SESSION);
+    await signIn(SESSION, state);
     const root = document.createElement('div');
     render(
       <AppStateContext.Provider value={state}>

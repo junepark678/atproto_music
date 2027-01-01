@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../../src/api/client';
+import { sessionClient } from '../../src/session/client';
+import { answerFor } from '../cookie-session';
 
 const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
 const uri = `at://${did}/com.example.atmusic.scrobble/r01`;
@@ -47,7 +49,7 @@ describe('Node v1.2 API client methods', () => {
     await client.follow(did, 'csrf', 'key-3', did);
     await client.unfollow(did, 'csrf', 'key-4', did);
     await client.setIndexing('disabled', 'csrf', 'key-5', did);
-    await client.operation('op-1');
+    await client.operation('op-1', did);
     await client.authLogout('csrf', did);
     expect(calls.map(({ url, init }) => `${init.method} ${new URL(url, 'https://music.test').pathname}`)).toEqual([
       'GET /api/v1/auth/session',
@@ -82,9 +84,10 @@ describe('Node v1.2 API client methods', () => {
           status: 'active',
           expiresAt: '2026-12-01T00:00:00Z',
         });
-      return Response.json({ operation }, { status: 202 });
+      return answerFor(did, Response.json({ operation }, { status: 202 }));
     });
     try {
+      await sessionClient().refresh();
       const client = new ApiClient();
       await client.createScrobble({ artist: 'Artist', track: 'Track' }, 'stale-csrf', 'key-1', did);
       expect(calls.map(({ url }) => url)).toEqual(['/api/v1/auth/session', '/api/v1/scrobbles']);

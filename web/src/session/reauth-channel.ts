@@ -53,28 +53,26 @@ export function announceSessionReady(): void {
   channel.close();
 }
 
-/**
- * Check the cookie session whenever another same-origin context may have
- * changed it. Visibility is observed in the capture phase, so the check is
- * already in flight when a screen's own listener asks for catch-up data.
- */
+/** Read the cookie session again whenever another same-origin context may have changed it. */
 export function listenForSessionReady(client: SessionClient): () => void {
   // A hidden tab checks when it is shown.
-  const check = (restart: boolean) => {
-    if (!document.hidden) void client.reconcile({ restart }).catch(() => undefined);
+  const check = (join: boolean) => {
+    if (!document.hidden) client.refresh({ join }).catch(() => undefined);
   };
   const onMessage = (event: MessageEvent<unknown>) => {
-    if (event.data === MESSAGE) check(true);
+    if (event.data === MESSAGE) check(false);
   };
   const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL_NAME);
   channel?.addEventListener('message', onMessage);
-  const onReturn = () => check(false);
-  window.addEventListener('focus', onReturn);
-  document.addEventListener('visibilitychange', onReturn, { capture: true });
+  // Showing a tab also focuses it, so focus joins the read that visibility starts.
+  const onFocus = () => check(true);
+  const onVisibility = () => check(false);
+  window.addEventListener('focus', onFocus);
+  document.addEventListener('visibilitychange', onVisibility);
   return () => {
     channel?.removeEventListener('message', onMessage);
     channel?.close();
-    window.removeEventListener('focus', onReturn);
-    document.removeEventListener('visibilitychange', onReturn, { capture: true });
+    window.removeEventListener('focus', onFocus);
+    document.removeEventListener('visibilitychange', onVisibility);
   };
 }

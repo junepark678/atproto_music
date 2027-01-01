@@ -56,7 +56,11 @@ export class OutboxService {
   }
   subscribe(listener: Listener): () => void {
     this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+    return () => {
+      this.#listeners.delete(listener);
+      // Nobody is left to hear a queued refresh. One in flight still serves a remount.
+      if (this.#listeners.size === 0) this.#refreshes.cancel();
+    };
   }
   async stop(): Promise<void> {
     this.#stopped = true;
@@ -129,7 +133,7 @@ export class OutboxService {
         const controller = new AbortController();
         this.#controllers.add(controller);
         try {
-          const server = await getOperation(row.id, controller.signal);
+          const server = await getOperation(row.id, this.did, controller.signal);
           if (server.state === 'failed' || server.state === 'blocked' || server.state === 'cancelled') {
             row.state = 'failed';
             row.failureCode = server.error ?? server.state;
