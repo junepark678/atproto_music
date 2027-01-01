@@ -13,39 +13,18 @@ import {
   revokeListenbrainzToken,
 } from '../api/account';
 import { formatLocalDate } from '../components/format';
+import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
 export default function SettingsCredentials() {
   const session = useAppState().session.value;
+  const scope = useSessionScope();
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
-  const [credentials, setCredentials] = useState<Credentials | null>(null);
-  const [secret, setSecret] = useState<CreatedSecret | CreatedLastfmApp | null>(null);
-  const [secretDid, setSecretDid] = useState<string | null>(null);
-  const [label, setLabel] = useState('');
-  const [tokenLabel, setTokenLabel] = useState('');
-  const [appName, setAppName] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  const refresh = async () => {
-    try {
-      setCredentials(await listCredentials());
-      setError(null);
-    } catch (e) {
-      setError(e);
-    }
-  };
-  useEffect(() => {
-    if (session) void refresh();
-  }, [session]);
-  useEffect(() => {
-    const clear = () => setSecret(null);
-    window.addEventListener('popstate', clear);
-    return () => window.removeEventListener('popstate', clear);
-  }, []);
-  if (!session)
+  if (!session || !scope)
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Credentials</h1>
@@ -53,31 +32,83 @@ export default function SettingsCredentials() {
         <SignInPrompt>Sign in to manage credentials.</SignInPrompt>
       </section>
     );
-  const expectedDid = ownerDid.current ?? session.did;
+  return <SessionCredentials key={scope.id} session={session} expectedDid={ownerDid.current ?? session.did} />;
+}
+
+/** Everything here, one-time secrets included, belongs to one session and is unmounted with it. */
+function SessionCredentials({ session, expectedDid }: { session: Session; expectedDid: Did }) {
+  const state = useAppState();
+  const [isCurrent] = useState(() => sessionGuard(state));
+  const readGeneration = useRef(0);
+  const acting = useRef(false);
+  const [credentials, setCredentials] = useState<Credentials | null>(null);
+  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
+  /** Whether the latest read has finished. */
+  const [settled, setSettled] = useState(false);
+  const [secret, setSecret] = useState<CreatedSecret | CreatedLastfmApp | null>(null);
+  const [label, setLabel] = useState('');
+  const [tokenLabel, setTokenLabel] = useState('');
+  const [appName, setAppName] = useState('');
+  const [busy, setBusy] = useState(false);
   const canManage = session.status === 'active' && session.did === expectedDid;
-  const visibleSecret = secretDid === expectedDid && session.did === expectedDid ? secret : null;
-  const run = async (fn: () => Promise<unknown>) => {
-    if (!canManage) return;
-    setBusy(true);
-    setError(null);
+  const refresh = async () => {
+    const generation = ++readGeneration.current;
+    const isLatest = () => isCurrent() && generation === readGeneration.current;
+    setSettled(false);
     try {
-      await fn();
+      const value = await listCredentials();
+      if (!isLatest()) return;
+      setCredentials(value);
+      // An action that failed while this read was pending keeps its error.
+      setFailure((current) => (current === failure ? null : current));
+    } catch (error) {
+      if (!isLatest()) return;
+      setFailure({ error });
+    }
+    setSettled(true);
+  };
+  useEffect(() => {
+    void refresh();
+  }, []);
+  useEffect(() => {
+    const clear = () => setSecret(null);
+    window.addEventListener('popstate', clear);
+    return () => window.removeEventListener('popstate', clear);
+  }, []);
+  /** One action at a time; its result counts only in the session that started it. */
+  const run = async <T,>(request: () => Promise<T>, accept?: (result: T) => void) => {
+    if (!canManage || acting.current) return;
+    acting.current = true;
+    setBusy(true);
+    setFailure(null);
+    try {
+      const result = await request();
+      if (!isCurrent()) return;
+      accept?.(result);
       await refresh();
-    } catch (e) {
-      setError(e);
+    } catch (error) {
+      if (isCurrent()) setFailure({ error });
     } finally {
+      acting.current = false;
       setBusy(false);
     }
   };
-  const create = async (event: Event, fn: (value: string, did: Did) => Promise<CreatedSecret>) => {
+  const create = (
+    event: Event,
+    value: string,
+    request: (value: string, did: Did) => Promise<CreatedSecret | CreatedLastfmApp>,
+    clearInput: (value: string) => void,
+  ) => {
     event.preventDefault();
-    const value = label.trim();
-    if (!value) return;
-    await run(async () => {
-      setSecret(await fn(value, expectedDid));
-      setSecretDid(expectedDid);
-      setLabel('');
-    });
+    const name = value.trim();
+    if (!name) return;
+    void run(
+      () => request(name, expectedDid),
+      (created) => {
+        setSecret(created);
+        clearInput('');
+      },
+    );
   };
   return (
     <section aria-labelledby="page-title">
@@ -85,39 +116,35 @@ export default function SettingsCredentials() {
       <SettingsNav />
       <p>New secrets are shown once. Copy and save them before leaving this page.</p>
       {!canManage && <p role="status">Sign in again before changing credentials.</p>}
-      {error && <ErrorState title="Credentials could not be updated." error={error} onRetry={() => void refresh()} />}
-      {visibleSecret && (
+      {failure && (
+        <ErrorState title="Credentials could not be updated." error={failure.error} onRetry={() => void refresh()} />
+      )}
+      {secret && (
         <section aria-labelledby="secret-title">
           <h2 id="secret-title">Save this secret now</h2>
-          {'password' in visibleSecret ? (
+          {'password' in secret ? (
             <label>
               App password
-              <input readOnly value={visibleSecret.password} onFocus={(e) => e.currentTarget.select()} />
+              <input readOnly value={secret.password} onFocus={(e) => e.currentTarget.select()} />
             </label>
-          ) : 'token' in visibleSecret ? (
+          ) : 'token' in secret ? (
             <label>
               ListenBrainz token
-              <input readOnly value={visibleSecret.token} onFocus={(e) => e.currentTarget.select()} />
+              <input readOnly value={secret.token} onFocus={(e) => e.currentTarget.select()} />
             </label>
           ) : (
             <>
               <label>
                 Last.fm API key
-                <input readOnly value={visibleSecret.apiKey} onFocus={(e) => e.currentTarget.select()} />
+                <input readOnly value={secret.apiKey} onFocus={(e) => e.currentTarget.select()} />
               </label>
               <label>
                 Last.fm shared secret
-                <input readOnly value={visibleSecret.sharedSecret} onFocus={(e) => e.currentTarget.select()} />
+                <input readOnly value={secret.sharedSecret} onFocus={(e) => e.currentTarget.select()} />
               </label>
             </>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              setSecret(null);
-              setSecretDid(null);
-            }}
-          >
+          <button type="button" onClick={() => setSecret(null)}>
             I’ve saved it
           </button>
         </section>
@@ -125,7 +152,7 @@ export default function SettingsCredentials() {
       <section aria-labelledby="passwords-title">
         <h2 id="passwords-title">App passwords</h2>
         {canManage ? (
-          <form onSubmit={(e) => void create(e, (value, did) => createAppPassword(value, did))}>
+          <form onSubmit={(e) => create(e, label, createAppPassword, setLabel)}>
             <label for="credential-label">Label</label>
             <input
               id="credential-label"
@@ -139,7 +166,9 @@ export default function SettingsCredentials() {
           </form>
         ) : null}
         {credentials === null ? (
-          <LoadingState label="Loading credentials…" />
+          settled ? null : (
+            <LoadingState label="Loading credentials…" />
+          )
         ) : credentials.appPasswords.length === 0 ? (
           <EmptyState>No app passwords.</EmptyState>
         ) : (
@@ -164,18 +193,7 @@ export default function SettingsCredentials() {
       <section aria-labelledby="tokens-title">
         <h2 id="tokens-title">ListenBrainz tokens</h2>
         {canManage ? (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const value = tokenLabel.trim();
-              if (value)
-                void run(async () => {
-                  setSecret(await createListenbrainzToken(value, expectedDid));
-                  setSecretDid(expectedDid);
-                  setTokenLabel('');
-                });
-            }}
-          >
+          <form onSubmit={(e) => create(e, tokenLabel, createListenbrainzToken, setTokenLabel)}>
             <label for="token-label">Label</label>
             <input
               id="token-label"
@@ -213,18 +231,7 @@ export default function SettingsCredentials() {
       <section aria-labelledby="lastfm-apps-title">
         <h2 id="lastfm-apps-title">Last.fm applications</h2>
         {canManage ? (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const name = appName.trim();
-              if (name)
-                void run(async () => {
-                  setSecret(await createLastfmApp(name, expectedDid));
-                  setSecretDid(expectedDid);
-                  setAppName('');
-                });
-            }}
-          >
+          <form onSubmit={(e) => create(e, appName, createLastfmApp, setAppName)}>
             <label for="lastfm-app-name">Application name</label>
             <input
               id="lastfm-app-name"

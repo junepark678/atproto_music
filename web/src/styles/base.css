@@ -25,6 +25,8 @@
   --live: #a8165f;
   --on-live: #fff;
   --border: #c9ccda;
+  /* At least 3:1 on --bg, --surface and --surface-soft. */
+  --control-border: #7c8098;
   --focus: #b3261e;
   --surface: #fff;
   --surface-soft: #e6e8f0;
@@ -45,6 +47,7 @@
     --live: #ff7dc0;
     --on-live: #181a2c;
     --border: #33364a;
+    --control-border: #6a6e8c;
     --focus: #f2b8b5;
     --surface: #1c1e2e;
     --surface-soft: #232538;
@@ -147,7 +150,7 @@ main:focus-visible {
 }
 
 .handle,
-section[aria-labelledby="page-title"] strong {
+section[aria-labelledby="page-title"] :is(strong, li) {
   overflow-wrap: anywhere;
 }
 
@@ -246,13 +249,13 @@ button[type="submit"]:hover {
   color: var(--live);
 }
 
-input:not([type="checkbox"]):not([type="radio"]),
+input:not(:where([type="checkbox"], [type="radio"])),
 select,
 textarea {
   width: 100%;
   min-height: 2.75rem;
   padding: 0.6rem 0.75rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 0.4rem;
   background: var(--surface);
   color: var(--fg);
@@ -268,10 +271,24 @@ input[type="radio"] {
   padding: 0;
   accent-color: var(--accent);
 }
+input:hover,
+select:hover,
+textarea:hover,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
   border-color: var(--accent);
+}
+input[aria-invalid="true"] {
+  border-color: var(--live);
+  box-shadow: inset 0 0 0 1px var(--live);
+}
+input:not(:where([type="checkbox"], [type="radio"])):disabled,
+select:disabled,
+textarea:disabled {
+  border-color: var(--control-border);
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 fieldset {
   min-width: 0;

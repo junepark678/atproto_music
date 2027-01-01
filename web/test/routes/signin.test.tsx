@@ -6,6 +6,7 @@ import { App } from '../../src/app';
 import { createDefaultServices, type ScreenServices, ServicesProvider } from '../../src/components/services';
 import type { Session } from '../../src/session/client';
 import { createAppState, setSession } from '../../src/state/store';
+import { DID, example, mountOwned, ownTest, SESSION } from './support';
 
 function services(
   signIn: (handle: string) => Promise<void>,
@@ -55,7 +56,50 @@ async function settleRouteImport(): Promise<void> {
   await act(async () => undefined);
 }
 
+/** Mounts `path` with every profile response held until the test releases it. */
+function mountWithHeldProfiles(signal: AbortSignal, path: string) {
+  const held: Array<(handle: string | null) => Promise<void>> = [];
+  const app = mountOwned(ownTest(signal), path, async (input) => {
+    if (!new URL(String(input), 'https://music.test').pathname.endsWith('/profile')) return undefined;
+    return new Promise<Response>((resolve) => {
+      held.push(async (handle) => {
+        resolve(Response.json({ ...example<Record<string, unknown>>('profile'), did: DID, handle }));
+        await new Promise((done) => setTimeout(done, 20));
+      });
+    });
+  });
+  return { ...app, held, main: () => app.root.querySelector('main')?.textContent };
+}
+
 describe('web/test/routes/signin.test.tsx', () => {
+  it('ignores a delayed profile response from an earlier session of the same account', async ({ signal }) => {
+    const { root, state, held, main, cleanup } = mountWithHeldProfiles(signal, '/signin');
+    setSession(state, { ...SESSION, handle: null });
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    setSession(state, { ...SESSION, handle: null, csrfToken: 'csrf-refreshed' });
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+    await held[1]!(null);
+    expect(main()).toContain('You are signed in as your account');
+    await held[0]!('former.test');
+    expect(main()).toContain('You are signed in as your account');
+    expect(root.textContent).not.toContain('former.test');
+    expect(state.handle.value).toBeNull();
+    cleanup();
+  });
+
+  it('keeps the newest verified handle when profile reads of one session settle out of order', async ({ signal }) => {
+    const { root, state, held, cleanup } = mountWithHeldProfiles(signal, `/u/${DID}`);
+    setSession(state, { ...SESSION, handle: null });
+    // The profile screen and the identity hook each read the profile.
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+    await held[1]!('current.test');
+    expect(root.querySelector('.session-identity')?.textContent).toContain('@current.test');
+    await held[0]!('former.test');
+    expect(root.querySelector('.session-identity')?.textContent).toContain('@current.test');
+    expect(state.handle.value).toBe('current.test');
+    cleanup();
+  });
+
   it('reauthenticates in a separate window so the signed-out tab can keep its in-memory draft', async ({ signal }) => {
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/signin');
     const signIn = vi.fn(async () => undefined);

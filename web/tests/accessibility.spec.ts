@@ -244,6 +244,169 @@ test('long verified handles fit signed-in screens on a narrow phone', async ({ p
   }
 });
 
+/** Serves populated settings subpages whose user-chosen names are `name`, one unbroken word. */
+async function populateSettings(page: Page, name: string): Promise<void> {
+  const createdAt = '2026-01-15T12:00:00Z';
+  const credential = { id: 'credential-1', label: name, createdAt, lastUsedAt: null };
+  await page.route('**/api/v1/account/credentials', (route) =>
+    route.fulfill({
+      json: {
+        appPasswords: [credential],
+        listenbrainzTokens: [credential],
+        lastfmApps: [{ apiKey: 'key-1', name, createdAt }],
+        lastfmSessions: [{ id: 'session-1', apiKey: 'key-1', clientName: name, createdAt, lastUsedAt: null }],
+      },
+    }),
+  );
+  await page.route('**/api/v1/links', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: 'link-1',
+            service: 'listenbrainz',
+            remoteUser: name,
+            forwardScrobbles: true,
+            forwardNowPlaying: true,
+            status: 'active',
+            lastError: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ],
+      },
+    }),
+  );
+  await page.route('**/api/v1/imports', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: 'import-1',
+            source: 'listenbrainz_api',
+            remoteUser: name,
+            state: 'done',
+            fetched: 10,
+            staged: 10,
+            duplicates: 0,
+            invalid: 0,
+            written: 10,
+            failed: 0,
+            etaSeconds: null,
+            error: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ],
+      },
+    }),
+  );
+}
+
+const SETTINGS_SUBPAGES = [
+  ['/settings/credentials', 'Credentials'],
+  ['/settings/links', 'Connected services'],
+  ['/settings/imports', 'Import listening history'],
+] as const;
+
+test('populated settings subpages fit a narrow phone with 64-character names', async ({ page, request }) => {
+  await signIn(page, request, carol);
+  await page.setViewportSize({ width: 320, height: 700 });
+  const name = 'W'.repeat(64);
+  await populateSettings(page, name);
+  for (const [path, title] of SETTINGS_SUBPAGES) {
+    await page.goto(path);
+    await settled(page, title);
+    await expect(page.getByRole('main')).toContainText(name);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBe(320);
+  }
+  await page.goto('/settings/credentials');
+  await expect(page.getByRole('button', { name: 'Revoke' })).toHaveCount(3);
+  for (const revoke of await page.getByRole('button', { name: 'Revoke' }).all()) await revoke.click({ trial: true });
+});
+
+/** Lowest contrast of each text control's border against its own fill and the surface behind it. */
+async function controlBorderContrast(page: Page): Promise<Array<{ control: string; ratio: number }>> {
+  return page.evaluate(() => {
+    const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
+    const luminance = (color: string) => {
+      const [r = 0, g = 0, b = 0] = channels(color)
+        .slice(0, 3)
+        .map((value) => value / 255)
+        .map((value) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (a: string, b: string) => {
+      const [dark = 0, light = 0] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+      return (light + 0.05) / (dark + 0.05);
+    };
+    const surfaceBehind = (element: Element) => {
+      for (let node = element.parentElement; node !== null; node = node.parentElement) {
+        const { backgroundColor } = getComputedStyle(node);
+        if (channels(backgroundColor)[3] !== 0) return backgroundColor;
+      }
+      throw new Error('no opaque background');
+    };
+    return [
+      ...document.querySelectorAll('main :is(input:not([type="checkbox"], [type="radio"]), select, textarea)'),
+    ].map((element) => {
+      const { borderTopColor, backgroundColor } = getComputedStyle(element);
+      const ratio = Math.min(
+        contrast(borderTopColor, backgroundColor),
+        contrast(borderTopColor, surfaceBehind(element)),
+      );
+      return { control: element.id, ratio };
+    });
+  });
+}
+
+test('form controls keep a 3:1 border and pass axe in light and dark mode', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  const check = async (path: string, title: string) => {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.goto(path);
+      await settled(page, title);
+      await expectAccessible(page, `${path} ${colorScheme}`);
+      // The same control inside a card, whose surface differs from the page's.
+      await page.evaluate(() => {
+        const card = document.createElement('div');
+        card.className = 'link-card';
+        const input = document.createElement('input');
+        input.id = 'control-in-card';
+        card.append(input);
+        document.getElementById('main')?.append(card);
+      });
+      const controls = await controlBorderContrast(page);
+      expect(controls.length, path).toBeGreaterThan(1);
+      for (const { control, ratio } of controls)
+        expect(ratio, `${path} ${colorScheme} #${control} has ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(3);
+
+      const input = page.locator('#control-in-card');
+      const border = () => input.evaluate((element) => getComputedStyle(element).borderTopColor);
+      const states = [await border()];
+      await input.hover();
+      states.push(await border());
+      await page.mouse.move(0, 0);
+      await input.evaluate((element) => element.setAttribute('aria-invalid', 'true'));
+      states.push(await border());
+      expect(new Set(states).size, `${path} ${colorScheme}: resting, hover and invalid borders`).toBe(3);
+      await input.focus();
+      await expectVisibleFocus(page, `${path} ${colorScheme} control`);
+      await expect(input).toHaveCSS('opacity', '1');
+      await input.evaluate((element: HTMLInputElement) => {
+        element.disabled = true;
+      });
+      await expect(input).toHaveCSS('opacity', '0.65');
+    }
+  };
+  await check('/signin', 'Sign in');
+  await signIn(page, request, carol);
+  await populateSettings(page, 'W'.repeat(64));
+  await check('/scrobble', 'Add a scrobble');
+  for (const [path, title] of SETTINGS_SUBPAGES) await check(path, title);
+});
+
 test('long track titles fit a narrow feed and scope tabs work from the keyboard', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 700 });
   const track = 'X'.repeat(130);

@@ -648,6 +648,12 @@
   color: var(--fg);
   font-weight: 650;
 }
+section[aria-labelledby="page-title"] > section :is(form, label) > :is(input, select):not([type="checkbox"]) {
+  margin: 0.4rem 0 0.75rem;
+}
+section[aria-labelledby="page-title"] > section > ul:not([class]) > li + li {
+  margin-top: 0.75rem;
+}
 .profile > section {
   margin-top: 2rem;
 }
