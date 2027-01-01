@@ -59,7 +59,8 @@ This is a generic local-host runbook, not deployment authorization. The current 
 ```sh
 cd <checkout> && git fetch && git checkout <new sha>
 atmusic-admin backup                    # optional: the server also takes a pre-migration backup itself
-scripts/install-local.sh                # builds releases/<new sha>, switches current
+scripts/install-local.sh                # builds releases/<new sha>, switches current, installs its units
+systemctl --user daemon-reload          # without it systemd keeps the old unit settings
 systemctl --user restart atmusic
 curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
 ```
