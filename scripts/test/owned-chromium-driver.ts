@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { startOwnedChromium } from '../live/owned-chromium.ts';
@@ -20,10 +20,10 @@ const launched = startOwnedChromium({
 // The parent has registered this TMPDIR and inherited owner marker before
 // spawning the driver. Stop before IPC to exercise interrupted ownership handoff.
 if (scenario === 'handoff-stop') {
-  writeFileSync(
-    join(process.env.TMPDIR!, 'handoff.json'),
-    JSON.stringify({ pid: launched.pid, root: launched.root, driverPid: process.pid }),
-  );
+  // Renamed into place: the parent polls for this file and must never read half of it.
+  const handoff = join(process.env.TMPDIR!, 'handoff.json');
+  writeFileSync(`${handoff}.tmp`, JSON.stringify({ pid: launched.pid, root: launched.root, driverPid: process.pid }));
+  renameSync(`${handoff}.tmp`, handoff);
   process.kill(process.pid, 'SIGSTOP');
 }
 

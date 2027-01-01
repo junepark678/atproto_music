@@ -207,16 +207,19 @@
     },
     {
       "case": "M1.4.1/bind_precedence",
-      "target": "worker/test/node/run.test.ts › an inherited LISTEN_FDS socket wins over ATMUSIC_LISTEN, which wins over the 127.2.0.1:8888 default"
+      "target": "worker/test/node/run.test.ts › an inherited LISTEN_FDS socket wins over ATMUSIC_LISTEN, which wins over the 127.2.0.1:8888 default",
+      "note": "The same real-process test also passes a matching activation descriptor to --migrate-only while the database lock is held and proves the TCP connection is refused before releasing the lock."
     },
     {
       "case": "M1.4.1/migrate_only",
       "target": "worker/test/node/run.test.ts › migrations finish before listen: the port accepts no connection until the database is migrated",
       "also": [
-        "worker/test/storage/migrate.test.ts › re-running migrate is a no-op",
-        "worker/test/storage/migrate.test.ts › fresh DO applies migration 1 and seeds indexing_status/backfill_generation/ingest_checkpoint"
+        "scripts/test/build-server.test.ts › M1.4.1/migrate_only migrates and reruns offline, refuses unsafe databases, and never binds",
+        "scripts/test/build-server.test.ts › migrate_only exits 75 while a separate process holds the database lock",
+        "worker/test/node/run.test.ts › --migrate-only validates the complete ledger when the newest version is already recorded without making a backup",
+        "worker/test/node/run.test.ts › an unreadable migration ledger exits through cleanup on startup and --migrate-only"
       ],
-      "note": "The Node host proves startup migrations finish before listener bind and refuses admission until ready. It has no standalone --migrate-only command; this is a proposed architecture replacement, not evidence that the original CLI case is already satisfied or retired."
+      "note": "Real main.mjs processes prove the schema is current, a second run leaves the ledger unchanged, matching LISTEN_PID/LISTEN_FDS metadata does not lead to a listener, the TCP and unix endpoints refuse connections, missing databases are not created without --init, lock contention exits 75, invalid config exits 78, and a failed migration leaves existing data readable. The run() cases also reject a renamed ledger row or a latest-only ledger with a missing table, without backing up or modifying either database."
     },
     {
       "case": "M1.4.1/invalid_config",
@@ -352,7 +355,10 @@
     },
     {
       "case": "M2.2.2/par_pkce",
-      "target": "worker/test/node/bff/oauth-client.test.ts › authorize sends PAR with an S256 code_challenge and a private_key_jwt assertion; the verifier and DPoP key exist only sealed in oauth_states"
+      "target": "worker/test/node/bff/oauth-client.test.ts › authorize sends PAR with an S256 code_challenge and a private_key_jwt assertion; the verifier and DPoP key exist only sealed in oauth_states",
+      "also": [
+        "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start {handle} returns an authorizeUrl at the fake AS; a malformed handle is 422 fields.handle; the 11th request in a minute from one IP is 429"
+      ]
     },
     {
       "case": "M2.2.2/wrong_origin",
@@ -360,7 +366,10 @@
     },
     {
       "case": "M2.2.2/par_failure",
-      "target": "worker/test/node/bff/oauth-client.test.ts › PAR HTTP failures and a stalled request surface oauth_upstream and leave no oauth_states row or late PAR"
+      "target": "worker/test/node/bff/oauth-client.test.ts › PAR HTTP failures and a stalled request surface oauth_upstream and leave no oauth_states row or late PAR",
+      "also": [
+        "worker/test/node/http/auth.test.ts › par_failure: a refused or stalled PAR answers 502 with no authorizeUrl, redirect, cookie or stored state"
+      ]
     },
     {
       "case": "M2.2.3/expired_and_replay",
@@ -376,7 +385,12 @@
     },
     {
       "case": "M2.3.1/encrypted_persistence",
-      "target": "worker/test/node/bff/oauth-stores.test.ts › the raw database file contains no access token, refresh token or DPoP private key bytes after a sign-in"
+      "target": "worker/test/node/bff/oauth-stores.test.ts › the raw database file contains no access token, refresh token or DPoP private key bytes after a sign-in",
+      "also": [
+        "worker/test/node/crypto.test.ts › open(seal(x, aad)) returns x; a flipped bit in nonce, ciphertext, tag or AAD throws BoxError",
+        "worker/test/node/crypto.test.ts › a value sealed with AAD linked/did:a/lastfm fails to open with AAD linked/did:b/lastfm or lastfm-app/K/did:a",
+        "worker/test/node/journey/secret-logs.test.ts › no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run"
+      ]
     },
     {
       "case": "M2.3.1/refresh_race",
@@ -409,7 +423,10 @@
     },
     {
       "case": "M2.3.3/logout_local",
-      "target": "worker/test/node/bff/sessions.test.ts › logout and logout-all append one revocation journal entry per deleted session before the rows are gone"
+      "target": "worker/test/node/bff/sessions.test.ts › logout and logout-all append one revocation journal entry per deleted session before the rows are gone",
+      "also": [
+        "worker/test/node/http/auth.test.ts › POST /api/v1/auth/logout requires CSRF, clears the cookie, deletes the session and revokes upstream when no protocol credential remains"
+      ]
     },
     {
       "case": "M2.3.3/revocation_outage",
@@ -421,7 +438,10 @@
     },
     {
       "case": "M2.3.3/unsupported_revocation",
-      "target": "worker/test/node/bff/oauth-client.test.ts › revoke against an AS without a revocation_endpoint deletes the local session and sends no request"
+      "target": "worker/test/node/bff/oauth-client.test.ts › revoke against an AS without a revocation_endpoint deletes the local session and sends no request",
+      "also": [
+        "worker/test/node/http/auth.test.ts › unsupported_revocation: signing out where the server has no revocation endpoint answers 204, clears the cookie and sends no revoke"
+      ]
     },
     {
       "case": "M2.4.1/fixture_isolation",
@@ -603,7 +623,10 @@
     },
     {
       "case": "M3.2.3/five_retries",
-      "target": "worker/test/node/http/writes.test.ts › five identical POSTs with one Idempotency-Key, two of them after the operation succeeded, return one operation and the fake PDS holds one record"
+      "target": "worker/test/node/http/writes.test.ts › five identical POSTs with one Idempotency-Key, two of them after the operation succeeded, return one operation and the fake PDS holds one record",
+      "also": [
+        "scripts/test/node-recovery.test.ts › five_retries: five identical POSTs around an unacknowledged create and restart keep one operation, rkey, PDS record and listen"
+      ]
     },
     {
       "case": "M3.3.1/wrong_owner",
@@ -702,7 +725,10 @@
     },
     {
       "case": "M3.4.2/cursor_faults",
-      "target": "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database"
+      "target": "scripts/test/node-recovery.test.ts › cursor_faults: a cursor taken before SIGKILL continues its traversal without the row inserted above its anchor or the unreturned row deleted since",
+      "also": [
+        "worker/test/read/cursor-http.test.ts › arrival above anchor absent until fresh traversal; deleted unreturned record disappears"
+      ]
     },
     {
       "case": "M3.4.3/live_create_read",
@@ -1039,7 +1065,7 @@
     },
     {
       "case": "M5.3.1/restart_follow",
-      "target": "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome",
+      "target": "worker/test/node/outbox/recovery.test.ts › crash after follow createRecord before local ack reconciles one indexed Alice to Bob edge, both counts and both public lists",
       "also": [
         "packages/core/test/record-key.test.ts › followRkey equals follow_rkeys.json"
       ]
@@ -1137,8 +1163,9 @@
     },
     {
       "case": "M5.4.3/durable_delete",
-      "target": "worker/test/write/apply-record.test.ts › older revision proof after newer delete is noop (no resurrection)",
+      "target": "scripts/test/node-recovery.test.ts › durable_delete: a previously absent record and a delete still awaiting PDS acknowledgement stay hidden across restart",
       "also": [
+        "worker/test/write/apply-record.test.ts › older revision proof after newer delete is noop (no resurrection)",
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume",
         "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome"
       ]
@@ -1280,15 +1307,23 @@
     },
     {
       "case": "M6.3.1/backup_during_write",
-      "target": "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check"
+      "target": "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check",
+      "note": "The test restores that same copy through the real restore CLI into a fresh state directory, then checks integrity and the consistent prefix by comparing scrobbles with users.stats_version."
     },
     {
       "case": "M6.3.1/restore_state",
-      "target": "scripts/test/restore.test.ts › a restored database whose OAuth sessions and linked credentials open with the configured keys reports ready"
+      "target": "scripts/test/restore.test.ts › a restored database whose OAuth sessions and linked credentials open with the configured keys reports ready",
+      "also": [
+        "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint"
+      ],
+      "note": "The restore unit test proves encrypted session opening; the built guarded child process adds the online-backup, process-kill and restore entry point with injected systemd control."
     },
     {
       "case": "M6.3.1/wrong_key",
-      "target": "scripts/test/restore.test.ts › restoring with secrets that lack the backup's encryption key id starts the server, marks undecryptable sessions reauth_required and prints no ciphertext or key material"
+      "target": "scripts/test/restore.test.ts › restoring with secrets that lack the backup's encryption key id starts the server, marks undecryptable sessions reauth_required and prints no ciphertext or key material",
+      "also": [
+        "scripts/test/restore.test.ts › wrong_key_bytes: an existing encryption key id with different bytes fails decryption without altering sealed data, and the right key restores it afterward"
+      ]
     },
     {
       "case": "M6.3.2/export_owner",
@@ -1348,11 +1383,12 @@
     },
     {
       "case": "M6.4.2/packaged_recovery",
-      "target": "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume",
+      "target": "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint",
       "also": [
-        "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database"
+        "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database",
+        "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume"
       ],
-      "note": "Additional current-Node SIGKILL subprocess coverage, with shared production-input guard. Full packaged backup restore/installer acceptance is not established by this target."
+      "note": "The guarded e2e.mjs child runs against deterministic OAuth/PDS fixtures; the journey takes an online backup through the child’s admin socket, SIGKILLs it, invokes the restore entry point with injected systemd control, then restarts the child and checks the exact backup checkpoint and projection before replay. It then replays a fixture commit for the post-backup create and compares Alice’s public history, global feed and stats with her PDS records."
     },
     {
       "case": "M6.4.2/unrun_gate",

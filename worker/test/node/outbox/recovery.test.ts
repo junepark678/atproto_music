@@ -8,6 +8,8 @@
 import { canonicalDigest } from '@atmusic/core/canonical';
 import { expect, it } from 'vitest';
 import type { OperationRow } from '../../../src/app/rows';
+import { drain } from '../../../src/do/ingest/verify-drain';
+import { followCounts, followers, following } from '../../../src/do/read/follows';
 import type { HostTimers } from '../../../src/node/alarm';
 import { createServer } from '../../../src/node/http-bridge';
 import { createShutdown, trackRequests } from '../../../src/node/shutdown';
@@ -278,8 +280,10 @@ it('drain_timeout_before_send closes the listener and restart completes one dura
 it('drain_timeout_after_remote_commit closes the listener and restart completes one durable PDS write', () =>
   drainTimeout('after_commit'));
 
-it('crash after follow createRecord before local ack reconciles to one record at the deterministic rkey', async () => {
+it('crash after follow createRecord before local ack reconciles one indexed Alice to Bob edge, both counts and both public lists', async () => {
   await withHarness(async (h) => {
+    h.seedUser(h.alice);
+    h.seedUser(h.bob);
     const r = await enqueueFollow(h.m, { did: h.alice, subject: h.bob, origin: 'web' });
     if (!r.ok) throw new Error(JSON.stringify(r.reason));
     const crashed = h.writers.crashOn(CREATE, 'after_commit');
@@ -287,8 +291,25 @@ it('crash after follow createRecord before local ack reconciles to one record at
     await crashed;
     h.restart();
     await h.runUntilIdle();
+    await drain(h.m, h.kit.clock.nowMs());
     const records = await remoteRecords(h.kit, 'Alice', FOLLOW);
     expect(records.map((x) => x.rkey)).toEqual([r.operation.rkey]);
     expect(h.op(r.operation.id)).toMatchObject({ state: 'succeeded', result_cid: records[0]!.cid });
+    if (typeof r.operation.rkey !== 'string') throw new Error('follow operation has no allocated rkey');
+    expect(h.db.all('SELECT uri, actor, subject FROM follows')).toEqual([
+      { uri: `at://${h.alice}/${FOLLOW}/${r.operation.rkey}`, actor: h.alice, subject: h.bob },
+    ]);
+    expect(followCounts(h.db, h.alice)).toEqual({ followerCount: 0, followingCount: 1 });
+    expect(followCounts(h.db, h.bob)).toEqual({ followerCount: 1, followingCount: 0 });
+    const aliceFollowing = following(h.m, { did: h.alice, limit: 10 });
+    const bobFollowers = followers(h.m, { did: h.bob, limit: 10 });
+    expect(aliceFollowing.rows.map(({ actor, subject }) => ({ actor, subject }))).toEqual([
+      { actor: h.alice, subject: h.bob },
+    ]);
+    expect(bobFollowers.rows.map(({ actor, subject }) => ({ actor, subject }))).toEqual([
+      { actor: h.alice, subject: h.bob },
+    ]);
+    expect(aliceFollowing.hasMore).toBe(false);
+    expect(bobFollowers.hasMore).toBe(false);
   });
 });
