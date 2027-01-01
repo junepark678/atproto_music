@@ -76,7 +76,7 @@ import { migrate } from '../do/migrate';
 import { socketAdminHandler } from '../http/admin';
 import { type AdminSocket, AdminSocketError, bindAdminSocket, hostStatus, pruneKidSessions } from './admin-socket';
 import { type HostTimers, nodeTimers } from './alarm';
-import { createBackups } from './backup';
+import { type Backups, createBackups } from './backup';
 import { type ComposedApp, compose, type Feature, readSchemaState } from './compose';
 import { checkRuntimeEnv, type NodeConfig, type NodeEnv, type ParseNodeConfigOptions, parseNodeConfig } from './config';
 import { diskLowProbe, nodeStatfs, type StatfsFn } from './disk';
@@ -351,6 +351,45 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
   const openDb = db;
   cleanups.push(() => openDb.close());
 
+  /**
+   * The pre-migration backup and the migration. Returns how to exit when either
+   * is refused, so the caller can stop what it started before the cleanup runs.
+   */
+  const migratePending = async (backups: Backups, from: number): Promise<(() => Promise<ExitCode>) | null> => {
+    try {
+      let preMigration: Awaited<ReturnType<typeof backups.run>> | null = null;
+      if (from > 0) {
+        preMigration = await backups.run('pre_migration', { record: false });
+        if (preMigration.status !== 'ok') {
+          const { error } = preMigration;
+          if (error === 'low_disk') {
+            return async () => {
+              await cleanup();
+              return configFailure([
+                {
+                  field: 'ATMUSIC_MIN_FREE_BYTES',
+                  message: 'the pre-migration backup needs the database size plus this floor free; not migrating',
+                },
+              ]);
+            };
+          }
+          return () =>
+            fail(EXIT_FAILURE, 'run.pre_migration_backup_failed', 'the pre-migration backup failed', { error });
+        }
+      }
+      const result = migrate(openDb);
+      log.log('info', 'run.migrated', { from, status: result.status, version: result.version });
+      if (preMigration !== null) backups.record(preMigration);
+      return null;
+    } catch (error) {
+      return () =>
+        fail(EXIT_FAILURE, 'run.migration_failed', `the migration failed (${errorName(error)})`, {
+          error: errorName(error),
+        });
+    }
+  };
+  const backupOptions = { db, dir: config.backupDir, clock, log, minFreeBytes: config.minFreeBytes, statfs };
+
   if (args.migrateOnly) {
     const schema = readSchemaState(db);
     if (schema.status === 'too_new') {
@@ -359,42 +398,8 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
       });
     }
     if (schema.status === 'pending') {
-      const backups = createBackups({
-        db,
-        dir: config.backupDir,
-        clock,
-        log,
-        minFreeBytes: config.minFreeBytes,
-        statfs,
-      });
-      try {
-        let preMigration: Awaited<ReturnType<typeof backups.run>> | null = null;
-        if (schema.version > 0) {
-          preMigration = await backups.run('pre_migration', { record: false });
-          if (preMigration.status !== 'ok') {
-            if (preMigration.error === 'low_disk') {
-              await cleanup();
-              return configFailure([
-                {
-                  field: 'ATMUSIC_MIN_FREE_BYTES',
-                  message: 'the pre-migration backup needs the database size plus this floor free; not migrating',
-                },
-              ]);
-            }
-            return fail(EXIT_FAILURE, 'run.pre_migration_backup_failed', 'the pre-migration backup failed', {
-              error: preMigration.error,
-            });
-          }
-        }
-        const result = migrate(db);
-        if (result.status === 'too_new') throw new Error('incompatible schema');
-        log.log('info', 'run.migrated', { from: schema.version, status: result.status, version: result.version });
-        if (preMigration !== null) backups.record(preMigration);
-      } catch (error) {
-        return fail(EXIT_FAILURE, 'run.migration_failed', `the migration failed (${errorName(error)})`, {
-          error: errorName(error),
-        });
-      }
+      const refused = await migratePending(createBackups(backupOptions), schema.version);
+      if (refused !== null) return refused();
     }
     await cleanup();
     return finish(EXIT_OK);
@@ -424,50 +429,15 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
   }
   const journal = revocations;
   cleanups.push(() => journal.close());
-  const backups = createBackups({
-    db,
-    dir: config.backupDir,
-    clock,
-    log,
-    minFreeBytes: config.minFreeBytes,
-    statfs,
-    revocations,
-  });
+  const backups = createBackups({ ...backupOptions, revocations });
   cleanups.push(() => backups.idle());
 
   const schema = readSchemaState(db);
   if (schema.status === 'pending') {
     const extending = keepExtending(notifier, { timers });
-    try {
-      let preMigration: Awaited<ReturnType<typeof backups.run>> | null = null;
-      if (schema.version > 0) {
-        preMigration = await backups.run('pre_migration', { record: false });
-        if (preMigration.status !== 'ok') {
-          extending.stop();
-          if (preMigration.error === 'low_disk') {
-            await cleanup();
-            return configFailure([
-              {
-                field: 'ATMUSIC_MIN_FREE_BYTES',
-                message: 'the pre-migration backup needs the database size plus this floor free; not migrating',
-              },
-            ]);
-          }
-          return fail(EXIT_FAILURE, 'run.pre_migration_backup_failed', 'the pre-migration backup failed', {
-            error: preMigration.error,
-          });
-        }
-      }
-      const result = migrate(db);
-      log.log('info', 'run.migrated', { from: schema.version, status: result.status, version: result.version });
-      if (preMigration !== null) backups.record(preMigration);
-    } catch (error) {
-      extending.stop();
-      return fail(EXIT_FAILURE, 'run.migration_failed', `the migration failed (${errorName(error)})`, {
-        error: errorName(error),
-      });
-    }
+    const refused = await migratePending(backups, schema.version);
     extending.stop();
+    if (refused !== null) return refused();
   }
 
   // 5–6. Composition, then the sign-in policy reconcile.

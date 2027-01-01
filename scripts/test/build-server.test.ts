@@ -636,7 +636,6 @@ describe('build-server and main.mjs', () => {
       probe.stdout?.on('data', (c: Buffer) => {
         probeOut += c.toString();
       });
-
       expect(await new Promise((r) => probe.on('exit', (code) => r(code)))).toBe(0);
       expect(probeOut).toBe('function\n');
 
