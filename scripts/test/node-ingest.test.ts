@@ -15,6 +15,7 @@ import {
   deadlineTimer,
   type IngestDependencies,
   NODE_INGEST_ENV,
+  pollRecordIndex,
   recoverPdsCreate,
   runNodeIngest,
   spec,
@@ -72,6 +73,64 @@ const CID_A = 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const CID_B = 'bafyreibbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const REV_PRESENT = '3jzfcijpj2z2a';
 const REV_ABSENT = '3jzfcijpj2z2b';
+const STATUS_URI = URI_B;
+
+function controlledClock(start = 0) {
+  let now = start;
+  return { now: () => now, advance: (ms: number) => (now += ms) };
+}
+
+test('index polling reports missing coverage when a valid pending answer leaves 0.5 ms', async () => {
+  const clock = controlledClock(0.5);
+  const getStatus = vi.fn(async () => {
+    return {
+      uri: STATUS_URI,
+      state: 'pending',
+      indexing: { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null },
+    };
+  });
+  await expect(
+    pollRecordIndex(STATUS_URI, 0.5, getStatus, clock.now, async () => void clock.advance(0.5)),
+  ).rejects.toThrow('was not indexed within 0.0005 s');
+  expect(getStatus).toHaveBeenCalledTimes(1);
+});
+
+test('index polling propagates a 500 response arriving after its deadline', async () => {
+  const clock = controlledClock();
+  const error = new Error('GET /api/v1/records/status returned 500');
+  await expect(
+    pollRecordIndex(
+      STATUS_URI,
+      1,
+      async () => {
+        clock.advance(1.5);
+        throw error;
+      },
+      clock.now,
+      async () => undefined,
+    ),
+  ).rejects.toBe(error);
+});
+
+test.each([
+  ['malformed status JSON', { uri: STATUS_URI }],
+  [
+    'excluded status',
+    {
+      uri: STATUS_URI,
+      state: 'excluded',
+      reason: 'invalid_record',
+      indexing: { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null },
+    },
+  ],
+] as const)('index polling fails immediately for %s', async (_label, answer) => {
+  const clock = controlledClock();
+  const getStatus = vi.fn(async () => answer);
+  await expect(
+    pollRecordIndex(STATUS_URI, 100, getStatus, clock.now, async (ms) => void clock.advance(ms)),
+  ).rejects.toThrow(_label === 'malformed status JSON' ? 'malformed record status' : 'app excluded the record');
+  expect(getStatus).toHaveBeenCalledTimes(1);
+});
 
 const goodEnv: Record<string, string> = {
   [NODE_ENV.origin]: 'https://music.atproto-music.org',
@@ -350,6 +409,7 @@ function mockDependencies(
     stallStatus?: boolean;
     neverIndexPdsB?: boolean;
     failPdsBStatus?: boolean;
+    holdLocalDelete?: boolean;
     malformedAppAck?: boolean;
     wrongProofRecord?: boolean;
     appProofMismatch?: boolean;
@@ -449,9 +509,11 @@ function mockDependencies(
           return {
             status: 200,
             json: {
+              uri,
               state: options.neverIndexPdsB && uri === externalUri ? 'pending' : (recordStates.get(uri) ?? 'indexed'),
               cid: uri === URI_A ? CID_A : CID_B,
               revision: REV_PRESENT,
+              indexing: { state: 'current', caughtUp: true, lastIndexedAt: null, lagSeconds: null },
             },
           };
         }
@@ -468,7 +530,11 @@ function mockDependencies(
         if (path.endsWith('/local-delete')) {
           return {
             status: 200,
-            json: { id: 'local-delete', state: 'succeeded', updatedAt: '2026-11-03T00:00:00.000Z' },
+            json: {
+              id: 'local-delete',
+              state: options.holdLocalDelete ? 'running' : 'succeeded',
+              updatedAt: '2026-11-03T00:00:00.000Z',
+            },
           };
         }
         throw new Error(`unexpected browser request ${method} ${path} with ${JSON.stringify(body)}`);
@@ -558,6 +624,7 @@ function mockDependencies(
       };
     }),
     now: () => new Date('2026-11-03T00:00:02.000Z'),
+    monotonicNow: () => performance.now(),
     sleep: async () => undefined,
     checkIdentityPds: async (did) => {
       if (options.mismatchIdentity && did === DID_B) throw new Error('identity PDS mismatch');
@@ -627,6 +694,15 @@ test('an app error while waiting for the independent write is not reported as mi
   const evidence = JSON.parse(capture.output().stdout) as { failures: string[]; results: Record<string, unknown> };
   expect(evidence.failures).toContain('Node ingest failed during PDS B scrobble indexing');
   expect(evidence.results.coverageFailure).toBeUndefined();
+});
+
+test('cleanup sends the PDS B delete while the app A delete operation is still pending', async () => {
+  const { deps, deletePosts } = mockDependencies({ failPdsBStatus: true, holdLocalDelete: true });
+  const failures: string[] = [];
+  const cleanup: string[] = [];
+  await runNodeIngest(makeContext(failures, cleanup, { ...goodEnv, [NODE_INGEST_ENV.timeoutSeconds]: '5' }), deps);
+  expect(deletePosts()).toMatchObject({ appDeletePosts: 1, pdsDeletePosts: 1 });
+  expect(failures).toContain('Node ingest failed during PDS B scrobble indexing');
 });
 
 test.each([undefined, '', '60'])(

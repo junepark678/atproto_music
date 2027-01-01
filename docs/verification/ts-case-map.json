@@ -837,7 +837,7 @@
         "scripts/test/node-ingest.test.ts › missing Jetstream coverage reference blocks before any write or browser launch",
         "worker/test/acceptance/federation.test.ts › an external commit omitted by configured Jetstream DID coverage remains unindexed without a gap signal"
       ],
-      "note": "The real Node gate driver runs with fake browser/PDS dependencies and proves missing coverage blocks before side effects, while an asserted claim with no indexing by the deadline fails with schema-v3 indexing_unavailable evidence, zero app create calls for the PDS B DID, and PDS cleanup. The driver cannot identify whether a record that appears before the deadline arrived by Jetstream, notify, or snapshot; the existing omission fixture documents that runtime limitation."
+      "note": "The Node gate driver uses fake browser/PDS dependencies. Controlled-clock poll tests cover the sub-millisecond deadline and late HTTP 500 boundaries; malformed and excluded status responses fail immediately. The full driver proves missing coverage fails with schema-v3 indexing_unavailable evidence only after valid not-indexed answers, zero app create calls for the PDS B DID, and cleanup dispatches the PDS B delete while the app A delete remains pending. The driver cannot identify whether a record that appears before the deadline arrived by Jetstream, notify, or snapshot; the existing omission fixture documents that runtime limitation."
     },
     {
       "case": "M4.4.2/convergence",
