@@ -891,23 +891,29 @@ async function cursorFaultJourney() {
     );
     expect(seeded.scrobbles).toHaveLength(5);
     const expectedUris = seeded.scrobbles!.map((row) => row.uri as string).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
-    const path = `/api/v1/users/${ALICE}/scrobbles?limit=1`;
-    const first = await w.send('GET', path);
+    const path = `/api/v1/users/${ALICE}/scrobbles`;
+    // Two rows, so the cursor's anchor (`upper`) and its last returned row differ.
+    const first = await w.send('GET', `${path}?limit=2`);
     expect(first.status).toBe(200);
-    expect(first.body.items).toHaveLength(1);
+    expect(first.body.items).toHaveLength(2);
     expect(typeof first.body.nextCursor).toBe('string');
-    expect(first.body.items.map((row: { uri: string }) => row.uri)).toEqual(expectedUris.slice(0, 1));
-    const firstCursorPayload = JSON.parse(
-      Buffer.from((first.body.nextCursor as string).split('.')[0]!, 'base64url').toString('utf8'),
-    ) as { upper: { uri: string }; last: { uri: string }; asOf: string };
+    expect(first.body.items.map((row: { uri: string }) => row.uri)).toEqual(expectedUris.slice(0, 2));
+    const decodeCursor = (value: string) =>
+      JSON.parse(Buffer.from(value.split('.')[0]!, 'base64url').toString('utf8')) as {
+        upper: { uri: string };
+        last: { uri: string };
+        asOf: string;
+      };
+    const firstCursorPayload = decodeCursor(first.body.nextCursor as string);
     expect(firstCursorPayload.upper.uri).toBe(expectedUris[0]);
-    expect(firstCursorPayload.last.uri).toBe(expectedUris[0]);
+    expect(firstCursorPayload.last.uri).toBe(expectedUris[1]);
     expect(firstCursorPayload.asOf).toBe(first.body.asOf);
     const initial = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`);
     const initialUris = initial.body.items.map((row: { uri: string }) => row.uri) as string[];
     expect(initialUris).toEqual(expectedUris);
     expect(new Set(initialUris).size).toBe(initialUris.length);
-    const removedUri = expectedUris[1]!;
+    // The next row the traversal would return.
+    const removedUri = expectedUris[2]!;
 
     // A newer row sorts above the page-one anchor and must stay outside this traversal.
     const insertedId = await submit('inserted above anchor', 'cursor-fault-insert', new Date(NOW).toISOString());
@@ -939,12 +945,18 @@ async function cursorFaultJourney() {
     let cursor: string | null = first.body.nextCursor as string;
     for (let pageNumber = 0; cursor !== null; pageNumber++) {
       if (pageNumber > 5) throw new Error('cursor traversal did not terminate');
-      const page = await w.send('GET', `${path}&cursor=${encodeURIComponent(cursor)}`);
+      const page = await w.send('GET', `${path}?limit=1&cursor=${encodeURIComponent(cursor)}`);
       expect(page.status).toBe(200);
       expect(page.body.asOf).toBe(first.body.asOf);
       const uris = page.body.items.map((row: { uri: string }) => row.uri) as string[];
       visited.push(...uris);
       cursor = page.body.nextCursor as string | null;
+      if (cursor !== null) {
+        const payload = decodeCursor(cursor);
+        expect(payload.upper).toEqual(firstCursorPayload.upper);
+        expect(payload.last.uri).toBe(uris.at(-1));
+        expect(payload.asOf).toBe(firstCursorPayload.asOf);
+      }
     }
     const expected = expectedUris.filter((uri) => uri !== removedUri);
     expect(visited).toEqual(expected);
