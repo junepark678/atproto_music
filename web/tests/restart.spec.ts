@@ -2,7 +2,7 @@ import { account, authorizeOnFixtureAs, pdsListRecords, readNetwork } from '../.
 import { toLocalInput } from '../src/components/format';
 import { expect, pauseNodePump, restartNode, test } from './fixtures';
 
-test('a Node process restart mid-journey keeps the browser session cookie and indexed data, and new writes still index', async ({
+test('browser_restart: a Node process restart mid-journey keeps the browser session cookie and indexed data, and new writes still index', async ({
   page,
   context,
   request,
@@ -46,6 +46,14 @@ test('a Node process restart mid-journey keeps the browser session cookie and in
     return item;
   };
 
+  const history = async () => {
+    const response = await request.get(`/api/v1/users/${encodeURIComponent(alice.did)}/scrobbles?limit=100`);
+    expect(response.status()).toBe(200);
+    return ((await response.json()) as { items: Array<{ uri: string; track: string }> }).items;
+  };
+  await submitScrobble('Survives the Restart');
+  const indexedBefore = await history();
+  expect(indexedBefore.map((item) => item.track)).toContain('Survives the Restart');
   await pauseNodePump();
   await submitScrobble('Before Restart', false);
   expect((await pdsListRecords(alice, collection)).some((record) => record.value.track === 'Before Restart')).toBe(
@@ -53,6 +61,7 @@ test('a Node process restart mid-journey keeps the browser session cookie and in
   );
   const restarted = await restartNode('SIGKILL');
   expect(restarted.generation).toBe(1);
+  expect((await history()).filter((item) => item.track !== 'Before Restart')).toEqual(indexedBefore);
 
   await page.goto('/feed');
   await expect(page.locator('.session-identity')).toBeVisible();

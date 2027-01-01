@@ -24,7 +24,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { APIRequestContext, APIResponse, Locator, Page } from '@playwright/test';
+import type { APIRequestContext, APIResponse, BrowserContext, Locator, Page } from '@playwright/test';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {
@@ -37,6 +37,7 @@ import {
   readNetwork,
   workerOrigin,
 } from '../../scripts/e2e/dev-env';
+import { PANO_API_KEY, panoSignature } from '../../scripts/e2e/scrobbler-clients/pano-lastfm';
 import { toLocalInput } from '../src/components/format';
 import { expect, test } from './fixtures';
 
@@ -235,12 +236,30 @@ async function clientNavigate(page: Page, path: string): Promise<void> {
   await page.waitForURL((u) => u.pathname === path);
 }
 
+/** The browser's session cookie as a request header. */
+async function sessionCookie(context: BrowserContext): Promise<string> {
+  const cookie = (await context.cookies()).find((item) => item.name === '__Host-atmusic_session');
+  expect(cookie, 'the server session cookie exists').toBeDefined();
+  return `${cookie?.name}=${cookie?.value}`;
+}
+
+/** A signed call of a Last.fm client, which authenticates with an app password or session key only. */
+async function lastfm(
+  request: APIRequestContext,
+  params: Record<string, string>,
+): Promise<{ error?: number; session?: { key: string } }> {
+  const signed = { ...params, api_key: PANO_API_KEY };
+  const form = { ...signed, api_sig: panoSignature(signed), format: 'json' };
+  return (await request.post('/2.0/', { form })).json();
+}
+
 const followRkey = (subject: string) => `f${createHash('sha256').update(subject).digest('hex')}`;
 
 // ---------------------------------------------------------------------------
 
-test('sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack', async ({
+test('browser_journey: sign-in through the fake AS, scrobble, feeds, profile and stats, follow and unfollow, delete, export and access removal pass against the Node stack', async ({
   page,
+  context,
   request,
 }) => {
   test.setTimeout(300_000);
@@ -461,7 +480,71 @@ test('sign-in through the fake AS, scrobble, indexed, delete and follow journeys
     await expect.poll(() => uriList(page.getByRole('list', { name: 'Listening history' }))).toEqual([airbagUri]);
   });
 
-  // 6. Export from Settings: a download of the public export attachment.
+  // 6. Stop indexing (signed opt-out record), then turn it back on.
+  const settingsUri = `at://${alice.did}/${settingsCollection}/self`;
+  await test.step('stop indexing, then turn it back on', async () => {
+    await nav(page).getByRole('link', { name: 'Settings' }).click();
+    await expect(heading(page)).toHaveText('Settings');
+    await expect(page.locator('[data-indexing="enabled"]')).toBeVisible({ timeout: 30_000 });
+    await page.getByRole('button', { name: 'Stop indexing…' }).click();
+    const confirm = page.locator('fieldset[data-confirm="stop-indexing"]');
+    await expect(confirm.getByRole('link', { name: 'Download your data (music-export.json)' })).toBeVisible();
+    await confirm.getByRole('button', { name: 'Stop indexing' }).click();
+    const op = page.locator('.settings-op .op-status');
+    await expect(page.locator('[data-indexing="disabled"]')).toBeVisible({ timeout: 60_000 });
+    await expect(op).toHaveAttribute('data-op-state', 'indexed');
+    expect((await pdsListRecords(alice, settingsCollection)).map((r) => [r.uri, r.value.indexing])).toEqual([
+      [settingsUri, 'disabled'],
+    ]);
+    const suppressed = await api<RecordStatus>(
+      request,
+      `/api/v1/records/status?uri=${enc(settingsUri)}`,
+      'RecordStatus',
+    );
+    expect(suppressed.body.indexing.state).toBe('suppressed');
+    expect((await api(request, `/api/v1/users/${enc(alice.did)}/profile`, 'Profile')).status).toBe(404);
+    // Only the suppression marker is kept: no history, no export, no feed items.
+    const hidden = await api<Paged<Scrobble>>(request, `/api/v1/users/${enc(alice.did)}/scrobbles`, 'ScrobblePage');
+    expect([hidden.status, hidden.body.items]).toEqual([200, []]);
+    expect((await api(request, `/api/v1/users/${enc(alice.did)}/export`, 'Export')).status).toBe(404);
+    const globalFeed = await api<Paged<Scrobble>>(request, '/api/v1/feed?scope=global&limit=100', 'ScrobblePage');
+    expect(globalFeed.body.items.filter((s) => s.did === alice.did)).toEqual([]);
+
+    await page.getByRole('button', { name: 'Turn indexing back on' }).click();
+    await expect(page.locator('[data-indexing="enabled"]')).toBeVisible({ timeout: 60_000 });
+    await expect(op).toHaveAttribute('data-op-state', 'indexed');
+    expect((await pdsListRecords(alice, settingsCollection)).map((r) => [r.uri, r.value.indexing])).toEqual([
+      [settingsUri, 'enabled'],
+    ]);
+    // A fresh verified snapshot brings the account and its one remaining scrobble back.
+    await expect
+      .poll(async () => (await api<Profile>(request, `/api/v1/users/${enc(alice.did)}/profile`, 'Profile')).body, {
+        timeout: 60_000,
+      })
+      .toMatchObject({ did: alice.did, totalScrobbles: 1 });
+    const history = await api<Paged<Scrobble>>(request, `/api/v1/users/${enc(alice.did)}/scrobbles`, 'ScrobblePage');
+    expect(history.body.items.map((s) => s.uri)).toEqual([airbagUri]);
+  });
+
+  // 7. Sign out: the server session is gone, and a reload stays anonymous. Then sign in again.
+  await test.step('sign out, and in again', async () => {
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page.locator('[data-state="signed-out"]')).toBeVisible({ timeout: 30_000 });
+    await expect(nav(page).getByRole('link', { name: 'Sign in' })).toBeVisible();
+    await expect(nav(page).getByRole('link', { name: 'My profile' })).toHaveCount(0);
+    expect(await page.evaluate(() => indexedDB.databases())).toEqual([]);
+    await page.reload();
+    await expect(heading(page)).toHaveText('Settings');
+    await expect(page.locator('[data-state="signin-required"]')).toBeVisible();
+    await expect(nav(page).getByRole('link', { name: 'Sign in' })).toBeVisible();
+    await nav(page).getByRole('link', { name: 'Sign in' }).click();
+    await page.getByLabel('Your handle').fill(alice.handle);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await authorizeOnFixtureAs(page, alice);
+    await expect(page.locator('.session-identity .handle')).toHaveText(`@${alice.handle}`);
+  });
+
+  // 8. Export from Settings: a download of the public export attachment.
   await test.step('export', async () => {
     await nav(page).getByRole('link', { name: 'Settings' }).click();
     await expect(heading(page)).toHaveText('Settings');
@@ -485,62 +568,103 @@ test('sign-in through the fake AS, scrobble, indexed, delete and follow journeys
     expect(res.headers()['cache-control']).toBe('no-store');
   });
 
-  // 7. Disconnect (signed opt-out record), then reconnect.
-  const settingsUri = `at://${alice.did}/${settingsCollection}/self`;
-  await test.step('disconnect, then reconnect', async () => {
-    await expect(page.locator('[data-indexing="enabled"]')).toBeVisible({ timeout: 30_000 });
-    await page.getByRole('button', { name: 'Disconnect…' }).click();
-    const confirm = page.locator('fieldset[data-confirm="disconnect"]');
-    await expect(confirm.getByRole('link', { name: 'Download your data (music-export.json)' })).toBeVisible();
-    await confirm.getByRole('button', { name: 'Confirm disconnect' }).click();
-    const op = page.locator('.settings-op .op-status');
-    await expect(page.locator('[data-indexing="disabled"]')).toBeVisible({ timeout: 60_000 });
-    await expect(op).toHaveAttribute('data-op-state', 'indexed');
-    expect((await pdsListRecords(alice, settingsCollection)).map((r) => [r.uri, r.value.indexing])).toEqual([
-      [settingsUri, 'disabled'],
-    ]);
-    const suppressed = await api<RecordStatus>(
-      request,
-      `/api/v1/records/status?uri=${enc(settingsUri)}`,
-      'RecordStatus',
-    );
-    expect(suppressed.body.indexing.state).toBe('suppressed');
-    expect((await api(request, `/api/v1/users/${enc(alice.did)}/profile`, 'Profile')).status).toBe(404);
-    // Only the suppression marker is kept: no history, no export, no feed items.
-    const hidden = await api<Paged<Scrobble>>(request, `/api/v1/users/${enc(alice.did)}/scrobbles`, 'ScrobblePage');
-    expect([hidden.status, hidden.body.items]).toEqual([200, []]);
-    expect((await api(request, `/api/v1/users/${enc(alice.did)}/export`, 'Export')).status).toBe(404);
-    const globalFeed = await api<Paged<Scrobble>>(request, '/api/v1/feed?scope=global&limit=100', 'ScrobblePage');
-    expect(globalFeed.body.items.filter((s) => s.did === alice.did)).toEqual([]);
+  // 9. Remove this server's access: what it held for alice is gone, and what is public stays.
+  await test.step('remove access', async () => {
+    await page.goto('/settings/credentials');
+    await page.getByLabel('Label', { exact: true }).first().fill('journey phone');
+    await page.getByRole('button', { name: 'Create app password' }).click();
+    const password = await page.getByRole('textbox', { name: 'App password' }).inputValue();
+    const mobile = await lastfm(request, { method: 'auth.getMobileSession', username: alice.handle, password });
+    const sk = mobile.session?.key ?? '';
+    expect(sk).not.toBe('');
+    expect(await lastfm(request, { method: 'user.getInfo', sk })).toMatchObject({ user: { name: alice.handle } });
+    const old = await sessionCookie(context);
+    expect((await request.get('/api/v1/auth/session', { headers: { cookie: old } })).status()).toBe(200);
 
-    await page.getByRole('button', { name: 'Reconnect' }).click();
-    await expect(page.locator('[data-indexing="enabled"]')).toBeVisible({ timeout: 60_000 });
-    await expect(op).toHaveAttribute('data-op-state', 'indexed');
-    expect((await pdsListRecords(alice, settingsCollection)).map((r) => [r.uri, r.value.indexing])).toEqual([
-      [settingsUri, 'enabled'],
-    ]);
-    // A fresh verified snapshot brings the account and its one remaining scrobble back.
-    await expect
-      .poll(async () => (await api<Profile>(request, `/api/v1/users/${enc(alice.did)}/profile`, 'Profile')).body, {
-        timeout: 60_000,
-      })
-      .toMatchObject({ did: alice.did, totalScrobbles: 1 });
+    await page.getByRole('link', { name: 'Settings', exact: true }).click();
+    await expect(heading(page)).toHaveText('Settings');
+    await page.getByRole('button', { name: 'Remove this server’s access…' }).click();
+    const answer = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/account/connection');
+    await page.getByRole('button', { name: 'Remove access', exact: true }).click();
+    expect((await answer).status()).toBe(204);
+
+    await page.waitForURL((u) => u.pathname === '/feed');
+    await expect(heading(page)).toHaveText('Feed');
+    await expect(page.locator('.site-header [role="status"]')).toContainText('This server’s access to your account');
+    await expect(nav(page).getByRole('link')).toHaveText(['Feed', 'Settings', 'Sign in']);
+    await expect(page.locator('.session-identity')).toHaveCount(0);
+    expect((await context.cookies()).filter((cookie) => cookie.name.startsWith('__Host-atmusic'))).toEqual([]);
+    const session = await request.get('/api/v1/auth/session', { headers: { cookie: old } });
+    expect(session.status()).toBe(401);
+    expect(await lastfm(request, { method: 'auth.getMobileSession', username: alice.handle, password })).toMatchObject({
+      error: 4,
+    });
+    const late = { method: 'track.updateNowPlaying', sk, artist: 'Air', track: 'La femme d’argent' };
+    expect(await lastfm(request, late)).toMatchObject({ error: 9 });
+
+    expect((await pdsListRecords(alice, scrobbleCollection)).map((r) => r.uri)).toEqual([airbagUri]);
+    expect((await pdsListRecords(alice, settingsCollection)).map((r) => r.value.indexing)).toEqual(['enabled']);
     const history = await api<Paged<Scrobble>>(request, `/api/v1/users/${enc(alice.did)}/scrobbles`, 'ScrobblePage');
     expect(history.body.items.map((s) => s.uri)).toEqual([airbagUri]);
+    await page.goto(`/u/${alice.did}`);
+    await expect(heading(page)).toHaveText(`@${alice.handle}`);
+    await expect(page.locator('[data-count="scrobbles"]')).toHaveText('1');
+    await expect.poll(() => uriList(page.getByRole('list', { name: 'Listening history' }))).toEqual([airbagUri]);
+    await expect(page.getByRole('button', { name: /^Delete/ })).toHaveCount(0);
   });
+});
 
-  // 8. Sign out: the server session is gone, and a reload stays anonymous.
-  await test.step('sign out', async () => {
-    await page.getByRole('button', { name: 'Sign out' }).click();
-    await expect(page.locator('[data-state="signed-out"]')).toBeVisible({ timeout: 30_000 });
-    await expect(nav(page).getByRole('link', { name: 'Sign in' })).toBeVisible();
-    await expect(nav(page).getByRole('link', { name: 'My profile' })).toHaveCount(0);
-    expect(await page.evaluate(() => indexedDB.databases())).toEqual([]);
-    await page.reload();
-    await expect(heading(page)).toHaveText('Settings');
-    await expect(page.locator('[data-state="signin-required"]')).toBeVisible();
-    await expect(nav(page).getByRole('link', { name: 'Sign in' })).toBeVisible();
+test('browser_network: a failed read offers a retry and an ended session a new sign-in, and neither leaves a loading state', async ({
+  page,
+  context,
+  request,
+}) => {
+  const loading = page.locator('[data-state="loading"]');
+  await page.goto('/signin');
+  await page.getByLabel('Your handle').fill(alice.handle);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await authorizeOnFixtureAs(page, alice);
+  await expect(page.locator('.session-identity .handle')).toHaveText(`@${alice.handle}`);
+
+  await page.route('**/api/v1/feed?*', (route) => route.abort('connectionreset'), { times: 1 });
+  await page.goto('/feed');
+  const failed = page.locator('#feed-panel [data-state="error"]');
+  await expect(failed).toContainText('The server could not be reached. Check your connection.');
+  await expect(loading).toHaveCount(0);
+  await failed.getByRole('button', { name: 'Try again' }).click();
+  await expect(
+    page.getByRole('list', { name: 'Recent scrobbles' }).locator(`li[data-uri="${net.seeded.bobScrobble}"]`),
+  ).toBeVisible();
+  await expect(failed).toHaveCount(0);
+
+  // The server drops the session behind the page's back; the browser still holds the cookie.
+  const cookie = await sessionCookie(context);
+  const session = (await (await request.get('/api/v1/auth/session', { headers: { cookie } })).json()) as {
+    csrfToken: string;
+  };
+  const ended = await request.post('/api/v1/auth/logout', {
+    headers: { cookie, origin: new URL(page.url()).origin, 'x-csrf-token': session.csrfToken },
+    data: {},
   });
+  expect(ended.status()).toBe(204);
+  await nav(page).getByRole('link', { name: 'Settings' }).click();
+  const notice = page.getByRole('alert').filter({ hasText: 'Your session has ended.' });
+  await expect(notice).toBeVisible();
+  await expect(page.locator('[data-state="signin-required"]')).toHaveText(/Sign in to manage your settings\./);
+  await expect(loading).toHaveCount(0);
+
+  await notice.getByRole('link', { name: 'Sign in again' }).click();
+  await page.getByLabel('Your handle').fill(alice.handle);
+  const popup = page.waitForEvent('popup');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect.poll(async () => (await popup).isClosed(), { timeout: 30_000 }).toBe(true);
+  await expect(page.locator('.session-identity .handle')).toHaveText(`@${alice.handle}`);
+  await expect(notice).toHaveCount(0);
+  await nav(page).getByRole('link', { name: 'Settings' }).click();
+  await page.getByRole('link', { name: 'Credentials' }).click();
+  await expect(page.getByRole('heading', { name: 'App passwords' })).toBeVisible();
+  await expect(loading).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
 test('the stack runs worker/dist/node/e2e.mjs built from node-entry.ts, and check-node-bundle confirms its worker/src and packages/*/src inputs, except worker/src/node/main.ts, equal those of main.mjs', async () => {
