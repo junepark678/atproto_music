@@ -35,7 +35,9 @@ export function isSuppressed(db: Db, did: string): boolean {
 /**
  * Store the verified `handle` (lowercase) of a known `did`. A handle names at
  * most one account (unique index `users_verified_handle`), the one it verifies
- * for now, so an older holder is cleared first; returns that holder's DID.
+ * for now, so an older holder is cleared first; returns that holder's DID. An
+ * identity another DID cached before the handle moved loses it too: sessions
+ * and profiles read that cache.
  */
 export function storeVerifiedHandle(db: Db, did: string, handle: string): string | null {
   return db.tx(() => {
@@ -45,6 +47,7 @@ export function storeVerifiedHandle(db: Db, did: string, handle: string): string
       db.run('UPDATE users SET handle = NULL WHERE did = ?', holder.did);
       incrementCounter(db, HANDLE_CONFLICT_COUNTER, '');
     }
+    db.run('UPDATE identity_cache SET handle = NULL WHERE handle = ? AND did != ?', handle, did);
     db.run('UPDATE users SET handle = ? WHERE did = ?', handle, did);
     return holder?.did ?? null;
   });

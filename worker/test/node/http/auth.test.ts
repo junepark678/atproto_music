@@ -712,6 +712,31 @@ describe('the auth routes', () => {
     expect(stored()).toBeNull();
   });
 
+  it('a handle that moved to another account leaves the session and profile of its former holder when the new one signs in', async () => {
+    const w = await world({ signIn: { signinPolicy: 'allowlist', signinDids: [ALICE, BOB] } });
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    const aliceToken = await w.signIn(alice);
+    const bobToken = await w.signIn(bob);
+    w.db.run('UPDATE users SET active = 1');
+    const shown = async (did: string, token: string) => {
+      const session = await read(await w.sessionGet(token));
+      const profile = await read(await w.app.fetch(`/api/v1/users/${did}/profile`));
+      expect([session.status, profile.status]).toEqual([200, 200]);
+      return [(session.body as { handle: unknown }).handle, (profile.body as { handle: unknown }).handle];
+    };
+    expect(await shown(ALICE, aliceToken)).toEqual(['alice.test', 'alice.test']);
+    expect(await shown(BOB, bobToken)).toEqual(['bob.test', 'bob.test']);
+
+    // The handle moves while the identity cached for its former holder is still fresh.
+    w.plc.setHandle(BOB, alice.handle);
+    w.doh.setTxt(`_atproto.${alice.handle}`, [`did=${BOB}`]);
+    w.as.addAccount(BOB, { handle: alice.handle });
+    const moved = await w.signIn({ ...bob, handle: alice.handle });
+    expect(await shown(BOB, moved)).toEqual(['alice.test', 'alice.test']);
+    expect(await shown(ALICE, aliceToken)).toEqual([null, null]);
+  });
+
   it('GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry', async () => {
     const w = await world();
     const alice = await w.addUser(ALICE, 'alice');
