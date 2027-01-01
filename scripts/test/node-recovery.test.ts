@@ -883,7 +883,112 @@ it('federation_process_recovery: second-PDS create/update/delete survive SIGKILL
   }
 }, 120_000);
 
+async function cursorFaultJourney() {
+  const w = await world();
+  try {
+    await w.start();
+    await w.signIn();
+    const listenedAt = new Date(NOW - 60_000).toISOString();
+    const submit = async (track: string, key: string, at = listenedAt) => {
+      const response = await w.send(
+        'POST',
+        '/api/v1/scrobbles',
+        { artist: 'Cursor Fault Artist', track, listenedAt: at },
+        key,
+      );
+      expect(response.status).toBe(202);
+      return response.body.operation.id as string;
+    };
+
+    const ids = await Promise.all(
+      ['one', 'two', 'three', 'four', 'five'].map((track) => submit(track, `cursor-fault-${track}`)),
+    );
+    const seeded = await w.until(
+      (s) =>
+        ids.every((id) => s.operations?.some((row) => row.id === id && row.state === 'succeeded')) &&
+        s.scrobbles?.length === 5,
+    );
+    expect(seeded.scrobbles).toHaveLength(5);
+    const expectedUris = seeded.scrobbles!.map((row) => row.uri as string).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    const path = `/api/v1/users/${ALICE}/scrobbles`;
+    // Two rows, so the cursor's anchor (`upper`) and its last returned row differ.
+    const first = await w.send('GET', `${path}?limit=2`);
+    expect(first.status).toBe(200);
+    expect(first.body.items).toHaveLength(2);
+    expect(typeof first.body.nextCursor).toBe('string');
+    expect(first.body.items.map((row: { uri: string }) => row.uri)).toEqual(expectedUris.slice(0, 2));
+    const decodeCursor = (value: string) =>
+      JSON.parse(Buffer.from(value.split('.')[0]!, 'base64url').toString('utf8')) as {
+        upper: { uri: string };
+        last: { uri: string };
+        asOf: string;
+      };
+    const firstCursorPayload = decodeCursor(first.body.nextCursor as string);
+    expect(firstCursorPayload.upper.uri).toBe(expectedUris[0]);
+    expect(firstCursorPayload.last.uri).toBe(expectedUris[1]);
+    expect(firstCursorPayload.asOf).toBe(first.body.asOf);
+    const initial = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`);
+    const initialUris = initial.body.items.map((row: { uri: string }) => row.uri) as string[];
+    expect(initialUris).toEqual(expectedUris);
+    expect(new Set(initialUris).size).toBe(initialUris.length);
+    // The next row the traversal would return.
+    const removedUri = expectedUris[2]!;
+
+    // A newer row sorts above the page-one anchor and must stay outside this traversal.
+    const insertedId = await submit('inserted above anchor', 'cursor-fault-insert', new Date(NOW).toISOString());
+    const afterInsert = await w.until(
+      (s) =>
+        s.operations?.some((row) => row.id === insertedId && row.state === 'succeeded') === true &&
+        s.scrobbles?.some((row) => row.track === 'inserted above anchor') === true,
+    );
+    const inserted = afterInsert.scrobbles?.find((row) => row.track === 'inserted above anchor');
+    expect(inserted).toBeDefined();
+    if (!inserted) throw new Error('inserted scrobble was not projected');
+    const insertedUri = inserted.uri as string;
+    const freshHistory = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`);
+    expect(freshHistory.body.items[0]?.uri).toBe(insertedUri);
+    const deletion = await w.send('DELETE', `/api/v1/scrobbles/${encodeURIComponent(removedUri)}`);
+    expect(deletion.status).toBe(202);
+    const deleteId = deletion.body.operation.id as string;
+    const afterDelete = await w.until(
+      (s) =>
+        s.operations?.some((row) => row.id === deleteId && row.state === 'succeeded') === true &&
+        s.scrobbles?.every((row) => row.uri !== removedUri) === true,
+    );
+    expect(afterDelete.scrobbles?.some((row) => row.uri === removedUri)).toBe(false);
+
+    expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
+    await w.start();
+    await w.advance(1_000);
+    const visited = first.body.items.map((row: { uri: string }) => row.uri) as string[];
+    let cursor: string | null = first.body.nextCursor as string;
+    for (let pageNumber = 0; cursor !== null; pageNumber++) {
+      if (pageNumber > 5) throw new Error('cursor traversal did not terminate');
+      const page = await w.send('GET', `${path}?limit=1&cursor=${encodeURIComponent(cursor)}`);
+      expect(page.status).toBe(200);
+      expect(page.body.asOf).toBe(first.body.asOf);
+      const uris = page.body.items.map((row: { uri: string }) => row.uri) as string[];
+      visited.push(...uris);
+      cursor = page.body.nextCursor as string | null;
+      if (cursor !== null) {
+        const payload = decodeCursor(cursor);
+        expect(payload.upper).toEqual(firstCursorPayload.upper);
+        expect(payload.last.uri).toBe(uris.at(-1));
+        expect(payload.asOf).toBe(firstCursorPayload.asOf);
+      }
+    }
+    const expected = expectedUris.filter((uri) => uri !== removedUri);
+    expect(visited).toEqual(expected);
+    expect(new Set(visited).size).toBe(visited.length);
+    expect(visited).not.toContain(removedUri);
+    expect(visited).not.toContain(insertedUri);
+  } finally {
+    await w.close();
+  }
+}
+
 it('packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database', async () => {
+  await cursorFaultJourney();
   const w = await world();
   try {
     await w.start();
@@ -949,6 +1054,19 @@ it('packaged_recovery: SIGKILL after create and delete commits reconciles durabl
     const replay = await w.send('POST', '/api/v1/scrobbles', input, 'packaged-recovery-1');
     expect(replay.body.operation.id).toBe(id);
     const statsPath = `/api/v1/users/${ALICE}/stats`;
+    const assertDeleteVisibility = async (visible: boolean, totalScrobbles: number) => {
+      const historyView = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`);
+      const feedView = await w.send('GET', '/api/v1/feed?scope=global');
+      const lookupView = await w.send('GET', `/api/v1/scrobbles/${encodeURIComponent(uri)}`);
+      const statsView = await w.send('GET', statsPath);
+      expect(historyView.status).toBe(200);
+      expect(feedView.status).toBe(200);
+      expect(historyView.body.items.some((item: { uri: string }) => item.uri === uri)).toBe(visible);
+      expect(feedView.body.items.some((item: { uri: string }) => item.uri === uri)).toBe(visible);
+      expect(lookupView.status).toBe(visible ? 200 : 404);
+      expect(statsView.status).toBe(200);
+      expect(statsView.body.totalScrobbles).toBe(totalScrobbles);
+    };
     const stats = await w.send('GET', statsPath);
     expect(stats.status).toBe(200);
     expect(stats.body.totalScrobbles).toBe(2);
@@ -979,6 +1097,7 @@ it('packaged_recovery: SIGKILL after create and delete commits reconciles durabl
       attempts: 1,
       swap_cid: remote[0]!.cid,
     });
+    await assertDeleteVisibility(false, 1);
     expect((await w.repo.list(SCROBBLE)).map((r) => r.value)).toMatchObject([{ track: 'Hunter' }]);
     const deletedHead = { ...w.repo.head };
     expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
@@ -987,6 +1106,7 @@ it('packaged_recovery: SIGKILL after create and delete commits reconciles durabl
     expect((await w.inspect()).operations!.find((r) => r.id === deleteId)).toEqual(
       inDelete.operations!.find((r) => r.id === deleteId),
     );
+    await assertDeleteVisibility(false, 1);
     const proofPending = w.pause('com.atproto.sync.getRecord', {
       host: 'pds.example.test',
       method: 'GET',
@@ -1001,6 +1121,7 @@ it('packaged_recovery: SIGKILL after create and delete commits reconciles durabl
     }
     if (heldProof === null) throw new Error(`delete absence proof was not requested\n${await w.inspect()}`);
     expect(new URL(heldProof.url).searchParams.get('rkey')).toBe(create.rkey);
+    await assertDeleteVisibility(false, 1);
     const acknowledged = await w.inspect();
     expect(acknowledged.operations!.find((r) => r.id === deleteId)).toMatchObject({
       state: 'succeeded',
@@ -1025,6 +1146,7 @@ it('packaged_recovery: SIGKILL after create and delete commits reconciles durabl
       swap_cid: remote[0]!.cid,
     });
     expect(afterProofRestart.scrobbles!.some((r) => r.uri === uri && r.cid === remote[0]!.cid)).toBe(true);
+    await assertDeleteVisibility(false, 1);
     expect(
       (await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`)).body.items.map(
         (item: { uri: string }) => item.uri,
