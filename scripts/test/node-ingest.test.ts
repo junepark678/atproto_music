@@ -761,6 +761,7 @@ test('mocked app UI and PDS flow emits verifier-compatible CID and absence field
     statusCid: CID_A,
     indexedCid: CID_A,
     verifiedCid: CID_A,
+    indexedRevision: REV_PRESENT,
     lagMs: 2000,
   });
   expect(result.results.externalPublish).toMatchObject({
@@ -769,6 +770,7 @@ test('mocked app UI and PDS flow emits verifier-compatible CID and absence field
     statusCid: CID_B,
     indexedCid: CID_B,
     verifiedCid: CID_B,
+    indexedRevision: REV_PRESENT,
   });
   expect(result.results.coverageFailure).toBeUndefined();
   expect(result.results.deleteReconcile).toEqual([

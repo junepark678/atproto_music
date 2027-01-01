@@ -598,7 +598,7 @@ async function awaitIndexed(
       : { pdsWriteCid: written.cid, pdsWriteCompletedAt: receipt.completedAt }),
     statusCid,
     indexedCid: statusCid,
-    indexedRevision: field(done.value, 'revision') ?? null,
+    indexedRevision: field(done, 'revision') ?? null,
     verifiedCid: proof.cid,
     verifiedRev: proof.rev,
     verifiedCommitCid: proof.commitCid,

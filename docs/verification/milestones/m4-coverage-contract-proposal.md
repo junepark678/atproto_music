@@ -4,7 +4,7 @@
 
 ## Scope and evidence
 
-The local issue audit records M4 #83 (`M4.4.1`, independent-writer federation harness) as open and describes its named `coverage_failure` outcome as: *“second PDS absent from configured relay” → “explicit indexing-unavailable evidence, never a federation pass.”* This document records the accepted qualification for that outcome.
+The local issue audit records M4 #83 (`M4.4.1`, independent-writer federation harness) and describes its named `coverage_failure` outcome as: *“second PDS absent from configured relay” → “explicit indexing-unavailable evidence, never a federation pass.”* This document records the accepted qualification for that outcome.
 
 The accepted design is Jetstream commit **hints**, followed by current-head signed-record proof or verified range snapshots; it does not use relay events as authority. ADR 0004 §5.5 and §5.7 specify persisted cursor/gap recovery and snapshots for known DIDs, while §16.2 explicitly limits coverage to the configured relay/Jetstream population and notes that PDSs outside crawl coverage need another discovery/notify path. ADR 0005 §3.4 carries the Jetstream socket design onto the Node host. Neither ADR defines a per-DID Jetstream coverage signal.
 
@@ -33,7 +33,6 @@ This accepted direction preserves the event-driven architecture and cannot promi
 
 ## Current disposition
 
-- #83 remains **OPEN** for implementation and live evidence; the coverage contract direction is decided.
-- The deterministic omission test and offline preflight are accurately mapped as separate fixture/preflight evidence; neither closes the full named acceptance case.
-- The public deployment is not an acceptance target: the observed tunnel currently has no healthy app behind it, production schema publication is incomplete, and production Jetstream configuration is absent. No live network mutation or production action is authorized by this proposal.
-- #84's broader process-level fault/convergence matrix and #85's current-Node live runner plus genuine two-PDS/Jetstream evidence remain separate blockers.
+- #83's harness implements this contract: missing coverage evidence blocks before any write, and asserted coverage that does not deliver fails with `indexing_unavailable` evidence and cleans up.
+- The deterministic omission test and offline preflight are accurately mapped as separate fixture/preflight evidence; neither is live federation evidence.
+- #84's process-level fault/convergence matrix and #85's live run on two independently operated PDSs are tracked in those issues.
