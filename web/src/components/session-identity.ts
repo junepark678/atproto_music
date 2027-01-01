@@ -1,34 +1,56 @@
-// The shell shows the signed-in DID and, once known, its verified handle
-// (state.handle). The AppView's profile carries the handle only after the
-// bidirectional check (Profile.handle is null otherwise), so the screens ask
-// for the session DID's profile once per session and record a verified
-// handle. A profile that is not indexed yet (404) leaves the DID alone shown.
+// The shell shows the signed-in account's verified handle (state.handle) once
+// known, and "your account" until then; it never shows the DID. The AppView's
+// profile carries the handle only after the bidirectional check
+// (Profile.handle is null otherwise), so the screens ask for the session DID's
+// profile once per session and record the handle. A profile that is not
+// indexed yet (404) leaves "your account".
 
-import type { Profile } from '@atmusic/core/api-types';
+import type { Did, Handle, Profile } from '@atmusic/core/api-types';
+import { type Signal, signal } from '@preact/signals';
 import { useEffect } from 'preact/hooks';
 import type { Session } from '../session/client';
 import { type AppState, useAppState } from '../state/store';
+import { sessionGuard } from './session-scope';
 
 const asked = new WeakMap<AppState, Session>();
 
+type Handles = ReadonlyMap<Did, { request: number; handle: Handle | null }>;
+
 let lastRequest = 0;
-const recordedRequest = new WeakMap<AppState, number>();
+const newestHandles = new WeakMap<AppState, Signal<Handles>>();
+
+function handlesOf(state: AppState): Signal<Handles> {
+  let handles = newestHandles.get(state);
+  if (handles === undefined) {
+    handles = signal<Handles>(new Map());
+    newestHandles.set(state, handles);
+  }
+  return handles;
+}
 
 /**
  * Call when a profile request starts; pass its response to the returned
- * function, which records the session DID's verified handle. It ignores a
- * response to a request that began in an earlier session, or that a later
- * request has already answered.
+ * function, which records the DID's verified handle, and the shell's when the
+ * session asked for its own profile. It ignores a response that a later
+ * request has already answered, and the signed-in account's own profile when
+ * an earlier session asked for it.
  */
 export function handleRecorder(state: AppState): (profile: Profile) => void {
-  const session = state.session.value;
+  const asker = state.session.peek()?.did;
+  const isCurrent = sessionGuard(state);
   const request = ++lastRequest;
   return ({ did, handle }) => {
-    if (session === null || state.session.value !== session || session.did !== did) return;
-    if (request < (recordedRequest.get(state) ?? 0)) return;
-    recordedRequest.set(state, request);
-    state.handle.value = handle;
+    if (asker === did && !isCurrent() && state.session.peek()?.did === did) return;
+    const handles = handlesOf(state);
+    if (request < (handles.peek().get(did)?.request ?? 0)) return;
+    handles.value = new Map(handles.peek()).set(did, { request, handle });
+    if (asker === did && isCurrent()) state.handle.value = handle;
   };
+}
+
+/** The newest recorded handle of `did`; undefined while no response has been recorded. */
+export function useNewestHandle(did: Did): Handle | null | undefined {
+  return handlesOf(useAppState()).value.get(did)?.handle;
 }
 
 export function useSessionHandle(): void {
