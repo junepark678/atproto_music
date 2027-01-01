@@ -285,7 +285,7 @@ Each section lists the cases of one leaf whose ADR 0004 retirement cited a super
 | --- | --- | --- |
 | `issuer_subject` | `retired:A3` (superseded by B3) | `worker/test/node/bff/oauth-client.test.ts › a token response whose iss differs from the authorize issuer or whose sub differs from the handle-resolved DID stores no session` (N2-03, wave 2) |
 | `nonce_retry` | `retired:A3` (superseded by B3) | `worker/test/node/bff/oauth-client.test.ts › DPoP nonce retries use a new nonce and jti, and endless token challenges terminate safely` (N2-03, wave 2) |
-| `expired_and_replay` | `retired:D` (superseded by B16) | `worker/test/node/bff/oauth-client.test.ts › a replay is refused, state remains valid for denial handling at 599999 ms and expires at 600000 ms` (N2-03, wave 2) |
+| `expired_and_replay` | `retired:D` (superseded by B16) | `worker/test/node/bff/oauth-client.test.ts › a callback at 599999 ms succeeds once, replay is refused, and state expires at 600000 ms` (N2-03, wave 2) |
 
 ### M2.3.1 Encrypt OAuth material and serialize token refresh
 
