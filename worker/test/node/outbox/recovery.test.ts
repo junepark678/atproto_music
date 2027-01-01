@@ -10,6 +10,9 @@ import { expect, it } from 'vitest';
 import type { OperationRow } from '../../../src/app/rows';
 import { drain } from '../../../src/do/ingest/verify-drain';
 import { followCounts, followers, following } from '../../../src/do/read/follows';
+import type { HostTimers } from '../../../src/node/alarm';
+import { createServer } from '../../../src/node/http-bridge';
+import { createShutdown, trackRequests } from '../../../src/node/shutdown';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
 import { enqueueFollow } from '../../../src/outbox/follow-ops';
 import { acceptListens } from '../../../src/outbox/ingress';
@@ -189,6 +192,93 @@ it('crash before send: operation resumes with same rkey', async () => {
     expect((await remoteRecords(h.kit, 'Alice', SCROBBLE)).map((r) => r.rkey)).toEqual([op.rkey]);
   });
 });
+
+async function drainTimeout(point: 'before_send' | 'after_commit'): Promise<void> {
+  await withHarness(async (h) => {
+    const admitted = await acceptListens(h.m, {
+      did: h.alice,
+      origin: 'lastfm',
+      listens: [{ input: listenInput(0) }],
+      receiptMs: h.kit.clock.nowMs(),
+    });
+    const result = admitted.results[0];
+    if (result?.status !== 'accepted' || result.operationId === null) throw new Error('listen was not accepted');
+    const operation = h.op(result.operationId);
+    const crash = h.writers.crashOn(CREATE, point);
+    void h.run();
+    await crash;
+
+    let enteredResolve: () => void = () => {};
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    const bridge = createServer({
+      publicOrigin: 'https://music.example.test',
+      listen: { host: '127.0.0.1', port: 0 },
+      handler: async () => {
+        enteredResolve();
+        await new Promise<void>(() => {});
+        return new Response('ok');
+      },
+    });
+    await bridge.start();
+    const tracker = trackRequests(bridge.server);
+    const inFlight = fetch(`http://127.0.0.1:${bridge.address?.port}/pause`);
+    await entered;
+    const timerHandle = {};
+    const timers: HostTimers = {
+      setTimeout(callback) {
+        queueMicrotask(callback);
+        return timerHandle;
+      },
+      clearTimeout() {},
+      setInterval: () => timerHandle,
+      clearInterval() {},
+    };
+    const exits: number[] = [];
+    const cleanupSteps: string[] = [];
+    const shutdown = createShutdown({
+      server: bridge,
+      tracker,
+      notifier: { stopping: async () => {}, flush: async () => {} },
+      drainMs: 30_000,
+      unfinishedWriteOperations: () =>
+        h.db.one<{ count: number }>(
+          "SELECT count(*) AS count FROM operations WHERE state IN ('queued','running','blocked')",
+        )?.count ?? 0,
+      timers,
+      log: h.log,
+      exit: (code) => exits.push(code),
+      closeJetstream: () => {},
+      stopTimers: async () => {
+        cleanupSteps.push('timers');
+      },
+      closeServices: async () => {
+        cleanupSteps.push('services');
+      },
+      closeDb: () => h.db.close(),
+    });
+    await shutdown.shutdown();
+    const expiry = h.log.entries.find((entry) => entry.event === 'shutdown.drain_expired');
+    expect(expiry?.fields).toMatchObject({ inFlight: 1, unfinishedWriteOperations: 1, drainMs: 30_000 });
+    expect(bridge.server.listening).toBe(false);
+    expect(exits).toEqual([0]);
+    expect(cleanupSteps).toEqual(['timers', 'services']);
+    await expect(inFlight).rejects.toThrow();
+
+    h.restart();
+    await h.runUntilIdle();
+    expect(h.op(operation.id).state).toBe('succeeded');
+    expect((await remoteRecords(h.kit, 'Alice', SCROBBLE)).map((record) => record.rkey)).toEqual([operation.rkey]);
+    expect(committed(h, CREATE)).toBe(1);
+  });
+}
+
+it('drain_timeout_before_send closes the listener and restart completes one durable PDS write', () =>
+  drainTimeout('before_send'));
+
+it('drain_timeout_after_remote_commit closes the listener and restart completes one durable PDS write', () =>
+  drainTimeout('after_commit'));
 
 it('crash after follow createRecord before local ack reconciles one indexed Alice to Bob edge, both counts and both public lists', async () => {
   await withHarness(async (h) => {

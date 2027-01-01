@@ -351,6 +351,17 @@ describe('POST /api/v1/scrobbles', () => {
   it('no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled', async () => {
     const w = await world();
     const alice = w.signIn(ALICE, 'alice.test');
+    const foreignDid = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'client-did',
+      body: { ...LISTEN, did: BOB },
+    });
+    expect([foreignDid.status, errorCode(foreignDid), fieldsOf(foreignDid)]).toEqual([
+      422,
+      'validation_failed',
+      { did: 'unknown field' },
+    ]);
+    expect(contract('POST', '/api/v1/scrobbles', foreignDid)).toBe('valid');
     const writes: Array<[string, string, unknown]> = [
       ['POST', '/api/v1/scrobbles', LISTEN],
       ['DELETE', `/api/v1/scrobbles/${encodeURIComponent(`at://${ALICE}/${SCROBBLE}/3mfixture22a2`)}`, undefined],
@@ -378,14 +389,26 @@ describe('POST /api/v1/scrobbles', () => {
     }
     // A refused request queued nothing.
     expect(w.count('operations')).toBe(0);
+    expect(w.count('listen_keys')).toBe(0);
+    await w.drain();
+    expect(w.kit.pds.Alice.count()).toBe(0);
+    expect(w.kit.pds.Bob.count()).toBe(0);
 
     const invalid: Array<[Record<string, unknown>, string]> = [
       [{ ...LISTEN, artist: '   ' }, 'artist'],
       [{ artist: 'Björk', listenedAt: LISTEN.listenedAt }, 'track'],
+      [{ ...LISTEN, track: '' }, 'track'],
+      [{ ...LISTEN, track: ' \t\u3000 ' }, 'track'],
+      [{ ...LISTEN, artist: 'a'.repeat(257) }, 'artist'],
+      [{ ...LISTEN, track: 'a'.repeat(257) }, 'track'],
+      [{ ...LISTEN, album: 'a'.repeat(257) }, 'album'],
       [{ ...LISTEN, listenedAt: 'yesterday' }, 'listenedAt'],
-      [{ ...LISTEN, listenedAt: '2026-01-15T12:06:00Z' }, 'listenedAt'],
+      [{ ...LISTEN, listenedAt: '2026-01-15T12:05:01Z' }, 'listenedAt'],
+      [{ ...LISTEN, listenedAt: '1969-12-31T23:59:59Z' }, 'listenedAt'],
       [{ ...LISTEN, album: '' }, 'album'],
       [{ ...LISTEN, durationSeconds: 0 }, 'durationSeconds'],
+      [{ ...LISTEN, durationSeconds: 86_401 }, 'durationSeconds'],
+      [{ ...LISTEN, durationSeconds: 1.5 }, 'durationSeconds'],
       [{ ...LISTEN, recordingMbid: 'not-a-uuid' }, 'recordingMbid'],
       [{ ...LISTEN, createdAt: '2026-01-15T12:00:00Z' }, 'createdAt'],
     ];
@@ -401,8 +424,25 @@ describe('POST /api/v1/scrobbles', () => {
     }
     const notJson = await w.send('POST', '/api/v1/scrobbles', { as: alice, key: 'k-json', raw: '{"artist":' });
     expect([notJson.status, errorCode(notJson)]).toEqual([400, 'invalid_json']);
+    await w.drain();
     expect(w.count('operations')).toBe(0);
     expect(w.count('listen_keys')).toBe(0);
+    expect(w.kit.pds.Alice.count()).toBe(0);
+
+    const accepted: Array<[string, Record<string, unknown>]> = [
+      ['k-artist-edge', { ...LISTEN, artist: 'a'.repeat(256), track: 'Artist edge' }],
+      ['k-duration-edge', { ...LISTEN, track: 'Duration edge', durationSeconds: 86_400 }],
+      ['k-time-edge', { ...LISTEN, track: 'Time edge', listenedAt: '2026-01-15T12:05:00Z' }],
+    ];
+    for (const [key, body] of accepted) {
+      const res = await w.send('POST', '/api/v1/scrobbles', { as: alice, key, body });
+      expect([res.status, contract('POST', '/api/v1/scrobbles', res)]).toEqual([202, 'valid']);
+    }
+    await w.drain();
+    expect(w.ops().map((row) => row.state)).toEqual(['succeeded', 'succeeded', 'succeeded']);
+    expect(
+      (await w.kit.repos.Alice.list(SCROBBLE)).map((row) => (row.value as { track: string }).track).sort(),
+    ).toEqual(['Artist edge', 'Duration edge', 'Time edge']);
 
     // The fixture prefix never opens the gate: every write route is 503, nothing is queued.
     const closed = await world({ publication: false });
@@ -938,16 +978,28 @@ async function seedIndexed(db: Db, prefix = 'com.example.atmusic'): Promise<void
   await apply(repos[ALICE]!, follow, rkey);
 }
 
+/** Puts Alice's indexed r01 in her fixture PDS too: the same record, so the same CID. */
+async function publishR01(w: { kit: { repos: { Alice: SignedRepo } } }): Promise<void> {
+  const r01 = fixture.scrobbles.find((s) => s.owner === ALICE && s.rkey === 'r01')!;
+  await w.kit.repos.Alice.put(SCROBBLE, 'r01', { ...r01.record, $type: SCROBBLE });
+}
+
 describe('public reads', () => {
   it('an HTTP delete failure hides the local record while reporting failure without claiming remote absence', async () => {
     const w = await world();
     await seedIndexed(w.app.db, OWNED);
+    await publishR01(w);
     const alice = w.signIn(ALICE, 'alice.test');
     const uri = `at://${ALICE}/${OWNED}.scrobble/r01`;
     const path = `/api/v1/scrobbles/${encodeURIComponent(uri)}`;
     const statsPath = `/api/v1/users/${ALICE}/stats?window=all`;
     const beforeStats = await w.send('GET', statsPath);
     expect(beforeStats.status).toBe(200);
+    w.kit.pds.Alice.fail(
+      { nsid: 'com.atproto.repo.deleteRecord' },
+      { kind: 'status', status: 400, error: 'InvalidRecord', message: 'invalid' },
+      1,
+    );
 
     const accepted = await w.send('DELETE', path, { as: alice });
     expect(accepted.status).toBe(202);
@@ -955,14 +1007,17 @@ describe('public reads', () => {
     const id = opOf(accepted).id;
     const hiddenWhileQueued = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=100`);
     expect((hiddenWhileQueued.body as { items: { uri: string }[] }).items.map((item) => item.uri)).not.toContain(uri);
+    const feedWhileQueued = await w.send('GET', '/api/v1/feed?scope=global');
+    expect((feedWhileQueued.body as { items: { uri: string }[] }).items.map((item) => item.uri)).not.toContain(uri);
+    const statsWhileQueued = await w.send('GET', statsPath);
+    expect(statsWhileQueued.status).toBe(200);
+    expect((statsWhileQueued.body as { totalScrobbles: number }).totalScrobbles).toBe(
+      (beforeStats.body as { totalScrobbles: number }).totalScrobbles - 1,
+    );
+    expect(w.kit.pds.Alice.count('com.atproto.repo.deleteRecord')).toBe(0);
 
     // A non-retryable PDS failure reaches the production runner; it must not turn
     // the local hiding intent into a false assertion that remote deletion succeeded.
-    w.kit.pds.Alice.fail(
-      { nsid: 'com.atproto.repo.deleteRecord' },
-      { kind: 'status', status: 400, error: 'InvalidRecord', message: 'invalid' },
-      1,
-    );
     await w.drain();
     expect(w.ops('id = ?', id)[0]).toMatchObject({ state: 'failed', last_error: 'invalid_record' });
     const operation = await w.send('GET', `/api/v1/operations/${id}`, { as: alice, csrf: false });
@@ -970,10 +1025,12 @@ describe('public reads', () => {
     expect(operation.body).toMatchObject({ state: 'failed', error: 'invalid_record' });
     expect(contract('GET', `/api/v1/operations/${id}`, operation)).toBe('valid');
 
-    expect((await w.kit.repos.Alice.getRecord(`${OWNED}.scrobble`, 'r01'))?.cid).not.toBeNull();
+    expect(w.kit.pds.Alice.count('com.atproto.repo.deleteRecord')).toBe(1);
+    const remote = await w.kit.repos.Alice.getRecord(SCROBBLE, 'r01');
+    expect(remote).not.toBeNull();
     expect(
       w.app.db.one<{ state: string; cid: string }>('SELECT state, cid FROM record_state WHERE uri = ?', uri),
-    ).toMatchObject({ state: 'present' });
+    ).toEqual({ state: 'present', cid: remote!.cid });
     const hiddenHistory = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=100`);
     expect((hiddenHistory.body as { items: { uri: string }[] }).items.map((item) => item.uri)).not.toContain(uri);
     const feed = await w.send('GET', '/api/v1/feed?scope=global');
@@ -983,6 +1040,51 @@ describe('public reads', () => {
     const afterTotal = (afterStats.body as { totalScrobbles: number }).totalScrobbles;
     expect(afterTotal).toBe((beforeStats.body as { totalScrobbles: number }).totalScrobbles - 1);
     expect(afterTotal).toBeGreaterThan(0);
+
+    const offline = await world();
+    await seedIndexed(offline.app.db, OWNED);
+    await publishR01(offline);
+    const offlineAlice = offline.signIn(ALICE, 'alice.test');
+    const offlineUri = `at://${ALICE}/${OWNED}.scrobble/r01`;
+    const offlinePath = `/api/v1/scrobbles/${encodeURIComponent(offlineUri)}`;
+    const offlineStatsPath = `/api/v1/users/${ALICE}/stats?window=all`;
+    const cachedStats = await offline.send('GET', offlineStatsPath);
+    expect(cachedStats.status).toBe(200);
+    offline.kit.pds.Alice.fail({ nsid: 'com.atproto.repo.deleteRecord' }, { kind: 'status', status: 503 }, 1);
+    const queuedOffline = await offline.send('DELETE', offlinePath, { as: offlineAlice });
+    expect(queuedOffline.status).toBe(202);
+    expect(opOf(queuedOffline).state).toBe('queued');
+    const expectHidden = async () => {
+      for (const path of [
+        `/api/v1/users/${ALICE}/scrobbles?limit=100`,
+        '/api/v1/feed?scope=global',
+        offlineStatsPath,
+      ]) {
+        const res = await offline.send('GET', path);
+        expect(res.status).toBe(200);
+        if (path === offlineStatsPath) {
+          expect((res.body as { totalScrobbles: number }).totalScrobbles).toBe(
+            (cachedStats.body as { totalScrobbles: number }).totalScrobbles - 1,
+          );
+        } else {
+          expect((res.body as { items: { uri: string }[] }).items.map((item) => item.uri)).not.toContain(offlineUri);
+        }
+      }
+    };
+    await expectHidden();
+    expect(offline.kit.pds.Alice.count('com.atproto.repo.deleteRecord')).toBe(0);
+
+    // The PDS is down for the first attempt: the record stays there, hidden here, until the retry removes it.
+    await offline.drain();
+    expect(offline.kit.pds.Alice.count('com.atproto.repo.deleteRecord')).toBe(1);
+    expect(offline.ops('id = ?', opOf(queuedOffline).id)[0]).toMatchObject({ state: 'queued', attempts: 1 });
+    expect(await offline.kit.repos.Alice.getRecord(SCROBBLE, 'r01')).not.toBeNull();
+    await expectHidden();
+    offline.kit.clock.advance(300_000);
+    await offline.drain();
+    expect(offline.ops('id = ?', opOf(queuedOffline).id)[0]).toMatchObject({ state: 'succeeded', attempts: 2 });
+    expect(await offline.kit.repos.Alice.getRecord(SCROBBLE, 'r01')).toBeNull();
+    await expectHidden();
   });
 
   it("public v1.1 read responses are byte-identical with and without the owner's session cookie", async () => {
@@ -1025,5 +1127,40 @@ describe('public reads', () => {
     expect(following.items).toHaveLength(1);
     // No read wrote to the session table either (no renewal, no new row).
     expect(w.count('web_sessions')).toBe(2);
+
+    const visibility = await world();
+    await seedIndexed(visibility.app.db, OWNED);
+    const owner = visibility.signIn(ALICE, 'alice.test');
+    const other = visibility.signIn(BOB, 'bob.test');
+    const created = await visibility.send('POST', '/api/v1/scrobbles', {
+      as: owner,
+      key: 'visibility-pending',
+      body: { ...LISTEN, track: 'Pending visibility' },
+    });
+    expect(created.status).toBe(202);
+    expect(opOf(created).state).toBe('queued');
+    const createRow = visibility.ops('id = ?', opOf(created).id)[0]!;
+    const pendingUri = `at://${ALICE}/${SCROBBLE}/${createRow.rkey}`;
+    const deletedUri = `at://${ALICE}/${SCROBBLE}/r01`;
+    const deleted = await visibility.send('DELETE', `/api/v1/scrobbles/${encodeURIComponent(deletedUri)}`, {
+      as: owner,
+    });
+    expect(deleted.status).toBe(202);
+    expect(opOf(deleted).state).toBe('queued');
+    for (const as of [undefined, other] as const) {
+      const history = await visibility.send(
+        'GET',
+        `/api/v1/users/${ALICE}/scrobbles?limit=100`,
+        as ? { as } : undefined,
+      );
+      expect(history.status).toBe(200);
+      const uris = (history.body as { items: { uri: string }[] }).items.map((item) => item.uri);
+      expect(uris).not.toContain(pendingUri);
+      expect(uris).not.toContain(deletedUri);
+    }
+    for (const uri of [pendingUri, deletedUri]) {
+      const lookup = await visibility.send('GET', `/api/v1/scrobbles/${encodeURIComponent(uri)}`);
+      expect([uri, lookup.status, errorCode(lookup)]).toEqual([uri, 404, 'not_found']);
+    }
   });
 });
