@@ -797,51 +797,69 @@ function cgroupDirectory(readFile: (path: string) => string | null): string | nu
   return resolve(CGROUP_V2_ROOT, `.${relativePath}`);
 }
 
-/** Read the tightest finite v2 CPU and memory limits in the visible cgroup hierarchy. */
+const positiveInteger = (raw: string | undefined): number | null =>
+  raw !== undefined && /^[1-9][0-9]*$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+
+/** CPUs a cpu.max value allows: Infinity for `max`, null when it is missing or malformed. */
+function cpuQuota(raw: string | null): number | null {
+  const parts = raw?.trim().split(/\s+/) ?? [];
+  const period = positiveInteger(parts[1]);
+  if (parts.length !== 2 || period === null) return null;
+  if (parts[0] === 'max') return Number.POSITIVE_INFINITY;
+  const quota = positiveInteger(parts[0]);
+  return quota === null ? null : quota / period;
+}
+
+/** Bytes a memory.max value allows, as `cpuQuota`. */
+function memoryLimit(raw: string | null): number | null {
+  return raw?.trim() === 'max' ? Number.POSITIVE_INFINITY : positiveInteger(raw?.trim());
+}
+
+/** CPUs in a kernel list such as `0-1,4`, or null when it is malformed. */
+function affinityCount(list: string): number | null {
+  const ids = new Set<number>();
+  for (const part of list.split(',')) {
+    const m = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(part);
+    if (m === null) return null;
+    for (let cpu = Number(m[1]); cpu <= Number(m[2] ?? m[1]); cpu++) ids.add(cpu);
+  }
+  return ids.size;
+}
+
+/**
+ * The tightest finite v2 CPU and memory limits in the visible cgroup hierarchy.
+ * In a container the visible root can hide limits above it, so those need
+ * separate evidence.
+ */
 export function effectiveCgroupLimits(readFile: (path: string) => string | null): {
   cgroupCpuMax: string | null;
   cgroupMemoryMax: string | null;
 } {
+  const unknown = { cgroupCpuMax: null, cgroupMemoryMax: null };
   const current = cgroupDirectory(readFile);
-  if (current === null) return { cgroupCpuMax: null, cgroupMemoryMax: null };
+  if (current === null) return unknown;
 
-  const cpuLimits: Array<{ raw: string; quota: number }> = [];
-  const memoryLimits: Array<{ raw: string; bytes: number }> = [];
+  let cpu = { raw: null as string | null, limit: Number.POSITIVE_INFINITY };
+  let memory = { raw: null as string | null, limit: Number.POSITIVE_INFINITY };
   for (let directory = current; ; directory = dirname(directory)) {
-    const cpuRaw = readFile(join(directory, 'cpu.max'))?.trim();
-    const memoryRaw = readFile(join(directory, 'memory.max'))?.trim();
+    const cpuRaw = readFile(join(directory, 'cpu.max'));
+    const memoryRaw = readFile(join(directory, 'memory.max'));
     // The kernel gives the root of the hierarchy no limit files: it is unlimited.
-    if (directory === CGROUP_V2_ROOT && cpuRaw === undefined && memoryRaw === undefined) break;
-    if (cpuRaw === undefined || memoryRaw === undefined) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-
-    const cpuParts = cpuRaw.split(/\s+/);
-    if (cpuParts.length !== 2) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-    const period = Number(cpuParts[1]);
-    if (!Number.isSafeInteger(period) || period <= 0) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-    if (cpuParts[0] !== 'max') {
-      const quota = Number(cpuParts[0]);
-      if (!Number.isSafeInteger(quota) || quota <= 0) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-      cpuLimits.push({ raw: cpuRaw, quota: quota / period });
-    }
-
-    if (memoryRaw !== 'max') {
-      const bytes = Number(memoryRaw);
-      if (!Number.isSafeInteger(bytes) || bytes <= 0) return { cgroupCpuMax: null, cgroupMemoryMax: null };
-      memoryLimits.push({ raw: memoryRaw, bytes });
-    }
-
+    if (directory === CGROUP_V2_ROOT && cpuRaw === null && memoryRaw === null) break;
+    const cpuLimit = cpuQuota(cpuRaw);
+    const bytes = memoryLimit(memoryRaw);
+    if (cpuLimit === null || bytes === null) return unknown;
+    if (cpuLimit < cpu.limit) cpu = { raw: cpuRaw, limit: cpuLimit };
+    if (bytes < memory.limit) memory = { raw: memoryRaw, limit: bytes };
     if (directory === CGROUP_V2_ROOT) break;
-    const parent = dirname(directory);
-    if (!parent.startsWith(CGROUP_V2_ROOT)) return { cgroupCpuMax: null, cgroupMemoryMax: null };
   }
-
-  return {
-    cgroupCpuMax: cpuLimits.sort((a, b) => a.quota - b.quota)[0]?.raw ?? null,
-    cgroupMemoryMax: memoryLimits.sort((a, b) => a.bytes - b.bytes)[0]?.raw ?? null,
-  };
+  return { cgroupCpuMax: cpu.raw?.trim() ?? null, cgroupMemoryMax: memory.raw?.trim() ?? null };
 }
 
-/** The host facts the report's environment records (besides node, sqlite and the timer resolution). */
+/**
+ * The host facts the report's environment records (besides node, sqlite and the
+ * timer resolution). `readFile` returns null for a file that does not exist.
+ */
 export function hostFacts(readFile: (path: string) => string | null): {
   platform: string;
   arch: string;
@@ -854,14 +872,7 @@ export function hostFacts(readFile: (path: string) => string | null): {
   cgroupSwapMax: string | null;
   cpuAffinity: string;
 } {
-  const read = (path: string): string | null => {
-    try {
-      return readFile(path);
-    } catch {
-      return null;
-    }
-  };
-  const cgroup = cgroupDirectory(read);
+  const cgroup = cgroupDirectory(readFile);
   return {
     platform: platform(),
     arch: arch(),
@@ -869,40 +880,32 @@ export function hostFacts(readFile: (path: string) => string | null): {
     cpuModel: cpus()[0]?.model.trim() || 'unknown',
     logicalCpus: cpus().length,
     totalMemoryBytes: totalmem(),
-    ...effectiveCgroupLimits(read),
-    cgroupSwapMax: cgroup === null ? null : (read(join(cgroup, 'memory.swap.max'))?.trim() ?? null),
-    cpuAffinity: read('/proc/self/status')?.match(/^Cpus_allowed_list:\s*(.+)$/m)?.[1] ?? 'unknown',
+    ...effectiveCgroupLimits(readFile),
+    cgroupSwapMax: cgroup === null ? null : (readFile(join(cgroup, 'memory.swap.max'))?.trim() ?? null),
+    cpuAffinity: readFile('/proc/self/status')?.match(/^Cpus_allowed_list:\s*(.+)$/m)?.[1] ?? 'unknown',
   };
 }
 
 export interface VisibleProfileInput {
   passed: boolean;
-  environment: Pick<BenchReport['environment'], 'cgroupCpuMax' | 'cgroupMemoryMax' | 'bundleSha256'>;
+  environment: Pick<BenchReport['environment'], 'cgroupCpuMax' | 'cgroupMemoryMax' | 'cpuAffinity' | 'bundleSha256'>;
   http: Pick<
     BenchReport['http'],
     'paced' | 'intervalMs' | 'warmupRequests' | 'measuredRequests' | 'warmupErrors' | 'errors' | 'elapsedMs'
   > & { routes: BenchReport['http']['routes'] };
 }
 
-function cpuQuota(raw: string | null): number | null {
-  if (raw === null) return null;
-  const parts = raw.trim().split(/\s+/);
-  if (parts.length !== 2 || parts[0] === 'max') return null;
-  const quota = Number(parts[0]);
-  const period = Number(parts[1]);
-  if (!Number.isSafeInteger(quota) || !Number.isSafeInteger(period) || quota <= 0 || period <= 0) return null;
-  return quota / period;
-}
-
 /** Violations of the published M6.2.3 2-vCPU/2-GiB paced profile. */
 export function visibleProfileErrors(report: VisibleProfileInput): string[] {
   const errors: string[] = [];
   if (!report.passed) errors.push('the full benchmark report verdict must pass');
-  const cpus = cpuQuota(report.environment.cgroupCpuMax);
-  if (cpus !== 2) errors.push(`visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed ${cpus ?? 'unavailable'})`);
-  const memory = report.environment.cgroupMemoryMax;
-  if (memory === null || !/^[0-9]+$/.test(memory.trim()) || Number(memory.trim()) !== 2 * 1024 ** 3)
+  const cpuMax = report.environment.cgroupCpuMax;
+  if (cpuQuota(cpuMax) !== 2)
+    errors.push(`visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed ${cpuMax ?? 'unavailable'})`);
+  if (memoryLimit(report.environment.cgroupMemoryMax) !== 2 * 1024 ** 3)
     errors.push('visible cgroup-v2 memory.max must be exactly 2147483648 bytes (2 GiB)');
+  if (affinityCount(report.environment.cpuAffinity) !== 2)
+    errors.push(`the process must be pinned to exactly 2 CPUs (observed ${report.environment.cpuAffinity})`);
   if (report.http.paced !== true || report.http.intervalMs !== PACED_INTERVAL_MS)
     errors.push('HTTP requests must be paced every 100 ms (10 requests/second)');
   if (report.http.warmupRequests !== 300)
@@ -1007,7 +1010,9 @@ function reproduce(): string[] {
   return [
     '```sh',
     'run_root="work/bench/m6-$(date -u +%Y%m%dT%H%M%SZ)"',
-    'systemd-run --user --scope -p CPUQuota=200% -p MemoryMax=2G -p MemorySwapMax=0 -- taskset --cpu-list 0,1 npx tsx scripts/benchmark-read-models.ts --paced --require-visible-profile --no-docs --out "$run_root/visible-profile/read-models.json"',
+    'npx tsx scripts/build-server.ts',
+    'run="systemd-run --user --scope -p CPUQuota=200% -p MemoryMax=2G -p MemorySwapMax=0 -- taskset --cpu-list 0,1 npx tsx scripts/benchmark-read-models.ts --paced --require-visible-profile --no-docs --out $run_root/visible-profile/read-models.json"',
+    'ATMUSIC_BENCH_COMMAND="$run" sh -c "$run"  # the report records the whole command',
     'npx tsx scripts/benchmark-read-models.ts --paced --no-docs --out "$run_root/paced/read-models.json"  # paced local measurement; not M6.2.3 acceptance',
     'npx tsx scripts/benchmark-read-models.ts --no-docs --out "$run_root/unpaced/read-models.json"  # unpaced repository-gate run; never M6.2.3 acceptance',
     '```',

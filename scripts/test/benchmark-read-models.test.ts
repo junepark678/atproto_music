@@ -1,9 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { effectiveCgroupLimits, main, type VisibleProfileInput, visibleProfileErrors } from '../benchmark-read-models';
+import {
+  effectiveCgroupLimits,
+  hostFacts,
+  main,
+  type VisibleProfileInput,
+  visibleProfileErrors,
+} from '../benchmark-read-models';
 
 const valid: VisibleProfileInput = {
   passed: true,
-  environment: { cgroupCpuMax: '200000 100000', cgroupMemoryMax: '2147483648', bundleSha256: 'a'.repeat(64) },
+  environment: {
+    cgroupCpuMax: '200000 100000',
+    cgroupMemoryMax: '2147483648',
+    cpuAffinity: '0-1',
+    bundleSha256: 'a'.repeat(64),
+  },
   http: {
     paced: true,
     intervalMs: 100,
@@ -35,7 +46,7 @@ describe('M6.2.3 visible process-profile subgate', () => {
     const rejected = visibleProfileErrors({
       ...valid,
       passed: false,
-      environment: { cgroupCpuMax: 'max 100000', cgroupMemoryMax: 'max', bundleSha256: 'a'.repeat(64) },
+      environment: { ...valid.environment, cgroupCpuMax: 'max 100000', cgroupMemoryMax: 'max' },
       http: {
         ...valid.http,
         paced: false,
@@ -49,7 +60,7 @@ describe('M6.2.3 visible process-profile subgate', () => {
     });
     expect(rejected).toEqual([
       'the full benchmark report verdict must pass',
-      'visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed unavailable)',
+      'visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed max 100000)',
       'visible cgroup-v2 memory.max must be exactly 2147483648 bytes (2 GiB)',
       'HTTP requests must be paced every 100 ms (10 requests/second)',
       'HTTP warmup must be exactly 300 requests (30 seconds at 10 requests/second)',
@@ -123,15 +134,56 @@ describe('M6.2.3 visible process-profile subgate', () => {
     files.set('/sys/fs/cgroup/slice/scope/memory.max', '2147483648');
   });
 
-  it('rejects fractional CPU quotas and malformed cgroup values', () => {
+  it.each([
+    ['150000 100000', '2G'],
+    ['2e5 1e5', '2147483648.0'],
+    ['0x30d40 0x186a0', '0x80000000'],
+    [null, null],
+  ])('rejects a cpu.max of %s and a memory.max of %s', (cgroupCpuMax, cgroupMemoryMax) => {
     const errors = visibleProfileErrors({
       ...valid,
-      environment: { cgroupCpuMax: '150000 100000', cgroupMemoryMax: '2G', bundleSha256: 'a'.repeat(64) },
+      environment: { ...valid.environment, cgroupCpuMax, cgroupMemoryMax },
     });
     expect(errors).toEqual([
-      'visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed 1.5)',
+      `visible cgroup-v2 CPU quota must be exactly 2 vCPU (observed ${cgroupCpuMax ?? 'unavailable'})`,
       'visible cgroup-v2 memory.max must be exactly 2147483648 bytes (2 GiB)',
     ]);
+    const files: Record<string, string | null> = {
+      '/proc/self/cgroup': '0::/scope',
+      '/sys/fs/cgroup/scope/cpu.max': '200000 100000',
+      '/sys/fs/cgroup/scope/memory.max': '2147483648',
+    };
+    const unknown = { cgroupCpuMax: null, cgroupMemoryMax: null };
+    if (cgroupCpuMax !== '150000 100000') {
+      const cpu = { ...files, '/sys/fs/cgroup/scope/cpu.max': cgroupCpuMax };
+      expect(effectiveCgroupLimits((path) => cpu[path as keyof typeof cpu] ?? null)).toEqual(unknown);
+    }
+    const memory = { ...files, '/sys/fs/cgroup/scope/memory.max': cgroupMemoryMax };
+    expect(effectiveCgroupLimits((path) => memory[path as keyof typeof memory] ?? null)).toEqual(unknown);
+  });
+
+  it.each(['3,7', '4-5'])('accepts the two-CPU affinity %s', (cpuAffinity) => {
+    expect(visibleProfileErrors({ ...valid, environment: { ...valid.environment, cpuAffinity } })).toEqual([]);
+  });
+
+  it.each(['0', '0-2', '0-1,4', '0,0', 'unknown', ''])('rejects the CPU affinity %j', (cpuAffinity) => {
+    expect(visibleProfileErrors({ ...valid, environment: { ...valid.environment, cpuAffinity } })).toEqual([
+      `the process must be pinned to exactly 2 CPUs (observed ${cpuAffinity})`,
+    ]);
+  });
+
+  it('fails instead of reporting no limit when a root limit file cannot be read', () => {
+    const files = new Map([
+      ['/proc/self/cgroup', '0::/scope'],
+      ['/sys/fs/cgroup/scope/cpu.max', '200000 100000'],
+      ['/sys/fs/cgroup/scope/memory.max', '2147483648'],
+    ]);
+    const denied = Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    const readFile = (path: string) => {
+      if (path === '/sys/fs/cgroup/cpu.max') throw denied;
+      return files.get(path) ?? null;
+    };
+    expect(() => hostFacts(readFile)).toThrow(denied);
   });
 
   it('rejects a route that misses its own request-count, error, or p95 requirement', () => {

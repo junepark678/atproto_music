@@ -28,7 +28,15 @@ import {
   REPORT_SCHEMA_ID,
 } from '../scripts/benchmark-read-models.ts';
 
-const readIfPresent = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8').trim() : null);
+/** null only when the file does not exist: an unreadable limit must not look like no limit. */
+function readIfPresent(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8').trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
 const bundle = `${REPO_ROOT}/worker/dist/node/main.mjs`;
 
 export default defineConfig({
