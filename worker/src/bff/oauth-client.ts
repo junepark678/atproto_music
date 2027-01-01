@@ -525,12 +525,8 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       } else {
         handle = normalizeHandleInput(input);
         did = await deps.identity.resolveHandle(handle);
-        if (deps.identity.resolveDidForHandle === undefined) {
-          throw new OAuthFlowError('oauth_upstream', 'fresh handle verification is unavailable');
-        }
-        const identity = await deps.identity.resolveDidForHandle(did, handle);
-        if (identity.did !== did || identity.handle !== handle) {
-          throw new OAuthFlowError('handle_unresolved', 'the handle does not verify the resolved DID');
+        if ((await deps.identity.resolveDid(did, { fresh: true })).handle !== handle) {
+          throw new OAuthFlowError('handle_unresolved', 'the DID document does not verify the handle');
         }
       }
     } catch (error) {

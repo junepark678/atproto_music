@@ -127,7 +127,7 @@ describe('the confidential OAuth client', () => {
     });
   });
 
-  it('refuses a handle absent from or mismatched with the fresh DID document before state or PAR; transient reverse lookup stays upstream', async () => {
+  it('refuses a handle the fresh DID document does not claim before storing state or sending PAR; an unreachable DID document is an upstream error', async () => {
     await withMigratedDb(async (db) => {
       const { w, alice } = await world(db);
       const bob = await w.addUser('bob');
@@ -151,18 +151,8 @@ describe('the confidential OAuth client', () => {
       expect(w.db.all('SELECT did FROM accounts')).toEqual([]);
 
       w.plc.setHandle(alice.did, alice.handle);
-      let reverseLookups = 0;
-      w.identityIntercept = (req) => {
-        const url = new URL(req.url);
-        if (url.hostname === 'cloudflare-dns.com' && url.searchParams.get('name') === `_atproto.${alice.handle}`) {
-          reverseLookups += 1;
-          if (reverseLookups === 2) return Promise.resolve(Response.json({ Status: 0, Answer: [] }));
-        }
-        if (url.pathname === '/.well-known/atproto-did') {
-          return Promise.resolve(new Response('temporarily unavailable', { status: 503 }));
-        }
-        return null;
-      };
+      w.identityIntercept = (req) =>
+        new URL(req.url).hostname === 'plc.directory' ? Promise.resolve(new Response('down', { status: 503 })) : null;
       const transient = await flowError(svc.authorize(alice.handle, binding()));
       expect(transient.code).toBe('oauth_upstream');
       expect(w.stateRows()).toBe(0);

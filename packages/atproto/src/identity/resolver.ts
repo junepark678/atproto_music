@@ -20,7 +20,7 @@ import type { Clock } from '@atmusic/core/deps';
 import { createSafeFetch, type DeadlineTimer, systemTimer } from '../net/safe-fetch';
 import { isFixtureTransport } from '../net/url-policy';
 import { fetchTransport, type Transport } from '../transport';
-import { claimedHandle, createDidDocumentFetcher, didDocumentUrl, parseIdentityDocument } from './did-doc';
+import { createDidDocumentFetcher, didDocumentUrl, parseIdentityDocument } from './did-doc';
 import { createHandleResolver } from './handle';
 import type { IdentityResolver, ResolvedIdentity } from './types';
 
@@ -58,16 +58,10 @@ export function createIdentityResolver(options: IdentityResolverOptions): Identi
   const handles = createHandleResolver({ transport, clock, timer, safeFetch });
   const cache = options.cache;
 
-  async function fetchIdentity(did: string, expectedHandle?: string): Promise<ResolvedIdentity> {
+  async function fetchIdentity(did: string): Promise<ResolvedIdentity> {
     const { doc, json } = await documents.fetch(did);
     const parsed = parseIdentityDocument(doc, { fixture });
-    const claim = claimedHandle(doc);
-    const handle =
-      expectedHandle === undefined
-        ? await handles.verifyHandle(did, doc)
-        : claim !== expectedHandle
-          ? null
-          : await handles.verifyHandleStrict(did, doc);
+    const handle = await handles.verifyHandle(did, doc);
     const identity: ResolvedIdentity = {
       did,
       pds: parsed.pds,
@@ -87,10 +81,6 @@ export function createIdentityResolver(options: IdentityResolverOptions): Identi
         if (hit !== null && hit.did === did) return hit;
       }
       return fetchIdentity(did);
-    },
-    async resolveDidForHandle(did, handle) {
-      didDocumentUrl(did);
-      return fetchIdentity(did, handle);
     },
     resolveHandle: (handle) => handles.resolveHandle(handle),
   };

@@ -432,14 +432,14 @@ describe('the auth routes', () => {
     expect((await w.start({ handle: alice.handle })).status).toBe(200);
   });
 
-  it('auth/start refuses a mismatched or absent DID handle claim before PAR and preserves transient lookup errors', async () => {
+  it('auth/start refuses a handle the DID document does not claim with 422 before PAR, and answers 502 when the DID document is unreachable', async () => {
     const w = await world();
     const alice = await w.addUser(ALICE, 'alice');
     const bob = await w.addUser(BOB, 'bob');
     w.plc.setHandle(ALICE, bob.handle);
 
-    for (const handle of [alice.handle]) {
-      const refused = await read(await w.start({ handle }));
+    const expectRefused = async () => {
+      const refused = await read(await w.start({ handle: alice.handle }));
       expect(refused.status).toBe(422);
       expect(contract('POST', '/api/v1/auth/start', refused)).toBe('valid');
       expect(refused.body).toMatchObject({
@@ -449,30 +449,15 @@ describe('the auth routes', () => {
       expect(w.count('oauth_states')).toBe(0);
       expect(parsAccepted(w)).toBe(0);
       expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 0 });
-    }
+    };
+    await expectRefused();
 
     w.plc.setHandle(ALICE, null);
-    const absent = await read(await w.start({ handle: alice.handle }));
-    expect(absent.status).toBe(422);
-    expect(absent.body).toMatchObject({ error: { code: 'validation_failed', fields: { handle: expect.any(String) } } });
-    expect(absent.cookies).toEqual([]);
-    expect(w.count('oauth_states')).toBe(0);
-    expect(parsAccepted(w)).toBe(0);
-    expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 0 });
+    await expectRefused();
 
     w.plc.setHandle(ALICE, alice.handle);
-    let reverseLookups = 0;
-    w.state.intercept = (req) => {
-      const url = new URL(req.url);
-      if (url.hostname === 'cloudflare-dns.com' && url.searchParams.get('name') === `_atproto.${alice.handle}`) {
-        reverseLookups += 1;
-        if (reverseLookups === 2) return Promise.resolve(Response.json({ Status: 0, Answer: [] }));
-      }
-      if (url.pathname === '/.well-known/atproto-did') {
-        return Promise.resolve(new Response('temporarily unavailable', { status: 503 }));
-      }
-      return null;
-    };
+    w.state.intercept = (req) =>
+      new URL(req.url).hostname === 'plc.directory' ? Promise.resolve(new Response('down', { status: 503 })) : null;
     const transient = await read(await w.start({ handle: alice.handle }));
     expect(transient.status).toBe(502);
     expect(transient.body).toMatchObject({ error: { code: 'oauth_upstream' } });

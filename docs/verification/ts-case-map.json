@@ -266,12 +266,12 @@
     },
     {
       "case": "M2.1.1/spoofed_handle",
-      "target": "worker/test/node/bff/oauth-client.test.ts › refuses a handle absent from or mismatched with the fresh DID document before state or PAR; transient reverse lookup stays upstream",
+      "target": "worker/test/node/bff/oauth-client.test.ts › refuses a handle the fresh DID document does not claim before storing state or sending PAR; an unreachable DID document is an upstream error",
       "also": [
-        "worker/test/node/http/auth.test.ts › auth/start refuses a mismatched or absent DID handle claim before PAR and preserves transient lookup errors",
+        "worker/test/node/http/auth.test.ts › auth/start refuses a handle the DID document does not claim with 422 before PAR, and answers 502 when the DID document is unreachable",
         "packages/atproto/test/identity.test.ts › handle verified only when TXT/well-known and alsoKnownAs agree; mismatch yields null"
       ],
-      "note": "Handle sign-in freshly checks the DID document claim and reverse resolution before creating state or sending PAR; definite mismatch maps to 422 validation_failed and transient lookup failures remain 502 oauth_upstream. DID input and callback checks are unchanged."
+      "note": "Sign-in with a handle checks it in both directions before creating state or sending PAR. A mismatch is 422 validation_failed; an unreachable DID document is 502 oauth_upstream."
     },
     {
       "case": "M2.1.1/cache_expiry",

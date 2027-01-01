@@ -408,10 +408,6 @@ export async function createWorld(db: Db, o: WorldOptions = {}) {
       world.identityCalls.push({ did, fresh: opts?.fresh === true });
       return base.resolveDid(did, opts);
     },
-    resolveDidForHandle(did, handle) {
-      world.identityCalls.push({ did, fresh: true });
-      return base.resolveDidForHandle!(did, handle);
-    },
     resolveHandle: (handle) => base.resolveHandle(handle),
   };
   return world;
