@@ -654,9 +654,13 @@
      "worker/test/node/outbox/ingress.test.ts › the daily cap counts accepted listens per DID over a rolling 24 h and reports over-cap entries without creating operations",
      "worker/test/node/outbox/ingress.test.ts › a throw after the operation insert rolls back the listen key and forward rows",
      "worker/test/node/outbox/retry.test.ts › retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After: 20 gives 20 s; exactly 10 attempts and no 11th PDS request",
+     "worker/test/node/outbox/retry.test.ts › one create retries 500 at +1s, then 429 Retry-After 20 at +20s, then succeeds",
+     "worker/test/node/outbox/retry.test.ts › a PDS that times out on every attempt ends the operation as failed after exactly 10 attempts, also across a restart",
+     "worker/test/node/outbox/retry.test.ts › nonrecoverable PDS error fails the operation after exactly one request",
      "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome",
      "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
      "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it",
+     "worker/test/node/outbox/delete.test.ts › deleting an already absent record succeeds repeatedly and never exposes a public row",
      "worker/test/node/outbox/follows.test.ts › follow rkey is f+hex(sha256(subject)); unfollow deletes every matching listed record and keeps unrelated ones; PUT, DELETE, PUT run in order",
      "worker/test/node/outbox/settings.test.ts › disable writes settings/self {indexing:disabled} then notifies; enable writes indexing:enabled at a newer revision",
      "worker/test/node/outbox/loves.test.ts › a second love for the same (artist_key, track_key) succeeds without a new record; unlove deletes every matching listed love",
@@ -1337,7 +1341,9 @@
      "worker/test/node/journey/secret-logs.test.ts › with sessions, sk values, app passwords, ListenBrainz tokens and linked credentials seeded, no public /api/v1, /2.0 or /1 response body in the journeys contains any of those values",
      "worker/test/node/features.test.ts › every outbound consumer of the production composition receives the injected spy transport, and leaving it out of any one consumer makes the test fail",
      "worker/test/node/features.test.ts › the production features register the six extension timers in EXTENSION_TIMER_NAMES order and run reconcileSignInPolicy once at startup before listen",
-     "worker/test/node/journey/follow-journey.test.ts › queued and published-but-unverified follows are excluded from following feed; verified follow includes Bob and global feed never changes"
+     "worker/test/node/journey/follow-journey.test.ts › queued and published-but-unverified follows are excluded from following feed; verified follow includes Bob and global feed never changes",
+     "worker/test/node/journey/follow-journey.test.ts › public_lists: followers and following hold the confirmed Alice edge while Carol → Bob is queued or published but unverified",
+     "worker/test/node/journey/follow-journey.test.ts › upstream_offline: with the PDS and Jetstream down, a write stays queued with bounded requests, health is 200 and the feed says stale"
     ]
    },
    {

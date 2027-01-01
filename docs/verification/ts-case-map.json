@@ -551,16 +551,23 @@
     },
     {
       "case": "M3.2.2/transient_schedule",
-      "target": "worker/test/node/outbox/retry.test.ts › retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After: 20 gives 20 s; exactly 10 attempts and no 11th PDS request"
+      "target": "worker/test/node/outbox/retry.test.ts › one create retries 500 at +1s, then 429 Retry-After 20 at +20s, then succeeds",
+      "also": [
+        "worker/test/node/outbox/retry.test.ts › retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After: 20 gives 20 s; exactly 10 attempts and no 11th PDS request"
+      ]
     },
     {
       "case": "M3.2.2/terminal_attempt",
-      "target": "worker/test/node/outbox/retry.test.ts › retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After: 20 gives 20 s; exactly 10 attempts and no 11th PDS request"
+      "target": "worker/test/node/outbox/retry.test.ts › a PDS that times out on every attempt ends the operation as failed after exactly 10 attempts, also across a restart",
+      "also": [
+        "worker/test/node/outbox/retry.test.ts › retry delays are 1, 2, 4 ... s capped at 300 s with zero jitter; Retry-After: 20 gives 20 s; exactly 10 attempts and no 11th PDS request"
+      ]
     },
     {
       "case": "M3.2.2/permanent_error",
-      "target": "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
+      "target": "worker/test/node/outbox/retry.test.ts › nonrecoverable PDS error fails the operation after exactly one request",
       "also": [
+        "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
         "packages/core/test/write-policy.test.ts › classify maps 429/5xx/network to transient and RecordAlreadyExists to ambiguous_create"
       ]
     },
@@ -601,11 +608,14 @@
     },
     {
       "case": "M3.3.2/already_absent",
-      "target": "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it"
+      "target": "worker/test/node/outbox/delete.test.ts › deleting an already absent record succeeds repeatedly and never exposes a public row",
+      "also": [
+        "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it"
+      ]
     },
     {
       "case": "M3.3.2/create_in_flight",
-      "target": "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it",
+      "target": "worker/test/node/outbox/delete.test.ts › a still-queued create cancelled at removal sends nothing to the PDS and deletes its listen key and unsent forward rows; a running create gets a delete chained after it",
       "note": "A12 predecessor ordering; the A13 owner overlay remains in the web client, and the current Node server also has a query-time local delete overlay."
     },
     {
@@ -865,7 +875,10 @@
     },
     {
       "case": "M4.4.2/signature_failure",
-      "target": "worker/test/acceptance/federation.test.ts › bad signature / changed block / wrong MST path leave projection and cursor byte-identical"
+      "target": "worker/test/acceptance/federation.test.ts › bad signature / changed block / wrong MST path leave projection and cursor byte-identical",
+      "also": [
+        "worker/test/acceptance/federation.test.ts › bad signature records its exact retry state and recovers to an indexed record"
+      ]
     },
     {
       "case": "M4.4.2/worker_restart",
@@ -1019,6 +1032,7 @@
       "case": "M5.3.2/public_lists",
       "target": "worker/test/read/profile.test.ts › Alice followers 0 following 1; Bob followers 1 following 0; Carol 0/0",
       "also": [
+        "worker/test/node/journey/follow-journey.test.ts › public_lists: followers and following hold the confirmed Alice edge while Carol → Bob is queued or published but unverified",
         "worker/test/acceptance/read-model-acceptance.test.ts › follower/following counts Alice 0/1, Bob 1/0, Carol 0/0"
       ],
       "note": "ADR 0005: queued follow intent exists in the server outbox, not the public indexed edge list."
@@ -1200,8 +1214,9 @@
     },
     {
       "case": "M6.2.2/upstream_offline",
-      "target": "worker/test/storage/status.test.ts › socket disconnected >5min reports stale",
+      "target": "worker/test/node/journey/follow-journey.test.ts › upstream_offline: with the PDS and Jetstream down, a write stays queued with bounded requests, health is 200 and the feed says stale",
       "also": [
+        "worker/test/storage/status.test.ts › socket disconnected >5min reports stale",
         "worker/test/http/health-meta.test.ts › ready 200 and meta indexing stale while the index reports the socket disconnected"
       ]
     },
