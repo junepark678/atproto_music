@@ -20,6 +20,24 @@ Deployment values: the public origin `https://music.214510.xyz` (so the OAuth `c
 - `loginctl enable-linger` for your user, so the user manager (and atmusic) starts at boot without a login. It is allowed for yourself without authentication on this host (polkit `set-self-linger`).
 - A way for public traffic to reach the port: [exposure.md](exposure.md) (Cloudflare Tunnel recommended).
 
+### Outbound connections
+
+The server opens these connections itself. A firewall that filters outbound traffic must allow them; all use TLS on port 443. The host's own DNS must work too: every connection looks its name up there, and connects only to a public address.
+
+| Destination | For | Setting |
+|---|---|---|
+| `plc.directory` | `did:plc` identities | fixed |
+| `cloudflare-dns.com` | DNS over HTTPS: handle records, and an extra address check before identity documents and repository data are fetched | fixed |
+| Any public host | each user's PDS and its sign-in server, `did:web` documents and `/.well-known/atproto-did` | chosen by the accounts that are signed in or indexed; private, loopback and link-local addresses, IP literals and other ports are refused |
+| `jetstream.us-east.bsky.network`, `jetstream.us-west.bsky.network` (WebSocket) | new records | `JETSTREAM_URLS` |
+| `relay1.us-east.bsky.network` | finding accounts that have music records | `RELAY_URL` |
+| `ws.audioscrobbler.com` | Last.fm linking, forwarding and imports | `LASTFM_API_ROOT` |
+| `api.listenbrainz.org` | ListenBrainz linking, forwarding and imports | `LISTENBRAINZ_API_ROOT` |
+| `musicbrainz.org` | recording metadata | `MUSICBRAINZ_API_ROOT`, `MUSICBRAINZ_ENABLED` |
+| `coverartarchive.org`, `archive.org` and its subdomains | cover art | `COVER_ART_ARCHIVE_ROOT` |
+
+Visitors need a public DNS name with a valid HTTPS certificate for the origin in `ATMUSIC_PUBLIC_ORIGIN`: other servers fetch the sign-in metadata from it. [exposure.md](exposure.md) covers that, and the connection `cloudflared` opens. Updates also need `github.com`, `api.github.com` and `registry.npmjs.org`.
+
 ## First install
 
 1. **Configuration.** `install -d -m 0700 ~/.config/atmusic`, copy `config/atmusic.env.example` to `~/.config/atmusic/atmusic.env`, and set at least `ATMUSIC_CLIENT_IP_HEADER` (per [exposure.md](exposure.md)), `ATMUSIC_SIGNIN_DIDS` (your DID: sign-in is an allowlist by default), `LEXICON_PREFIX`, `JETSTREAM_URLS` and `RELAY_URL`. `ATMUSIC_PUBLIC_ORIGIN` and `ATMUSIC_LISTEN` come from the unit.
@@ -79,6 +97,49 @@ older release can run only if the schema floor allows it (ADR 0005 §3.2). Never
 restore a backup to roll back code.
 
 Old releases can be removed with `git -C <checkout> worktree remove ~/.local/lib/atmusic/releases/<sha>` once you no longer want to roll back to them.
+
+### Migrate without serving
+
+`main.mjs --migrate-only` applies pending migrations and exits without serving.
+An upgrade does not need it, because startup migrates too. Use it to rehearse a
+migration on a copy of the database.
+
+First make a disposable copy of the database and an environment file whose `ATMUSIC_DB` and `ATMUSIC_BACKUP_DIR` point into that rehearsal directory. Use a separate state directory and a copy of the encrypted credential. The command below creates a transient user unit with the service's environment file and credential handling; it must reference only those rehearsal copies:
+
+```sh
+release="$HOME/.local/lib/atmusic/current"
+rehearsal="$HOME/.local/state/atmusic-rehearsal"
+systemd-run --user --wait --collect --unit=atmusic-migrate-rehearsal \
+  --property="WorkingDirectory=$release" \
+  --property='Environment=NODE_ENV=production ATMUSIC_LISTEN=127.2.0.1:8888 ATMUSIC_PUBLIC_ORIGIN=https://music.214510.xyz' \
+  --property="EnvironmentFile=$rehearsal/atmusic.env" \
+  --property='UnsetEnvironment=NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS NODE_USE_ENV_PROXY NODE_PATH HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR' \
+  --property=StateDirectory=atmusic-rehearsal \
+  --property=RuntimeDirectory=atmusic-rehearsal \
+  --property="LoadCredentialEncrypted=secrets:$rehearsal/secrets.cred" \
+  /usr/bin/node "$release/worker/dist/node/main.mjs" --migrate-only
+```
+
+The rehearsal environment file must set both database and backup paths under `$rehearsal`; set any other path-valued `ATMUSIC_*` entries there to rehearsal-owned paths too. Do not use the production `atmusic.env`, `secrets.cred`, database, state directory, or backup directory for this rehearsal. The automatic pre-migration backup uses the configured backup directory and applies the normal backup retention policy.
+
+To migrate the production database offline, disable the deploy timer and hold
+the deployment lock the way the [rollback procedure](../releases.md#rollback)
+does. Then stop both units, so socket activation cannot accept connections:
+
+```sh
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/atmusic"
+systemctl --user stop atmusic.socket atmusic.service
+systemd-run --user --wait --collect --unit=atmusic-migrate-production \
+  --property="WorkingDirectory=$HOME/.local/lib/atmusic/current" \
+  --property='Environment=NODE_ENV=production ATMUSIC_LISTEN=127.2.0.1:8888 ATMUSIC_PUBLIC_ORIGIN=https://music.214510.xyz' \
+  --property="EnvironmentFile=$config_dir/atmusic.env" \
+  --property='UnsetEnvironment=NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS NODE_USE_ENV_PROXY NODE_PATH HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR' \
+  --property=StateDirectory=atmusic --property=RuntimeDirectory=atmusic \
+  --property="LoadCredentialEncrypted=secrets:$config_dir/secrets.cred" \
+  /usr/bin/node "$HOME/.local/lib/atmusic/current/worker/dist/node/main.mjs" --migrate-only
+```
+
+The command validates configuration and secrets, takes the exclusive database lock, makes the normal pre-migration backup when the database has an older schema, applies pending migrations, closes the database and exits. It does not bind either socket, start background work or notify systemd readiness. A missing database is refused; include `--init` only for an intentional first database creation. Exit 0 means migration completed or was already current; 78 means configuration or backup-space refusal, 75 means another process holds the database, and 1 means another database or migration failure. After a successful migration, start the units again and enable the timer.
 
 ## Follow master on an existing production host
 

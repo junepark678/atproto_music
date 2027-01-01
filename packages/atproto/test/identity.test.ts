@@ -656,6 +656,13 @@ describe('identity resolution', () => {
 
     // (10) Nothing published anywhere → handle_not_found; malformed handle → invalid_handle.
     await identityFailure(net.resolver.resolveHandle('nobody.test'), 'handle_not_found');
+    // A domain that does not exist is as definite, unless the TXT lookup itself
+    // failed: the handle may then be published in DNS only.
+    net.doh.nxdomain('typo.test');
+    await identityFailure(net.resolver.resolveHandle('typo.test'), 'handle_not_found');
+    net.doh.fail({ path: '_atproto.typo.test' }, { kind: 'status', status: 500 });
+    const unanswered = await rejection(net.resolver.resolveHandle('typo.test'));
+    expect(unanswered).toMatchObject({ code: 'blocked_destination', reason: 'no_answers' });
     await identityFailure(net.resolver.resolveHandle('not a handle'), 'invalid_handle');
 
     // (11) Reserved TLDs are refused before any lookup (the oracle's

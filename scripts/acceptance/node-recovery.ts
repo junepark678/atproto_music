@@ -15,11 +15,11 @@ export const REQUIRED_RECOVERY_TARGETS = [
   'scripts/test/node-recovery.test.ts › federation_process_recovery: second-PDS create/update/delete survive SIGKILL during proof and converge',
   'scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database',
   'scripts/test/node-recovery.test.ts › packaged_follow_feed_recovery: second-PDS create, update and delete persist through process restarts',
+  'scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint',
 ] as const;
 export const NOT_COVERED = [
   'browser BFF migration',
   'immediate local deletion tombstones',
-  'backup restore in this packaged journey',
   'full backend case-map closure',
   'constrained paced benchmark',
   'installer activation',

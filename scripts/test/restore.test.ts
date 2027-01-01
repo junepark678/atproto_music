@@ -166,6 +166,16 @@ function secretsWithoutE1(): Record<string, unknown> {
   return { ...testSecretsDocument(), encryptionKeys: [{ id: 'e2', key: Buffer.alloc(32, 0x7e).toString('base64') }] };
 }
 
+function secretsWithWrongE1(): Record<string, unknown> {
+  const document = testSecretsDocument();
+  return {
+    ...document,
+    encryptionKeys: (document.encryptionKeys as Array<{ id: string; key: string }>).map((key) =>
+      key.id === 'e1' ? { ...key, key: Buffer.alloc(32, 0x5a).toString('base64') } : key,
+    ),
+  };
+}
+
 function savedSession(did: string, refresh: string): never {
   return {
     dpopJwk: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y', d: 'd' },
@@ -3557,6 +3567,82 @@ describe('restore.ts', () => {
     forbidden.push(LASTFM_SK, 'refresh-a1', 'refresh-b1', 'access-');
     expect(forbidden.length).toBeGreaterThan(15);
     for (const needle of forbidden) expect(printed.includes(needle), needle.slice(0, 12)).toBe(false);
+  }, 60_000);
+
+  it('wrong_key_bytes: an existing encryption key id with different bytes fails decryption without altering sealed data, and the right key restores it afterward', async () => {
+    const world = await buildWorld();
+    corruptLive(world);
+    const wrongSecrets = join(world.dir, 'secrets-wrong-e1.json');
+    const wrongDoc = secretsWithWrongE1();
+    writeSecrets(wrongSecrets, wrongDoc);
+    const servicePort = await freePort();
+    const wrongSystemd = new FakeSystemd(world, { servicePort, secretsFile: wrongSecrets });
+    const args = [
+      '--db',
+      world.dbPath,
+      '--state-dir',
+      world.state,
+      '--accept-loss',
+      '--listen',
+      `127.0.0.1:${servicePort}`,
+    ];
+    const failedDecrypt = await restoreCli(world, wrongSystemd, ['--secrets', wrongSecrets, ...args]);
+    expect(failedDecrypt.code, `${failedDecrypt.stdout}\n${failedDecrypt.stderr}`).toBe(0);
+    expect(failedDecrypt.stdout).toContain('atmusic restore: ready');
+    expect(failedDecrypt.stdout).toContain('(e1)');
+    expect(failedDecrypt.stderr).toContain('sealed with key id e1');
+    const wrongServer = wrongSystemd.server as Started;
+    expect((await fetchReady(servicePort)).status).toBe(200);
+    expect(wrongServer.server.db.all('SELECT did, oauth_status FROM accounts ORDER BY did')).toEqual([
+      { did: DID_A, oauth_status: 'reauth_required' },
+      { did: DID_B, oauth_status: 'reauth_required' },
+    ]);
+    const sealed = wrongServer.server.db.one<{ ciphertext: ArrayBuffer; key_id: string }>(
+      'SELECT ciphertext, key_id FROM oauth_sessions WHERE did = ?',
+      DID_A,
+    );
+    const bytes = new Uint8Array(sealed?.ciphertext ?? new ArrayBuffer(0));
+    expect(sealed?.key_id).toBe('e1');
+    expect(Buffer.from(bytes).equals(Buffer.from(world.backupCiphertextA))).toBe(true);
+    const printed = `${failedDecrypt.stdout}\n${failedDecrypt.stderr}\n${wrongServer.logLines.join('\n')}`;
+    for (const value of [
+      Buffer.from(bytes).toString('hex'),
+      Buffer.from(bytes).toString('base64'),
+      Buffer.from(bytes).toString('base64url'),
+      Buffer.from(bytes.subarray(8, 24)).toString('hex'),
+      ...[wrongDoc, world.secretsDoc].flatMap((doc) =>
+        (doc.encryptionKeys as Array<{ id: string; key: string }>).map((key) => key.key),
+      ),
+      'refresh-a1',
+      'refresh-b1',
+      'access-',
+    ]) {
+      expect(printed.includes(value), value.slice(0, 12)).toBe(false);
+    }
+
+    await stopServer(wrongServer.server);
+    wrongSystemd.server = null;
+    rmSync(`${world.dbPath}.pre-restore`, { force: true });
+    const rightSystemd = new FakeSystemd(world, { servicePort, secretsFile: world.secretsFile });
+    const restored = await restoreCli(world, rightSystemd, ['--secrets', world.secretsFile, ...args]);
+    expect(restored.code, `${restored.stdout}\n${restored.stderr}`).toBe(0);
+    expect(restored.stdout).toContain('atmusic restore: ready');
+    const rightServer = rightSystemd.server as Started;
+    expect((await fetchReady(servicePort)).status).toBe(200);
+    const reopened = rightServer.server.db.one<{ ciphertext: ArrayBuffer; key_id: string }>(
+      'SELECT ciphertext, key_id FROM oauth_sessions WHERE did = ?',
+      DID_A,
+    );
+    expect(reopened?.key_id).toBe('e1');
+    expect(
+      JSON.parse(
+        boxOf(world.secretsDoc).box.openText(
+          'oauth-session',
+          new Uint8Array(reopened?.ciphertext ?? new ArrayBuffer(0)),
+          DID_A,
+        ),
+      ).tokenSet.sub,
+    ).toBe(DID_A);
   }, 60_000);
 
   it('with a readable live db, a sign-in, an app password and a sign-out that happened after the backup are all as they were live after restore, an account renamed after the backup keeps its new name, and the derived index rows come from the backup', async () => {

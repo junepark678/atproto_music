@@ -4,6 +4,7 @@ import { act } from 'preact/test-utils';
 import { onTestFinished, vi } from 'vitest';
 import { ApiClient } from '../../src/api/client';
 import { App } from '../../src/app';
+import { createDefaultServices, type ScreenServices, ServicesProvider } from '../../src/components/services';
 import type { Session } from '../../src/session/client';
 import { createAppState } from '../../src/state/store';
 
@@ -228,6 +229,27 @@ export function ownTest(signal: AbortSignal) {
   };
 }
 
+/** Real services whose only timer is `tick()`, which runs every ticker that is still active. */
+export function manualServices() {
+  const ticks = new Set<() => void>();
+  const services: ScreenServices = {
+    ...createDefaultServices(),
+    ticker: {
+      every(_ms, tick) {
+        ticks.add(tick);
+        return () => ticks.delete(tick);
+      },
+    },
+  };
+  return {
+    services,
+    active: () => ticks.size,
+    tick: () => {
+      for (const tick of [...ticks]) tick();
+    },
+  };
+}
+
 export async function settleRouteImport(): Promise<void> {
   await vi.dynamicImportSettled();
   await act(async () => undefined);
@@ -237,6 +259,7 @@ export function mountOwned(
   owner: OwnedTest,
   path: string,
   fetcher?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response | undefined>,
+  services?: ScreenServices,
 ) {
   owner.setUrl(path);
   const requests: string[] = [];
@@ -261,6 +284,7 @@ export function mountOwned(
   const state = createAppState({ api });
   const root = document.createElement('div');
   const registration = owner.registerRoot(root);
-  registration.mount(<App state={state} />);
+  const app = <App state={state} />;
+  registration.mount(services === undefined ? app : <ServicesProvider value={services}>{app}</ServicesProvider>);
   return { root, state, requests, cleanup: registration.cleanup };
 }

@@ -14,8 +14,10 @@
 // api/openapi.yaml), the database rows, the revocation journal and the fakes'
 // call logs and revocations.
 
+import { AsyncResource } from 'node:async_hooks';
 import { createHmac } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IdentityError } from '@atmusic/atproto/identity/resolver';
@@ -85,6 +87,11 @@ const SESSION_COOKIE = '__Host-atmusic_session';
 const CLEAR_BINDING = `${BINDING_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 const CLEAR_SESSION = `${SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 const BINDING_SET = /^__Host-atmusic_oauth=[0-9a-f]{64}; HttpOnly; Secure; SameSite=Lax; Path=\/; Max-Age=600$/;
+/** What a browser sends on the authorization server's top-level redirect. */
+const PAGE_LOAD = {
+  accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'sec-fetch-mode': 'navigate',
+};
 const SESSION_SET = /^__Host-atmusic_session=[0-9a-f]{64}; HttpOnly; Secure; SameSite=Lax; Path=\/; Max-Age=2592000$/;
 
 beforeEach(() => {
@@ -117,6 +124,8 @@ interface WorldOptions {
   /** Wraps the database compose gets (to record writes). */
   wrapDb?: (db: SqliteDb) => Db;
   timer?: DeadlineTimer;
+  /** Replaces the kick of the outbox timer after a sign-in unblocked operations. */
+  onAccountActive?: () => void;
 }
 
 interface Body {
@@ -135,6 +144,25 @@ async function read(res: Response): Promise<Body> {
     body: text !== '' && type.startsWith('application/json') ? JSON.parse(text) : text,
     cookies: res.headers.getSetCookie(),
   };
+}
+
+/** GET with exactly these headers: fetch() always sends its own `sec-fetch-mode: cors`. */
+function rawGet(app: TestApp, path: string, headers: Record<string, string>): Promise<Body> {
+  return new Promise((resolve, reject) => {
+    get(`${app.url}${path}`, { headers }, (res) => {
+      const answer = new Headers();
+      for (const [name, values] of Object.entries(res.headersDistinct)) {
+        for (const value of values ?? []) answer.append(name, value);
+      }
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        const status = res.statusCode ?? 0;
+        resolve(read(new Response(Buffer.concat(chunks), { status, headers: answer })));
+      });
+      res.on('error', reject);
+    }).on('error', reject);
+  });
 }
 
 /** The value a Set-Cookie list installs for `name` (non-empty), or null. */
@@ -186,6 +214,7 @@ async function world(o: WorldOptions = {}) {
         revocations,
         ...(o.signIn === undefined ? {} : { signIn: o.signIn }),
         ...(o.timer === undefined ? {} : { timer: o.timer }),
+        ...(o.onAccountActive === undefined ? {} : { onAccountActive: o.onAccountActive }),
       }),
     ];
     if (o.cookieMutations === true) {
@@ -285,6 +314,8 @@ async function world(o: WorldOptions = {}) {
     as,
     pds,
     plc,
+    doh,
+    key: keys.alice,
     revocations,
     secrets,
     state,
@@ -329,6 +360,10 @@ async function world(o: WorldOptions = {}) {
     },
     callback(path: string, binding: string | null) {
       return running.fetch(path, binding === null ? {} : { headers: { cookie: `${BINDING_COOKIE}=${binding}` } });
+    },
+    /** The callback as requested with exactly `headers` and the binding cookie. */
+    callbackWith(headers: Record<string, string>, path: string, binding: string | null) {
+      return rawGet(running, path, binding === null ? headers : { ...headers, cookie: `${BINDING_COOKIE}=${binding}` });
     },
     /** A full sign-in through the routes; returns the session cookie value. */
     async signIn(user: User): Promise<string> {
@@ -760,6 +795,72 @@ describe('the auth routes', () => {
     expect((reauth.body as { status: string }).status).toBe('reauth_required');
   });
 
+  it('a renamed account that signs in again has its new handle in the session at once, without a resolver read per session request', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    await w.signIn(alice);
+    const stored = () => w.db.one<{ handle: string | null }>('SELECT handle FROM users WHERE did = ?', ALICE)?.handle;
+    const sessionHandle = async (token: string) => {
+      const r = await read(await w.sessionGet(token));
+      expect(contract('GET', '/api/v1/auth/session', r)).toBe('valid');
+      return (r.body as { handle: string | null }).handle;
+    };
+    const rename = (handle: string): User => {
+      w.plc.register(ALICE, { signingKey: w.key, pds: w.pds.origin, handle });
+      w.doh.setTxt(`_atproto.${handle}`, [`did=${ALICE}`]);
+      w.as.addAccount(ALICE, { handle });
+      return { ...alice, handle };
+    };
+
+    // What the daily identity sweep left behind before the rename.
+    w.db.run("UPDATE users SET handle = 'alice.test' WHERE did = ?", ALICE);
+    const renamed = await w.signIn(rename('renamed.test'));
+    w.advance(10 * 60_000); // the identity cache has expired
+    const before = w.calls.entries.length;
+    expect(await sessionHandle(renamed)).toBe('renamed.test');
+    expect(w.calls.entries.length).toBe(before);
+    expect(stored()).toBe('renamed.test');
+
+    // The handle lookup of the callback fails: the former handle is not shown either.
+    const third = rename('third.test');
+    const { authorizeUrl, binding } = await w.begin(third.handle);
+    const back = await w.browse(authorizeUrl);
+    w.state.intercept = (req) =>
+      new URL(req.url).hostname === 'cloudflare-dns.com' && req.method === 'GET'
+        ? Promise.reject(new DOMException('The operation timed out.', 'TimeoutError'))
+        : null;
+    const answer = await read(await w.callback(back, binding));
+    expect(answer.status).toBe(303);
+    expect(await sessionHandle(cookieValue(answer.cookies, SESSION_COOKIE) as string)).toBeNull();
+    w.state.intercept = null;
+    expect(stored()).toBeNull();
+  });
+
+  it('a handle that moved to another account leaves the session and profile of its former holder when the new one signs in', async () => {
+    const w = await world({ signIn: { signinPolicy: 'allowlist', signinDids: [ALICE, BOB] } });
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    const aliceToken = await w.signIn(alice);
+    const bobToken = await w.signIn(bob);
+    w.db.run('UPDATE users SET active = 1');
+    const shown = async (did: string, token: string) => {
+      const session = await read(await w.sessionGet(token));
+      const profile = await read(await w.app.fetch(`/api/v1/users/${did}/profile`));
+      expect([session.status, profile.status]).toEqual([200, 200]);
+      return [(session.body as { handle: unknown }).handle, (profile.body as { handle: unknown }).handle];
+    };
+    expect(await shown(ALICE, aliceToken)).toEqual(['alice.test', 'alice.test']);
+    expect(await shown(BOB, bobToken)).toEqual(['bob.test', 'bob.test']);
+
+    // The handle moves while the identity cached for its former holder is still fresh.
+    w.plc.setHandle(BOB, alice.handle);
+    w.doh.setTxt(`_atproto.${alice.handle}`, [`did=${BOB}`]);
+    w.as.addAccount(BOB, { handle: alice.handle });
+    const moved = await w.signIn({ ...bob, handle: alice.handle });
+    expect(await shown(BOB, moved)).toEqual(['alice.test', 'alice.test']);
+    expect(await shown(ALICE, aliceToken)).toEqual([null, null]);
+  });
+
   it('GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry', async () => {
     const w = await world();
     const alice = await w.addUser(ALICE, 'alice');
@@ -1171,6 +1272,126 @@ describe('the auth routes', () => {
     expect(w.as.sessions(ALICE)).toHaveLength(afterFirst.as);
     expect(w.count('accounts', 'did = ?', BOB)).toBe(0);
     expect(w.count('oauth_states')).toBe(0);
+  });
+
+  it('a refused callback sends a page load to /signin with a short code and every other client the JSON refusal, with the same cookies and stored rows', async () => {
+    const policy: { signinPolicy: 'allowlist'; signinDids: string[] } = {
+      signinPolicy: 'allowlist',
+      signinDids: [ALICE, BOB],
+    };
+    const w = await world({ signIn: policy });
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    const path = async (flow: { authorizeUrl: string }) => w.browse(flow.authorizeUrl);
+
+    type Attempt = { path: string; binding: string | null };
+    const refusals: Array<{
+      page: string;
+      json: [number, string];
+      prepare: () => Promise<Attempt>;
+      restore?: () => void;
+    }> = [
+      {
+        page: 'expired',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => {
+          const flow = await w.begin(alice.handle);
+          const attempt = { path: await path(flow), binding: flow.binding };
+          w.advance(600_001);
+          return attempt;
+        },
+      },
+      {
+        // Consumed by a first use, here one without the binding cookie.
+        page: 'expired',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => {
+          const flow = await w.begin(alice.handle);
+          const attempt = { path: await path(flow), binding: flow.binding };
+          expect((await w.callback(attempt.path, null)).status).toBe(403);
+          return attempt;
+        },
+      },
+      {
+        page: 'expired',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => ({ path: await path(await w.begin(alice.handle)), binding: null }),
+      },
+      {
+        page: 'mismatch',
+        json: [403, 'oauth_binding_mismatch'],
+        prepare: async () => {
+          w.as.nextAuthorize({ sub: bob.did });
+          const flow = await w.begin(alice.handle);
+          return { path: await path(flow), binding: flow.binding };
+        },
+      },
+      {
+        page: 'not_allowed',
+        json: [403, 'signin_not_allowed'],
+        prepare: async () => {
+          const flow = await w.begin(bob.handle);
+          policy.signinDids = [ALICE];
+          return { path: await path(flow), binding: flow.binding };
+        },
+        restore: () => {
+          policy.signinDids = [ALICE, BOB];
+        },
+      },
+      {
+        page: 'provider',
+        json: [502, 'oauth_upstream'],
+        prepare: async () => {
+          const flow = await w.begin(alice.handle);
+          w.as.failOAuth('/oauth/token', 'server_error', 'fixture outage', 500);
+          return { path: await path(flow), binding: flow.binding };
+        },
+      },
+    ];
+
+    for (const { page, json, prepare, restore } of refusals) {
+      for (const headers of [PAGE_LOAD, { accept: 'application/json, Text/HTML; level=1; q=0.1' }]) {
+        const attempt = await prepare();
+        const r = await w.callbackWith(headers, attempt.path, attempt.binding);
+        restore?.();
+        expect([page, r.status, r.headers.get('location')]).toEqual([page, 303, `/signin?error=${page}`]);
+        expect(r.headers.get('cache-control')).toBe('no-store');
+        expect(r.cookies).toEqual([CLEAR_BINDING]);
+        expect(r.body).toBe('');
+      }
+      const clients: Array<Record<string, string>> = [
+        {},
+        { accept: 'application/json' },
+        { ...PAGE_LOAD, 'sec-fetch-mode': 'cors' },
+        { accept: 'application/json, text/html;q=0' },
+        { accept: 'text/html-sandboxed' },
+      ];
+      for (const headers of clients) {
+        const attempt = await prepare();
+        const r = await w.callbackWith(headers, attempt.path, attempt.binding);
+        restore?.();
+        expect([page, r.status, (r.body as { error: { code: string } }).error.code]).toEqual([page, ...json]);
+        expect(contract('GET', '/oauth/callback', r)).toBe('valid');
+        expect(r.cookies).toEqual([CLEAR_BINDING]);
+      }
+      // Keep the auth/start bucket full.
+      w.advance(60_000);
+    }
+
+    // An authorization server error other than a cancelled consent is the provider's.
+    w.as.nextAuthorize({ error: 'server_error' });
+    const failed = await w.begin(alice.handle);
+    const r = await w.callbackWith(PAGE_LOAD, await path(failed), failed.binding);
+    expect([r.status, r.headers.get('location')]).toEqual([303, '/signin?error=provider']);
+    expect(r.cookies).toEqual([CLEAR_BINDING]);
+
+    expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 0 });
+    expect(
+      w.as
+        .sessions(ALICE)
+        .concat(w.as.sessions(BOB))
+        .filter((s) => s.revoked === null),
+    ).toEqual([]);
   });
 
   it('under the allowlist policy a DID outside ATMUSIC_SIGNIN_DIDS is 403 signin_not_allowed at start and at the callback, its OAuth session is revoked and nothing is stored', async () => {
@@ -1688,6 +1909,101 @@ describe('the auth routes', () => {
       expect(w.count('oauth_states')).toBe(n + 1);
       expect(oauth.sessionStore.hasConnection(ALICE)).toBe(false);
     }
+  });
+
+  it.each([
+    ['checks the identity', '/oauth/token'],
+    ['revokes the grant it refused', '/oauth/revoke'],
+  ])('a disconnect while the callback %s sends the browser back to sign in again', async (_step, heldPath) => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const cookie = await w.signIn(alice);
+    const csrf = await w.csrf(cookie);
+    const pending = await w.begin(alice.handle);
+    const callback = await w.browse(pending.authorizeUrl);
+    const reached = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const hold = () => {
+      w.state.intercept = (req) => {
+        if (new URL(req.url).pathname !== heldPath) return null;
+        w.state.intercept = null;
+        return w.as.fetch(req).then(async (response) => {
+          reached.resolve();
+          await held.promise;
+          return response;
+        });
+      };
+    };
+    if (heldPath === '/oauth/token') hold();
+    else {
+      // The OAuth library's own lookup passes; the callback's check after it finds a moved identity.
+      const identity = w.app.composed.core.deps.identity;
+      const resolveDid = identity.resolveDid.bind(identity);
+      let fresh = 0;
+      identity.resolveDid = async (...args) => {
+        if (args[1]?.fresh !== true || ++fresh !== 2) return resolveDid(...args);
+        hold();
+        throw new IdentityError('did_mismatch', 'the identity moved');
+      };
+    }
+    const answer = w.callbackWith(PAGE_LOAD, callback, pending.binding);
+    await reached.promise;
+    const disconnected = await w.app.fetch('/api/v1/account/connection', {
+      method: 'DELETE',
+      headers: { cookie: `${SESSION_COOKIE}=${cookie}`, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': csrf },
+    });
+    expect(disconnected.status).toBe(204);
+    held.resolve();
+    const r = await answer;
+    expect([r.status, r.headers.get('location')]).toEqual([303, '/signin?error=expired']);
+    expect(r.cookies).toEqual([CLEAR_BINDING]);
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
+    expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(0);
+    expect(w.count('web_sessions', 'did = ?', ALICE)).toBe(0);
+  });
+
+  it('disconnect_effect: the outbox timer a sign-in started still publishes for others after that account disconnects', async () => {
+    let timer: (() => Promise<unknown>) | null = null;
+    // A timer runs in the async context it was set in, as this function does.
+    const w = await world({
+      signIn: { signinPolicy: 'allowlist', signinDids: [ALICE, BOB] },
+      onAccountActive: () => (timer = AsyncResource.bind(() => w.runOutbox())),
+      env: {
+        LEXICON_PREFIX: OUTBOX_TEST_PREFIX,
+        NAMESPACE_OWNERSHIP_REF: 'test-only: fake authority proof',
+        NAMESPACE_PUBLICATION_REF: OUTBOX_TEST_PUBLICATION_REF,
+      },
+    });
+    const alice = await w.addUser(ALICE, 'alice');
+    const bob = await w.addUser(BOB, 'bob');
+    const enqueue = async (did: string) => {
+      const queued = await enqueueScrobbleCreates(w.app.composed.core.deps, {
+        did,
+        origin: 'web',
+        inputs: [{ artist: 'A', track: 'Pending', listenedAt: '2026-01-15T11:00:00Z' }],
+      });
+      if (!queued.ok) throw new Error('enqueue failed');
+      return queued.operations[0]!.id;
+    };
+    await w.signIn(alice);
+    await w.signIn(bob);
+    w.db.run("UPDATE operations SET state = 'blocked' WHERE id = ?", await enqueue(ALICE));
+    const cookie = await w.signIn(alice);
+    expect(timer).not.toBeNull();
+    const bobs = await enqueue(BOB);
+    const disconnected = await w.app.fetch('/api/v1/account/connection', {
+      method: 'DELETE',
+      headers: {
+        cookie: `${SESSION_COOKIE}=${cookie}`,
+        origin: TEST_PUBLIC_ORIGIN,
+        'x-csrf-token': await w.csrf(cookie),
+      },
+    });
+    expect(disconnected.status).toBe(204);
+    await timer!();
+    expect(w.db.one<{ state: string }>('SELECT state FROM operations WHERE id = ?', bobs)?.state).toBe('succeeded');
+    expect(await bob.repo.list(`${OUTBOX_TEST_PREFIX}.scrobble`)).toHaveLength(1);
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
   });
 
   it('disconnect_effect: a late identity mismatch from an ended callback cannot revoke the replacement grant', async () => {

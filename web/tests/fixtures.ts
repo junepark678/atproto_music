@@ -29,6 +29,17 @@ export async function pauseNodePump(): Promise<void> {
   if (response.status !== 204) throw new Error(`Could not pause Node e2e pump (${response.status})`);
 }
 
+export async function resumeNodePump(): Promise<void> {
+  const response = await controlNode('/pump/resume');
+  if (response.status !== 204) throw new Error(`Could not resume Node e2e pump (${response.status})`);
+}
+
+/** The PDS permanently refuses this account's next call of `nsid`. */
+export async function refusePdsWrite(did: string, nsid: string): Promise<void> {
+  const response = await controlNode(`/pds/refuse?${new URLSearchParams({ did, nsid })}`);
+  if (response.status !== 204) throw new Error(`Could not refuse the PDS write (${response.status})`);
+}
+
 export async function restartNode(signal: 'SIGKILL' | 'SIGTERM' = 'SIGKILL'): Promise<{
   generation: number;
   pid: number;

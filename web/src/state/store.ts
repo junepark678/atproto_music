@@ -174,7 +174,7 @@ export function setSession(
     }
   }
   state.session.value = session;
-  state.handle.value = session ? handle : null;
+  state.handle.value = session ? (handle ?? session.handle) : null;
   state.reauthRequired.value = reauthRequired;
 }
 

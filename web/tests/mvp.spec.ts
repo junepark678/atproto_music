@@ -267,7 +267,7 @@ test('sign-in through the fake AS, scrobble, indexed, delete and follow journeys
     await expect(nav(page).getByRole('link', { name: 'My profile' })).toHaveAttribute('href', `/u/${alice.did}`);
     await expect(nav(page).getByRole('link', { name: 'Add scrobble' })).toBeVisible();
     await expect(nav(page).getByRole('link', { name: 'Sign in' })).toHaveCount(0);
-    await expect(page.locator('.session-identity')).toBeVisible();
+    await expect(page.locator('.session-identity .handle')).toHaveText(`@${alice.handle}`);
     await expect(page.locator('.session-identity')).not.toContainText('did:');
     // The callback's notify {did} admitted alice: a snapshot of her empty
     // repository makes her an indexed account with no scrobbles.
@@ -583,7 +583,50 @@ test('the server OAuth callback rejects an unbound response without leaking its 
   expect(body).not.toContain('fixture-code');
   expect(body).not.toContain('unknown');
   await page.goto('/oauth/callback?code=fixture-code&state=unknown&iss=https%3A%2F%2Fas.test');
-  await expect(page.locator('body')).not.toContainText(/fixture-code|unknown/);
+  await expect(page).toHaveURL(/\/signin\?error=expired$/);
+  await expect(page.getByRole('alert')).toContainText('This sign-in request expired');
+  expect(await page.content()).not.toMatch(/fixture-code|unknown/);
+});
+
+test('an unknown handle and a replayed callback each explain themselves and let the user sign in again', async ({
+  page,
+  context,
+}) => {
+  const handle = page.getByLabel('Your handle');
+  const alert = page.getByRole('alert');
+  const retry = page.getByRole('button', { name: 'Try again' });
+  const signedIn = async () => {
+    await authorizeOnFixtureAs(page, alice);
+    await expect(page.locator('.session-identity .handle')).toHaveText(`@${alice.handle}`);
+  };
+
+  await page.goto('/signin');
+  await handle.fill('nobody.test');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(alert).toContainText(
+    'This handle could not be matched to an account. Check the spelling and try again.',
+  );
+  await expect(handle).toHaveAttribute('aria-invalid', 'true');
+  await handle.fill(alice.handle);
+  const firstCallback = page.waitForRequest((r) => new URL(r.url()).pathname === '/oauth/callback');
+  await retry.click();
+  await signedIn();
+
+  const used = new URL((await firstCallback).url());
+  await context.clearCookies();
+  await page.goto(used.href);
+  await expect(page).toHaveURL(/\/signin\?error=expired$/);
+  await expect(alert).toContainText('This sign-in request expired, was already used or started in another browser.');
+  const html = await page.content();
+  for (const name of ['code', 'state']) {
+    expect(used.searchParams.get(name), name).toBeTruthy();
+    expect(html, name).not.toContain(used.searchParams.get(name));
+  }
+  await expect(page.locator('.session-identity')).toHaveCount(0);
+  expect((await context.cookies()).filter((cookie) => cookie.name.startsWith('__Host-atmusic'))).toEqual([]);
+  await handle.fill(alice.handle);
+  await retry.click();
+  await signedIn();
 });
 
 test('GET /u/<did> and /feed serve index.html 200 and POST /feed never returns SPA HTML', async ({ page, request }) => {
