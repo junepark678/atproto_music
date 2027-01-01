@@ -22,6 +22,20 @@ function localKind(kind: ServerOperation['kind']): OutboxOperation['kind'] {
   )[kind] as OutboxOperation['kind'];
 }
 
+const storageKey = (did: Did) => `atmusic:server-operations:${did}`;
+/** The latest removal of each account's rows. */
+const removals = new Map<Did, object>();
+
+/** Deletes the stored rows of an account. A service that is already open stores none of them again. */
+export function forgetOperations(did: Did): void {
+  removals.set(did, {});
+  try {
+    sessionStorage.removeItem(storageKey(did));
+  } catch {
+    /* sessionStorage may be unavailable */
+  }
+}
+
 export class OutboxService {
   readonly did: Did;
   readonly prefix: string;
@@ -34,14 +48,16 @@ export class OutboxService {
   #stopped = false;
   // Screens come and go while the service stays, so the service owns the overlap guard.
   #refreshes = new RefreshLane(() => this.#readOperations());
+  readonly #removal: object | undefined;
   #pendingScrobble: { body: string; intent: WriteIntent } | null = null;
 
   constructor(session: Session, prefix: string) {
     this.session = session;
     this.did = session.did;
     this.prefix = prefix;
+    this.#removal = removals.get(this.did);
     try {
-      const saved = sessionStorage.getItem(this.#storageKey);
+      const saved = sessionStorage.getItem(storageKey(this.did));
       if (saved) {
         const rows = JSON.parse(saved) as OutboxOperation[];
         if (Array.isArray(rows)) {
@@ -248,12 +264,10 @@ export class OutboxService {
     this.#notify();
     return row;
   }
-  get #storageKey(): string {
-    return `atmusic:server-operations:${this.did}`;
-  }
   #persist(): void {
+    if (removals.get(this.did) !== this.#removal) return;
     try {
-      sessionStorage.setItem(this.#storageKey, JSON.stringify(this.#rows.slice(-100)));
+      sessionStorage.setItem(storageKey(this.did), JSON.stringify(this.#rows.slice(-100)));
     } catch {
       /* sessionStorage may be unavailable */
     }

@@ -113,6 +113,15 @@ function removeIntent(intent: WriteIntent): void {
   }
 }
 
+/** A key that outlived its action would repeat the answer that action got. */
+export function forgetWriteIntents(): void {
+  try {
+    for (const slot of Object.keys(sessionStorage)) if (slot.startsWith(storageKey)) sessionStorage.removeItem(slot);
+  } catch {
+    /* sessionStorage may be unavailable */
+  }
+}
+
 export const writes = {
   scrobble: (body: unknown, intent: WriteIntent | undefined, expectedDid: Did) =>
     send('/api/v1/scrobbles', 'POST', expectedDid, body, intent),
