@@ -905,7 +905,7 @@ async function measureRead(h: Harness, spec: ReadSpec): Promise<MeasuredRead> {
   const result = run();
   const coldMs = performance.now() - t0;
   const pageStatement = trace[0] as Trace;
-  if (!pageStatement.sql.trimStart().startsWith('SELECT s.*') || !pageStatement.sql.includes('FROM scrobbles s')) {
+  if (!/^SELECT (s|page)\.\*/.test(pageStatement.sql.trimStart()) || !pageStatement.sql.includes('FROM scrobbles s')) {
     throw new Error(`${spec.name}: unexpected first statement ${pageStatement.sql}`);
   }
   const statements = trace.length;
