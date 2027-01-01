@@ -153,6 +153,7 @@ function listeners(): Array<{ name: ListenerName; did: string; scrobbles: Map<st
       did: `did:plc:${'i'.repeat(24)}`,
       scrobbles: new Map([['single', { $type: collection, ...single, createdAt: single.listenedAt }]]),
     },
+    { name: 'listener-writer', did: `did:plc:${'j'.repeat(24)}`, scrobbles: new Map() },
   ];
 }
 

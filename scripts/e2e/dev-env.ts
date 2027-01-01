@@ -102,10 +102,16 @@ export function portsFromEnv(env: NodeJS.ProcessEnv = process.env): E2ePorts {
 /**
  * `listener-*` accounts exist only in the Playwright stack and are indexed once
  * a spec notifies them: alice, bob and carol of docs/planning/TESTING.md with
- * the shared read-model fixture's scrobbles, one account without records, and
- * one whose only scrobble names no album.
+ * the shared read-model fixture's scrobbles, one account without records, one
+ * whose only scrobble names no album, and the writer of publishing.spec.ts.
  */
-export type ListenerName = 'listener-alice' | 'listener-bob' | 'listener-carol' | 'listener-empty' | 'listener-single';
+export type ListenerName =
+  | 'listener-alice'
+  | 'listener-bob'
+  | 'listener-carol'
+  | 'listener-empty'
+  | 'listener-single'
+  | 'listener-writer';
 export type AccountName = 'alice' | 'bob' | 'carol' | ListenerName;
 
 export interface E2eAccount {

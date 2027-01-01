@@ -3,8 +3,8 @@
 // it is confirmed (#114 submit_retry and poll_terminal, #118 follow_state and
 // unfollow_failure). Each step asserts the page, the API and the PDS.
 //
-// The writer is listener-single (scripts/e2e/dev-env.ts). Its scrobbles name no
-// album, which web/tests/listening.spec.ts relies on.
+// The writer is listener-writer (scripts/e2e/dev-env.ts), which no other spec
+// uses, so this suite does not depend on its order.
 
 import type { Page } from '@playwright/test';
 import {
@@ -24,7 +24,7 @@ let friend: E2eAccount;
 
 test.beforeAll(() => {
   net = readNetwork();
-  writer = account(net, 'listener-single');
+  writer = account(net, 'listener-writer');
   friend = account(net, 'listener-bob');
 });
 

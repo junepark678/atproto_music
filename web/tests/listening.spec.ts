@@ -55,7 +55,8 @@ test('the global feed keeps the server order of the TESTING.md records across pa
   await page.route('**/api/v1/feed?*', async (route) => {
     const url = new URL(route.request().url());
     url.searchParams.set('limit', '5');
-    const response = await route.fetch({ url: url.href });
+    // A kept-alive connection of an earlier suite may be closed just as this read reuses it.
+    const response = await route.fetch({ url: url.href, maxRetries: 2 });
     pages.push(((await response.json()) as { items: Array<{ uri: string }> }).items.map((item) => item.uri));
     await route.fulfill({ response });
   });
