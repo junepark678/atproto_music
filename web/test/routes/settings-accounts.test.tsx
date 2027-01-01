@@ -10,6 +10,7 @@ import { type Session, sessionClient } from '../../src/session/client';
 import { listenForSessionReady } from '../../src/session/reauth-channel';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
 import { answerFor, signIn, stubServer, watchReturns } from '../cookie-session';
+import { settle as turns } from '../settle';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -303,7 +304,7 @@ const importJob = (remoteUser: string, state: string) => ({
   createdAt: '2026-01-01T00:00:00Z',
   updatedAt: '2026-01-01T00:00:00Z',
 });
-const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
+const settle = () => act(turns);
 
 /** The imports page with every list read and import POST held until the test answers it. */
 async function importsHarness() {

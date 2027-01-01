@@ -9,6 +9,7 @@ import { type Session, sessionClient } from '../../src/session/client';
 import { announceSessionReady, announceSignedOut } from '../../src/session/reauth-channel';
 import { createAppState, setSession } from '../../src/state/store';
 import { answerFor, watchReturns } from '../cookie-session';
+import { settle } from '../settle';
 import { DID, example, META, SESSION } from './support';
 
 const bob: Session = {
@@ -18,7 +19,6 @@ const bob: Session = {
   username: 'bob',
   csrfToken: 'bob-csrf',
 };
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 /** Long enough for a render, too short for an effect to correct it. */
 const nextRender = async () => {
   for (let i = 0; i < 10; i++) await Promise.resolve();

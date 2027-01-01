@@ -7,6 +7,7 @@ import { useOutboxOps } from '../../src/components/use-outbox';
 import type { OutboxOperation } from '../../src/outbox/overlay';
 import type { Session } from '../../src/session/client';
 import { signIn, stubServer, watchReturns } from '../cookie-session';
+import { settle as turns } from '../settle';
 
 const pending: OutboxOperation = {
   id: 'op-1',
@@ -32,7 +33,7 @@ const session: Session = {
   expiresAt: '2026-12-01T00:00:00Z',
 };
 const uri = `at://${session.did}/com.example.atmusic.scrobble/r01`;
-const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
+const settle = () => act(turns);
 
 /** A real outbox with one queued row, a ticker driven by the test, and every server read held until answered. */
 async function harness() {

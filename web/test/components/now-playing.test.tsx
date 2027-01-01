@@ -6,6 +6,7 @@ import type { ApiClient } from '../../src/api/client';
 import { ListeningNow, NowPlayingCard } from '../../src/components/now-playing';
 import { type Session, sessionClient } from '../../src/session/client';
 import { listenForSessionReady } from '../../src/session/reauth-channel';
+import { settle as turns } from '../settle';
 
 const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa' as Did;
 const recordingMbid = '00000000-0000-4000-8000-000000000001';
@@ -68,7 +69,7 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
-const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+const settle = () => act(turns);
 const feedItem = { did, handle: 'bjork.example', nowPlaying: item };
 // These pages have no session, and hear of a return as main.tsx has it.
 beforeEach(() => {
