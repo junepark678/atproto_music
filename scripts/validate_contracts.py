@@ -321,7 +321,7 @@ REQUIRED_ERROR_CODES = {
     ('POST', '/api/v1/scrobbles', 400): {'idempotency_key_required', 'invalid_idempotency_key'},
     ('POST', '/api/v1/scrobbles', 409): {'idempotency_conflict'},
     ('POST', '/api/v1/scrobbles', 429): {'rate_limited'},
-    ('POST', '/api/v1/notify', 503): {'queue_full', 'service_busy'},
+    ('POST', '/api/v1/notify', 503): {'not_ready', 'queue_full', 'service_busy'},
     ('POST', '/api/v1/auth/start', 503): {'service_busy'},
     ('POST', '/api/v1/auth/start', 403): {'csrf_failed', 'signin_not_allowed'},
     ('POST', '/api/v1/auth/start', 502): {'oauth_upstream'},
@@ -341,6 +341,7 @@ V12_ERROR_CODES = {
     'unauthenticated': 401, 'csrf_failed': 403, 'signin_not_allowed': 403, 'oauth_binding_mismatch': 403,
     'idempotency_key_required': 400, 'invalid_idempotency_key': 400, 'idempotency_conflict': 409,
     'username_taken': 409, 'import_active': 409, 'username_invalid': 422, 'oauth_upstream': 502,
+    'service_busy': 503, 'rate_limited': 429,
     'publication_disabled': 503, 'lastfm_not_configured': 503, 'insufficient_storage': 507,
 }
 SESSION_SCHEMES = {
@@ -509,6 +510,58 @@ def section_routes(text):
     return {(method, path.split('?', 1)[0]) for method, path in re.findall(r'\b(GET|POST|PUT|PATCH|DELETE)\s+(/[^\s;|`]+)', text)}
 
 
+def response_example_error_codes(spec, response):
+    media = response.get('content', {}).get('application/json', {})
+    codes = set()
+    for example in media.get('examples', {}).values():
+        name = example['$ref'].rsplit('/', 1)[1]
+        value = fixture_value(spec, name)
+        error = value.get('error')
+        if isinstance(error, dict) and isinstance(error.get('code'), str):
+            codes.add(error['code'])
+    return codes
+
+
+def rate_and_write_contracts(spec, only_key=None):
+    """Require documented retry answers for every rate-limited or application-write route."""
+    found = operations(spec)
+    rate_limited = {key for key, statuses in EXPECTED_STATUSES.items() if 429 in statuses}
+    application_writes = {
+        key for key in EXPECTED_STATUSES
+        if key[1].startswith('/api/v1/') and key[0] in {'POST', 'PUT', 'PATCH', 'DELETE'}
+    }
+    if only_key is not None:
+        rate_limited &= {only_key}
+        application_writes &= {only_key}
+    for key in rate_limited:
+        require(key in found and '429' in found[key]['responses'],
+                f'rate_and_write_contracts: {key} must declare 429')
+        response = dereference(spec, found[key]['responses']['429'])
+        header = response.get('headers', {}).get('Retry-After')
+        require(header is not None, f'rate_and_write_contracts: {key} 429 must declare Retry-After')
+        header = dereference(spec, header)
+        require(header.get('required') is True, f'rate_and_write_contracts: {key} 429 Retry-After must be required')
+        require('rate_limited' in response.get('x-error-codes', []),
+                f'rate_and_write_contracts: {key} 429 must declare rate_limited')
+        require('rate_limited' in response_example_error_codes(spec, response),
+                f'rate_and_write_contracts: {key} 429 must have a rate_limited example')
+
+    for key in application_writes:
+        require(key in found, f'rate_and_write_contracts: application write {key} is missing')
+        responses = found[key]['responses']
+        require('503' in responses, f'rate_and_write_contracts: application write {key} must declare 503')
+        response = dereference(spec, responses['503'])
+        header = response.get('headers', {}).get('Retry-After')
+        require(header is not None, f'rate_and_write_contracts: application write {key} 503 must declare Retry-After')
+        header = dereference(spec, header)
+        require('service_busy' in header.get('x-required-for-error-codes', []),
+                f'rate_and_write_contracts: application write {key} 503 Retry-After must be required for service_busy')
+        require('service_busy' in response.get('x-error-codes', []),
+                f'rate_and_write_contracts: application write {key} 503 must declare service_busy')
+        require('service_busy' in response_example_error_codes(spec, response),
+                f'rate_and_write_contracts: application write {key} 503 must have a service_busy example')
+
+
 def route_inventory(spec, mvp=None, api=None):
     """MVP.md lists exactly the frozen v1.1 routes; API.md and openapi.yaml list exactly v1.1 plus v1.2, with exact status matrices.
 
@@ -544,14 +597,7 @@ def route_inventory(spec, mvp=None, api=None):
     disposition = found[('GET', '/api/v1/users/{did}/export')]['responses']['200']['headers'].get('Content-Disposition', {})
     require(disposition.get('required') is True and disposition.get('schema') == {'const': 'attachment; filename="music-export.json"'},
             'route_inventory: export must be the music-export.json attachment (A9)')
-    for key, operation in found.items():
-        if '429' not in operation['responses']:
-            continue
-        response = dereference(spec, operation['responses']['429'])
-        retry = dereference(spec, response.get('headers', {}).get('Retry-After', {}))
-        require(retry.get('required') is True, f'route_inventory: {key} 429 must declare Retry-After')
-        require('rate_limited' in response.get('x-error-codes', []),
-                f'route_inventory: {key} 429 must declare rate_limited')
+    rate_and_write_contracts(spec)
     for key in [('GET', '/oauth/callback'), ('GET', '/api/v1/links/lastfm/callback')]:
         location = found[key]['responses']['303'].get('headers', {}).get('Location', {})
         require(location.get('required') is True and 'content' not in found[key]['responses']['303'],
@@ -837,8 +883,12 @@ def session_access(spec):
         if 429 in statuses:
             require('rate_limited' in codes(429), f'session_access: {key} 429 must be rate_limited')
     for (method, path, status), required in REQUIRED_ERROR_CODES.items():
-        declared = set(found[(method, path)]['responses'][str(status)].get('x-error-codes', []))
+        response = dereference(spec, found[(method, path)]['responses'][str(status)])
+        declared = set(response.get('x-error-codes', []))
         require(required <= declared, f'session_access: {method} {path} {status} must declare error codes {sorted(required - declared)}')
+        examples = response_example_error_codes(spec, response)
+        require(required <= examples,
+                f'session_access: {method} {path} {status} must have examples for error codes {sorted(required - examples)}')
     scrobble = found[('POST', '/api/v1/scrobbles')]
     key_param = [dereference(spec, p) for p in scrobble['parameters'] if dereference(spec, p)['name'] == 'Idempotency-Key']
     require(key_param and key_param[0]['in'] == 'header' and key_param[0]['required'] is True and
@@ -1472,13 +1522,59 @@ def prove_failure_detection(spec, validator_type, checker):
         except ContractError:
             continue
         raise ContractError('Failure detection did not reject ' + label)
+
+    def assert_rate_contract_failure(label, mutated, key):
+        try:
+            rate_and_write_contracts(mutated, only_key=key)
+        except ContractError:
+            return
+        raise ContractError('Failure detection did not reject ' + label)
+
+    def inline_response(mutated, key, status):
+        operation = mutated['paths'][key[1]][key[0].lower()]
+        response = deepcopy(dereference(mutated, operation['responses'][str(status)]))
+        operation['responses'][str(status)] = response
+        return response
+
+    for key, statuses in EXPECTED_STATUSES.items():
+        required_answers = []
+        if 429 in statuses:
+            required_answers.append((429, 'rate_limited'))
+        if key[1].startswith('/api/v1/') and key[0] in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+            required_answers.append((503, 'service_busy'))
+        for status, error_code in required_answers:
+            label = f'{key} {status} {error_code}'
+            without_status = deepcopy(spec)
+            without_status['paths'][key[1]][key[0].lower()]['responses'].pop(str(status))
+            assert_rate_contract_failure(f'{label} status removed', without_status, key)
+
+            without_header = deepcopy(spec)
+            inline_response(without_header, key, status).get('headers', {}).pop('Retry-After', None)
+            assert_rate_contract_failure(f'{label} Retry-After declaration removed', without_header, key)
+
+            without_example = deepcopy(spec)
+            examples = inline_response(without_example, key, status)['content']['application/json']['examples']
+            removed = 0
+            for name, example in list(examples.items()):
+                fixture_name = example['$ref'].rsplit('/', 1)[1]
+                fixture = fixture_value(spec, fixture_name)
+                if fixture.get('error', {}).get('code') == error_code:
+                    del examples[name]
+                    removed += 1
+            require(removed > 0, f'route contract self-test cannot find {label} example to remove')
+            assert_rate_contract_failure(f'{label} example removed', without_example, key)
+
     cases = load_cases()
     missing_alternative_retry = deepcopy(cases)
     notify_busy_case = next(
         case for case in missing_alternative_retry[V11_CASES]
         if case['method'] == 'POST' and case['path'] == '/api/v1/notify' and case['status'] == 503
     )
-    notify_busy_case['alternatives'][0]['headers'].pop('Retry-After')
+    notify_busy_alternative = next(
+        alternative for alternative in notify_busy_case['alternatives']
+        if alternative['example'] == 'error-503-service-busy'
+    )
+    notify_busy_alternative['headers'].pop('Retry-After')
     for label, run in [
             ('following feed without viewer', lambda: query_examples(spec, validator_type, checker, set(), override={'scope': 'following', 'limit': 20})),
             ('stale top-level example file', lambda: example_inventory(spec, set(spec['components']['examples']),
@@ -1490,6 +1586,7 @@ def prove_failure_detection(spec, validator_type, checker):
             ('missing v1.2 case', lambda: response_examples(spec, validator_type, checker, set(), cases={
                 V11_CASES: cases[V11_CASES], V12_CASES: [c for c in cases[V12_CASES] if (c['method'], c['path'], c['status']) != ('POST', '/api/v1/imports/upload', 507)]})),
             ('alternative service_busy without Retry-After', lambda: response_examples(spec, validator_type, checker, set(), cases=missing_alternative_retry)),
+            ('notify not_ready fixture dropped', lambda: session_access(spec_without_alternative(spec, '/api/v1/notify', 'post', '503', 'not_ready'))),
             ('signin_not_allowed fixture dropped', lambda: response_examples(spec_without_alternative(spec, '/api/v1/auth/start', 'post', '403', 'signin'),
                                                                              validator_type, checker, set(), cases=cases)),
             ('settings lexicon with tid key', lambda: lexicons({**_lexicon_documents(), 'settings': _mutated_settings('key', 'tid')})),

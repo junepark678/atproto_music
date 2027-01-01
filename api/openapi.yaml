@@ -4,7 +4,7 @@
   "info": {
     "title": "AT Protocol Music API",
     "version": "1.2.0",
-    "description": "API contract v1.2 from docs/planning/API.md as amended by ADR 0004 §9 (docs/adr/0004-cloudflare-workers.md) and ADR 0005 B14 (docs/adr/0005-local-node-host-and-compat-apis.md §5.7, §16). A route in this specification is not a claim that the current executable implements it. Every v1.1 route and payload is unchanged except additive optional Scrobble fields (ADR 0005 §6.2); no v1.1 read route reads a session, cookie, CSRF token or Origin header. Draft B23 adds optional MusicBrainz fields to Scrobble and Love DTOs and unambiguous MBIDs to Statistics without changing required fields or routes. v1.2 adds the confidential OAuth client (BFF) routes: sign-in, cookie sessions (__Host-atmusic_session) with CSRF (Origin plus X-CSRF-Token) on every unsafe cookie route, server writes into one outbox (202 Accepted with an Operation), the account, credential, link and import routes, and the dynamic /oauth/client-metadata.json and /oauth/jwks.json. The Last.fm 2.0 API (/2.0/) and the ListenBrainz API (/1/) are specified in ADR 0005 §7 and §8 and docs/compat/{lastfm,listenbrainz}.md, not here. Schema and transport fixtures use reserved identities and a fixture-only namespace; production publication requires an owner-controlled prefix. All application JSON objects are closed; absent optional fields are omitted, not null/empty. No response returns upstream access/refresh tokens, DPoP keys or private signing keys; the server holds them sealed at rest (ADR 0005 §5.5). Additive N1 B22 draft: detailed user now-playing and signed-in followed now-playing feed DTOs."
+    "description": "API contract v1.2 from docs/planning/API.md as amended by ADR 0004 §9 (docs/adr/0004-cloudflare-workers.md) and ADR 0005 B14 (docs/adr/0005-local-node-host-and-compat-apis.md §5.7, §16). A route in this specification is not a claim that the current executable implements it. Every v1.1 route and payload is unchanged except additive optional Scrobble fields (ADR 0005 §6.2); Public read answers never depend on the session cookie, CSRF token or Origin header; the Node host looks up a session only to choose the rate-limit budget. Draft B23 adds optional MusicBrainz fields to Scrobble and Love DTOs and unambiguous MBIDs to Statistics without changing required fields or routes. v1.2 adds the confidential OAuth client (BFF) routes: sign-in, cookie sessions (__Host-atmusic_session) with CSRF (Origin plus X-CSRF-Token) on every unsafe cookie route, server writes into one outbox (202 Accepted with an Operation), the account, credential, link and import routes, and the dynamic /oauth/client-metadata.json and /oauth/jwks.json. The Last.fm 2.0 API (/2.0/) and the ListenBrainz API (/1/) are specified in ADR 0005 §7 and §8 and docs/compat/{lastfm,listenbrainz}.md, not here. Schema and transport fixtures use reserved identities and a fixture-only namespace; production publication requires an owner-controlled prefix. All application JSON objects are closed; absent optional fields are omitted, not null/empty. No response returns upstream access/refresh tokens, DPoP keys or private signing keys; the server holds them sealed at rest (ADR 0005 §5.5). Additive N1 B22 draft: detailed user now-playing and signed-in followed now-playing feed DTOs."
   },
   "servers": [
     {
@@ -1302,7 +1302,7 @@
             ]
           },
           "503": {
-            "description": "New-DID admission is exhausted, or the process-wide pending write admission limit was reached before dispatch.",
+            "description": "Storage is not ready (not_ready), new-DID admission is exhausted (queue_full), or the process-wide pending write admission limit was reached before dispatch (service_busy).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1311,6 +1311,9 @@
                 "examples": {
                   "fixture": {
                     "$ref": "#/components/examples/error-queue-full"
+                  },
+                  "not_ready": {
+                    "$ref": "#/components/examples/error-503"
                   },
                   "service_busy": {
                     "$ref": "#/components/examples/error-503-service-busy"
@@ -1333,12 +1336,13 @@
             },
             "x-error-codes": [
               "queue_full",
+              "not_ready",
               "service_busy"
             ]
           }
         },
         "x-auth-mode": "public",
-        "description": "Untrusted hint (N1, ADR 0004 §5.4). Body {uri} for a record in a configured collection, or {did}; strict JSON, at most 2 KiB, unknown fields 422. {uri} queues a proof fetch; {did} admits an unknown DID or schedules a snapshot when the last one is over 24 h old. Rate limits: 60/min per client IP (CF-Connecting-IP) and 600/h per DID, 429 with Retry-After. A suppressed DID is accepted only for the settings collection; its other hints are accepted with 202 and ignored."
+        "description": "Untrusted hint (N1, ADR 0004 §5.4). Body {uri} for a record in a configured collection, or {did}; strict JSON, at most 2 KiB, unknown fields 422. {uri} queues a proof fetch; {did} admits an unknown DID or schedules a snapshot when the last one is over 24 h old. Rate limits: 60/min per client IP (CF-Connecting-IP) and 600/h per DID, 429 with Retry-After. Storage not ready is 503 not_ready; admission exhaustion is 503 queue_full; bridge write admission is 503 service_busy with Retry-After. A suppressed DID is accepted only for the settings collection; its other hints are accepted with 202 and ignored."
       }
     },
     "/api/v1/records/status": {
@@ -2116,7 +2120,7 @@
       "post": {
         "operationId": "scrobble_create",
         "summary": "Submit a scrobble",
-        "description": "Queues a scrobble.create operation (origin web) for the session DID from a ScrobbleInput. Needs the cookie plus CSRF; with the publication gate closed it is 503 publication_disabled. Returns 202 with the queued operation (ADR 0005 §5.7, §5.8). Idempotency-Key is required: the same key and request hash return the same operation, a different hash is 409 idempotency_conflict; keys are scoped per DID. A listen over the account's daily listen cap (accounts.daily_listen_cap, default 3,000 live listens per rolling 24 h across every ingress) is 429 rate_limited with Retry-After; nothing is written and the Idempotency-Key stays unbound.",
+        "description": "Queues a scrobble.create operation (origin web) for the session DID from a ScrobbleInput. Needs the cookie plus CSRF; with the publication gate closed it is 503 publication_disabled. Returns 202 with the queued operation (ADR 0005 §5.7, §5.8). Idempotency-Key is required: the same key and request hash return the same operation, a different hash is 409 idempotency_conflict; keys are scoped per DID. The session mutation budget allows 60 mutations per fixed minute per DID across sessions; its excess answers 429 rate_limited with Retry-After before body parsing, session renewal or mutation. Separately, a listen over the account's daily listen cap (accounts.daily_listen_cap, default 3,000 live listens per rolling 24 h across every ingress) also answers 429 rate_limited with Retry-After; nothing is written and the Idempotency-Key stays unbound.",
         "x-contract": "1.2",
         "security": [
           {

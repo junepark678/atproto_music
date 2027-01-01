@@ -324,6 +324,9 @@
     "status": 503,
     "example": "error-queue-full",
     "alternatives": [
+    {
+      "example": "error-503"
+    },
       {
         "example": "error-503-service-busy",
         "headers": {

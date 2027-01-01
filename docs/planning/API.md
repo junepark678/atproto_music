@@ -43,7 +43,7 @@ RecordStatus = {uri: ListenUri, state: "indexed"|"pending"|"absent"|"excluded"|"
 
 Lists use default `limit=20`, maximum 100 and `cursor`. Statistics top lists use default `limit=10`, maximum 100, without cursor. `limit=0`, negative, noninteger or above maximum returns 422; do not silently clamp.
 
-No v1.1 read route uses a session cookie for authorization or to change its resource payload, so no v1.1 read route returns 401 or 403. The Node host may look up the cookie only to choose the rate-limit budget; successful public-read payloads remain byte-identical with or without a session cookie. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16).
+No public read answer depends on the session cookie, CSRF token or Origin header. The Node host looks up the session only to choose the rate-limit budget; authorization and resource payloads stay public, and successful public-read payloads remain byte-identical with or without a session cookie. The session, private-operation, cross-owner and Origin/CSRF rules that ADR 0004 §9.3 dropped are restored for the v1.2 cookie routes only (ADR 0005 B16).
 
 ## Endpoints and outcomes
 
@@ -65,7 +65,7 @@ No v1.1 read route uses a session cookie for authorization or to change its reso
 | GET `/api/v1/users/{did}/following` | `limit`, `cursor` | 200 Page<Follow> |
 | GET `/api/v1/users/{did}/followers` | `limit`, `cursor` | 200 Page<Follow> |
 | GET `/api/v1/users/{did}/export` | DID | 200 `{schemaVersion:1,did:DID,exportedAt:timestamp,indexing:Indexing,scrobbles:Scrobble[],follows:Follow[]}`, attachment `music-export.json`, `Cache-Control: no-store`; unknown/inactive 404 (A9, N3) |
-| POST `/api/v1/notify` | NotifyInput, at most 2 KiB | 202 NotifyAccepted; malformed JSON 400, body over 2 KiB 413, unknown field or invalid/unconfigured URI or DID 422, rate limited 429 with `Retry-After`, new-DID admission exhausted 503 `queue_full`, or bridge admission full 503 `service_busy` with `Retry-After` (N1) |
+| POST `/api/v1/notify` | NotifyInput, at most 2 KiB | 202 NotifyAccepted; malformed JSON 400, body over 2 KiB 413, unknown field or invalid/unconfigured URI or DID 422, rate limited 429 with `Retry-After`, storage not ready 503 `not_ready`, new-DID admission exhausted 503 `queue_full`, or bridge admission full 503 `service_busy` with `Retry-After` (N1) |
 | GET `/api/v1/records/status` | `uri` | 200 RecordStatus, `Cache-Control: no-store`; invalid URI 422 (N2) |
 
 Disconnect retains only the minimal DID suppression marker needed to prevent automatic reingestion; it does not claim erasure from the external PDS or other services. Export contains the owner's indexed public records and snapshot indexing metadata, with no credentials. See [account control limits](../account-controls.md).
@@ -150,7 +150,7 @@ The existing [`link.json`](../../api/examples/v1.2/link.json) fixture shows a cu
 | GET `/api/v1/auth/session` | session | none | 200 Session; 401 |
 | POST `/api/v1/auth/logout` | session + CSRF | `{everywhere?}` | 204 |
 | DELETE `/api/v1/account/connection` | session + CSRF | none | 204: OAuth session revoked and deleted, every web session, protocol credential and link deleted, unsent operations cancelled |
-| POST `/api/v1/scrobbles` | session + CSRF | ScrobbleInput, `Idempotency-Key` | 202 Accepted; 400 `idempotency_key_required` or `invalid_idempotency_key`, 409 `idempotency_conflict`, 429 `rate_limited` with `Retry-After` over the daily listen cap (nothing written, key unbound), 503 `publication_disabled` |
+| POST `/api/v1/scrobbles` | session + CSRF | ScrobbleInput, `Idempotency-Key` | 202 Accepted; 400 `idempotency_key_required` or `invalid_idempotency_key`, 409 `idempotency_conflict`, 429 `rate_limited` with `Retry-After` for either the 60 mutations per minute session budget or the daily listen cap (nothing written, key unbound on the daily cap), 503 `publication_disabled` or bridge `service_busy` with `Retry-After` |
 | DELETE `/api/v1/scrobbles/{id}` | session + CSRF | URL-encoded AT URI | 202 Accepted; another DID's record 404 |
 | PUT `/api/v1/follows/{did}` | session + CSRF | DID | 202 Accepted |
 | DELETE `/api/v1/follows/{did}` | session + CSRF | DID | 202 Accepted |
