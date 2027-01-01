@@ -861,6 +861,8 @@ def node_gate_status(name, entry, expected_commit, expected_bundle, prereq=None)
         missing = entry.get("missing")
         if not isinstance(missing, list) or not missing or not all(_nonempty(v) for v in missing):
             issues.append(f"{where}.missing (blocked results list missing prerequisites)")
+        else:
+            issues.extend(f"{where}: blocked — {item}" for item in missing)
         return "blocked", issues
     if entry.get("result") == "failed":
         failures = entry.get("failures")
