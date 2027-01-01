@@ -8,14 +8,15 @@ import { FakeDoh } from '@atmusic/atproto/test-support/fake-doh';
 import { FakeOAuthAs } from '@atmusic/atproto/test-support/fake-oauth-as';
 import { FakePds } from '@atmusic/atproto/test-support/fake-pds';
 import { FakePlc } from '@atmusic/atproto/test-support/fake-plc';
-import { fixtureKeys } from '@atmusic/atproto/test-support/keys';
+import { fixtureKeys, type TestKey } from '@atmusic/atproto/test-support/keys';
 import { type FixtureTransport, routerTransport } from '@atmusic/atproto/test-support/router-transport';
 import { type CommitResult, SignedRepo } from '@atmusic/atproto/test-support/signed-repo';
 import { buildScrobbleRecord } from '@atmusic/core/scrobble';
 import { type FixedClock, fixedClock } from '@atmusic/core/test-support/clock';
 import { seededRandom } from '@atmusic/core/test-support/random';
+import readModels from '../../tests/fixtures/read_models.json' with { type: 'json' };
 import { FakeListenBrainz } from '../../worker/test/node/support/fake-listenbrainz';
-import type { E2eAccount, E2eNetwork, E2ePorts } from './dev-env';
+import type { E2eAccount, E2eNetwork, E2ePorts, ListenerName } from './dev-env';
 import { E2E_PREFIX, PLC_HOST, startBrowserProxy } from './dev-env';
 
 export const FIXTURE_NOW_MS = Date.UTC(2026, 0, 15, 12, 0, 0);
@@ -30,6 +31,14 @@ const LISTENBRAINZ_HOST = 'api.listenbrainz.org';
 export const E2E_LISTENBRAINZ_TOKEN = 'e2e-listenbrainz-token';
 export const E2E_LISTENBRAINZ_USER = 'e2e-listener';
 export const FIXTURE_WRITER_DID = 'did:plc:dddddddddddddddddddddddd';
+/**
+ * How far the listeners' scrobbles are moved from the times in TESTING.md. The
+ * stack's clock runs from FIXTURE_NOW_MS, and three records sit exactly on the
+ * lower bounds of the 7d, 30d and 365d windows, so unmoved they would leave
+ * their windows one second into the run. The order and every window's members
+ * stay those of TESTING.md for this long.
+ */
+const LISTENER_SHIFT_MS = 25 * 60_000;
 const ENTRY = fileURLToPath(import.meta.url);
 const IPC_TIMEOUT_MS = 10_000;
 
@@ -38,6 +47,8 @@ export interface FixtureWorld {
   clock: FixedClock;
   clockStartedWallMs: number;
   advance(ms: number): void;
+  /** The PDS answers 400 to this account's next call of `nsid`. */
+  refuseWrite(did: string, nsid: string): Promise<void>;
   route(request: Request): Promise<Response>;
   drainCommits(): Array<{ did: string; commit: CommitResult }>;
   close(): Promise<void>;
@@ -45,6 +56,7 @@ export interface FixtureWorld {
 
 type ChildCommand =
   | { type: 'command'; id: number; action: 'advance'; ms: number }
+  | { type: 'command'; id: number; action: 'refuseWrite'; did: string; nsid: string }
   | { type: 'command'; id: number; action: 'stop' };
 type ChildReply =
   | { type: 'ready'; role: 'identity'; port: number; accounts: E2eAccount[]; fixtureNowMs: number }
@@ -110,12 +122,46 @@ async function serve(
   };
 }
 
+const shiftedTime = (timestamp: string) =>
+  `${new Date(Date.parse(timestamp) + LISTENER_SHIFT_MS).toISOString().slice(0, 19)}Z`;
+
+/** The listener accounts and their scrobbles, keyed by record key. */
+function listeners(): Array<{ name: ListenerName; did: string; scrobbles: Map<string, Record<string, unknown>> }> {
+  const collection = `${E2E_PREFIX}.scrobble`;
+  const fixtureOf = (owner: string) =>
+    new Map(
+      readModels.scrobbles
+        .filter((scrobble) => scrobble.owner === owner && scrobble.state === 'confirmed')
+        .map(({ rkey, record }) => [
+          rkey,
+          {
+            ...record,
+            $type: collection,
+            listenedAt: shiftedTime(record.listenedAt),
+            createdAt: shiftedTime(record.createdAt),
+          },
+        ]),
+    );
+  const single = { artist: 'Kate Bush', track: 'Running Up That Hill', listenedAt: '2026-01-14T12:00:00Z' };
+  return [
+    { name: 'listener-alice', did: `did:plc:${'e'.repeat(24)}`, scrobbles: fixtureOf(readModels.users.Alice.did) },
+    { name: 'listener-bob', did: `did:plc:${'f'.repeat(24)}`, scrobbles: fixtureOf(readModels.users.Bob.did) },
+    { name: 'listener-carol', did: `did:plc:${'g'.repeat(24)}`, scrobbles: fixtureOf(readModels.users.Carol.did) },
+    { name: 'listener-empty', did: `did:plc:${'h'.repeat(24)}`, scrobbles: new Map() },
+    {
+      name: 'listener-single',
+      did: `did:plc:${'i'.repeat(24)}`,
+      scrobbles: new Map([['single', { $type: collection, ...single, createdAt: single.listenedAt }]]),
+    },
+  ];
+}
+
 const didToPds = new Map<string, string>();
 
 /** Shared deterministic fixture construction, used only inside the identity child. */
 async function runIdentityChild(
   workerPort: number,
-  withPlaywrightListenBrainz: boolean,
+  forPlaywright: boolean,
   appHost = '127.0.0.1',
   publicHost = APP_HOST,
 ): Promise<void> {
@@ -127,7 +173,7 @@ async function runIdentityChild(
   const pds2 = new FakePds(PDS2_HOST, { clock, authorizationServer: as });
   const plc = new FakePlc();
   const doh = new FakeDoh();
-  const listenbrainz = withPlaywrightListenBrainz ? new FakeListenBrainz({ clock, host: LISTENBRAINZ_HOST }) : null;
+  const listenbrainz = forPlaywright ? new FakeListenBrainz({ clock, host: LISTENBRAINZ_HOST }) : null;
   if (listenbrainz) {
     listenbrainz.addToken(E2E_LISTENBRAINZ_USER, E2E_LISTENBRAINZ_TOKEN);
     listenbrainz.seedListens(
@@ -142,9 +188,24 @@ async function runIdentityChild(
   const pdsByName = { alice: pds1, bob: pds2, carol: pds2 };
   const pdsHosts = { alice: PDS1_HOST, bob: PDS2_HOST, carol: PDS2_HOST };
   const pendingCommits: Array<{ did: string; commit: CommitResult }> = [];
+  const addIdentity = async (
+    name: E2eAccount['name'],
+    repo: SignedRepo,
+    pds: FakePds,
+    pdsHost: string,
+    key: TestKey,
+  ) => {
+    const { did } = repo;
+    const handle = `${name}.test`;
+    await pds.addAccount(repo, { handle, auth: 'dpop' });
+    plc.register(did, { signingKey: key, pds: `https://${pdsHost}`, handle });
+    doh.setTxt(`_atproto.${handle}`, [`did=${did}`]);
+    as.addAccount(did, { handle });
+    didToPds.set(did, pdsHost);
+    accounts.push({ name, handle, did, password: `${name}-e2e-password`, pdsHost, pdsPort: 0 });
+  };
   for (const [index, name] of (['alice', 'bob', 'carol'] as const).entries()) {
     const did = `did:plc:${String.fromCharCode(97 + index).repeat(24)}`;
-    const handle = `${name}.test`;
     const pds = pdsByName[name];
     const key = keys[name];
     const repo = new SignedRepo(did, key, { clock });
@@ -158,17 +219,19 @@ async function runIdentityChild(
       if (!built.ok) throw new Error(`seed scrobble invalid: ${built.reason.field}`);
       await repo.put(`${E2E_PREFIX}.scrobble`, 'bob-seed', built.record);
     }
-    await pds.addAccount(repo, { handle, auth: 'dpop' });
     pds.onCommit((commitDid, commit) => {
       const entry = { did: commitDid, commit };
       pendingCommits.push(entry);
       process.send?.({ type: 'commits', commits: [entry] });
     });
-    plc.register(did, { signingKey: key, pds: `https://${pdsHosts[name]}`, handle });
-    doh.setTxt(`_atproto.${handle}`, [`did=${did}`]);
-    as.addAccount(did, { handle });
-    didToPds.set(did, pdsHosts[name]);
-    accounts.push({ name, handle, did, password: `${name}-e2e-password`, pdsHost: pdsHosts[name], pdsPort: 0 });
+    await addIdentity(name, repo, pds, pdsHosts[name], key);
+  }
+  if (forPlaywright) {
+    for (const { name, did, scrobbles } of listeners()) {
+      const repo = new SignedRepo(did, keys.alice, { clock });
+      for (const [rkey, record] of scrobbles) await repo.put(`${E2E_PREFIX}.scrobble`, rkey, record);
+      await addIdentity(name, repo, pds2, PDS2_HOST, keys.alice);
+    }
   }
   // A private fixture-auth account gives process tests a deterministic way to
   // exercise FakePds writes without changing the OAuth-backed browser accounts.
@@ -236,6 +299,10 @@ async function runIdentityChild(
       if (message.action === 'advance' && typeof message.ms === 'number' && message.ms >= 0) {
         clock.advance(message.ms);
         reply(true);
+      } else if (message.action === 'refuseWrite' && message.did !== undefined && message.nsid !== undefined) {
+        const pds = didToPds.get(message.did) === PDS1_HOST ? pds1 : pds2;
+        pds.fail({ did: message.did, nsid: message.nsid }, { kind: 'status', status: 400, error: 'InvalidRequest' });
+        reply(true);
       } else if (message.action === 'stop') {
         closing ??= http.close();
         void closing.then(() => reply(true));
@@ -294,7 +361,7 @@ async function stopChild(child: ChildProcess): Promise<void> {
 
 export async function startIdentityFixture(
   workerPort = 0,
-  withPlaywrightListenBrainz = false,
+  forPlaywright = false,
   appHost = '127.0.0.1',
   publicHost = APP_HOST,
 ): Promise<{
@@ -304,6 +371,7 @@ export async function startIdentityFixture(
   route(request: Request): Promise<Response>;
   drainCommits(): Array<{ did: string; commit: CommitResult }>;
   advance(ms: number): Promise<void>;
+  refuseWrite(did: string, nsid: string): Promise<void>;
   close(): Promise<void>;
 }> {
   const child = spawn(
@@ -314,7 +382,7 @@ export async function startIdentityFixture(
       ENTRY,
       '--identity-child',
       String(workerPort),
-      withPlaywrightListenBrainz ? 'playwright' : 'identity',
+      forPlaywright ? 'playwright' : 'identity',
       appHost,
       publicHost,
     ],
@@ -370,6 +438,10 @@ export async function startIdentityFixture(
       async advance(ms) {
         if (closed) throw new Error('identity fixture is closed');
         await ipc(child, { type: 'command', id: ++id, action: 'advance', ms });
+      },
+      async refuseWrite(did, nsid) {
+        if (closed) throw new Error('identity fixture is closed');
+        await ipc(child, { type: 'command', id: ++id, action: 'refuseWrite', did, nsid });
       },
       async close() {
         if (closed) return;
@@ -432,6 +504,7 @@ export async function startFixtureWorld(ports: E2ePorts): Promise<FixtureWorld> 
       clock.advance(ms);
       advanceTask = advanceTask.then(() => identity.advance(ms));
     },
+    refuseWrite: (did, nsid) => identity.refuseWrite(did, nsid),
     async route(request) {
       if (closed) throw new Error('fixture world is closed');
       await advanceTask;

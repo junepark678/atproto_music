@@ -663,6 +663,14 @@ export async function startStack(): Promise<{ stop(): Promise<void> }> {
         response.end();
         return;
       }
+      if (url.pathname === '/pds/refuse') {
+        const refused = world?.refuseWrite(url.searchParams.get('did') ?? '', url.searchParams.get('nsid') ?? '');
+        void Promise.resolve(refused).then(
+          () => response.writeHead(204).end(),
+          () => response.writeHead(500).end(),
+        );
+        return;
+      }
       if (url.pathname !== '/restart') {
         response.writeHead(404, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ error: 'not_found' }));
