@@ -631,7 +631,11 @@ async function seedRepo(
   records: ReadonlyArray<{ collection: string; rkey: string; record: unknown }>,
 ): Promise<SeedResult> {
   const repo = new SignedRepo(did, key, { clock: fixedClock() });
-  await repo.writes(records.map((r) => ({ action: 'put' as const, ...r })));
+  // In slices: the repo keeps the tree after every single record until gc.
+  for (let i = 0; i < records.length; i += MAX_CHUNK_ENTRIES) {
+    await repo.writes(records.slice(i, i + MAX_CHUNK_ENTRIES).map((r) => ({ action: 'put' as const, ...r })));
+    await repo.gc();
+  }
   const head = repo.head;
   if (head === null) throw new Error('no commit');
   // The signature, DID, version and rev are checked against the key's did:key.
