@@ -109,14 +109,15 @@ the deployment lock the way the [rollback procedure](../releases.md#rollback)
 does. Then stop both units, so socket activation cannot accept connections:
 
 ```sh
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/atmusic"
 systemctl --user stop atmusic.socket atmusic.service
 systemd-run --user --wait --collect --unit=atmusic-migrate-production \
   --property="WorkingDirectory=$HOME/.local/lib/atmusic/current" \
   --property='Environment=NODE_ENV=production ATMUSIC_LISTEN=127.2.0.1:8888 ATMUSIC_PUBLIC_ORIGIN=https://music.214510.xyz' \
-  --property='EnvironmentFile=%E/atmusic/atmusic.env' \
+  --property="EnvironmentFile=$config_dir/atmusic.env" \
   --property='UnsetEnvironment=NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS NODE_USE_ENV_PROXY NODE_PATH HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR' \
   --property=StateDirectory=atmusic --property=RuntimeDirectory=atmusic \
-  --property='LoadCredentialEncrypted=secrets:%E/atmusic/secrets.cred' \
+  --property="LoadCredentialEncrypted=secrets:$config_dir/secrets.cred" \
   /usr/bin/node "$HOME/.local/lib/atmusic/current/worker/dist/node/main.mjs" --migrate-only
 ```
 
