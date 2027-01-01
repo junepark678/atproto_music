@@ -864,7 +864,80 @@ it('federation_process_recovery: second-PDS create/update/delete survive SIGKILL
   }
 }, 120_000);
 
+async function cursorFaultJourney() {
+  const w = await world();
+  try {
+    await w.start();
+    await w.signIn();
+    const listenedAt = new Date(NOW - 60_000).toISOString();
+    const submit = async (track: string, key: string, at = listenedAt) => {
+      const response = await w.send(
+        'POST',
+        '/api/v1/scrobbles',
+        { artist: 'Cursor Fault Artist', track, listenedAt: at },
+        key,
+      );
+      expect(response.status).toBe(202);
+      return response.body.operation.id as string;
+    };
+
+    const ids = await Promise.all(
+      ['one', 'two', 'three', 'four', 'five'].map((track) => submit(track, `cursor-fault-${track}`)),
+    );
+    const seeded = await w.until(
+      (s) =>
+        ids.every((id) => s.operations?.some((row) => row.id === id && row.state === 'succeeded')) &&
+        s.scrobbles?.length === 5,
+    );
+    expect(seeded.scrobbles).toHaveLength(5);
+    const path = `/api/v1/users/${ALICE}/scrobbles?limit=2`;
+    const first = await w.send('GET', path);
+    expect(first.status).toBe(200);
+    expect(first.body.items).toHaveLength(2);
+    expect(typeof first.body.nextCursor).toBe('string');
+    const initial = await w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`);
+    const initialUris = initial.body.items.map((row: { uri: string }) => row.uri) as string[];
+    expect(initialUris).toHaveLength(5);
+    expect(new Set(initialUris).size).toBe(initialUris.length);
+    const removedUri = initialUris[3]!;
+
+    // A newer row sorts above the page-one anchor and must stay outside this traversal.
+    const insertedId = await submit('inserted above anchor', 'cursor-fault-insert', new Date(NOW).toISOString());
+    await w.until((s) => s.operations?.some((row) => row.id === insertedId && row.state === 'succeeded') === true);
+    const deletion = await w.send('DELETE', `/api/v1/scrobbles/${encodeURIComponent(removedUri)}`);
+    expect(deletion.status).toBe(202);
+    const deleteId = deletion.body.operation.id as string;
+    const afterDelete = await w.until(
+      (s) =>
+        s.operations?.some((row) => row.id === deleteId && row.state === 'succeeded') === true &&
+        s.scrobbles?.every((row) => row.uri !== removedUri) === true,
+    );
+    expect(afterDelete.scrobbles?.some((row) => row.uri === removedUri)).toBe(false);
+
+    expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
+    await w.start();
+    const visited = first.body.items.map((row: { uri: string }) => row.uri) as string[];
+    let cursor: string | null = first.body.nextCursor as string;
+    for (let pageNumber = 0; cursor !== null; pageNumber++) {
+      if (pageNumber > 5) throw new Error('cursor traversal did not terminate');
+      const page = await w.send('GET', `${path}&cursor=${encodeURIComponent(cursor)}`);
+      expect(page.status).toBe(200);
+      const uris = page.body.items.map((row: { uri: string }) => row.uri) as string[];
+      visited.push(...uris);
+      cursor = page.body.nextCursor as string | null;
+    }
+    const expected = initialUris.slice(0, 2).concat(initialUris.slice(2).filter((uri) => uri !== removedUri));
+    expect(visited).toEqual(expected);
+    expect(new Set(visited).size).toBe(visited.length);
+    expect(visited).not.toContain(removedUri);
+    expect(visited).not.toContain(afterDelete.scrobbles?.find((row) => row.track === 'inserted above anchor')?.uri);
+  } finally {
+    await w.close();
+  }
+}
+
 it('packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database', async () => {
+  await cursorFaultJourney();
   const w = await world();
   try {
     await w.start();
