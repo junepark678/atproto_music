@@ -39,9 +39,13 @@ describe('CI runtime prerequisites', () => {
 });
 
 it('runs for pull requests and master pushes, and never cancels the master run that a deploy waits for', () => {
-  expect(workflow).toMatch(/^ {2}push:\n {4}branches: \[master\]\n {2}pull_request:\n/m);
+  // The next setting after pull_request, past blanks and comments, is not nested
+  // under it: no branch or path filter can skip a pull request.
   expect(workflow).toMatch(
-    /group: ci-\$\{\{ github\.event_name == 'pull_request' && github\.ref \|\| github\.run_id \}\}/,
+    /^ {2}push:\n {4}branches: \[master\]\n {2}pull_request:\n(?:[ \t]*(?:#.*)?\n)*(?= {0,2}[^\s#])/m,
+  );
+  expect(workflow).toMatch(
+    /group: ci-\$\{\{ github\.event_name == 'pull_request' && github\.ref \|\| github\.run_id \}\}\n {2}cancel-in-progress: true\n/,
   );
 });
 
