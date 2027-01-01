@@ -24,7 +24,7 @@ import { isPending, OperationStatus, withDueAt } from '../components/operation-s
 import type { OutboxService } from '../components/outbox-service';
 import { usePaged } from '../components/paged';
 import { type ListItem, ScrobbleList, ScrobbleText } from '../components/scrobble-list';
-import { recordVerifiedHandle, useSessionHandle } from '../components/session-identity';
+import { handleRecorder, useNewestHandle, useSessionHandle } from '../components/session-identity';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt, StaleNotice } from '../components/state-views';
 import { StatsPanel } from '../components/stats-panel';
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
@@ -76,10 +76,11 @@ function ProfileForDid({ did }: { did: Did }) {
   useEffect(() => {
     const abort = new AbortController();
     setLoad({ kind: 'loading' });
+    const recordHandle = handleRecorder(state);
     state.api.profile(did, { signal: abort.signal }).then(
       (profile) => {
         if (abort.signal.aborted) return;
-        recordVerifiedHandle(state, profile.did, profile.handle);
+        recordHandle(profile);
         setLoad({ kind: 'ready', profile, refreshing: false, refreshError: null });
       },
       (error: unknown) => {
@@ -93,9 +94,10 @@ function ProfileForDid({ did }: { did: Did }) {
   /** Re-reads the profile in place (header only; history and statistics stay). */
   const refresh = useCallback(() => {
     setLoad((current) => (current.kind === 'ready' ? { ...current, refreshing: true, refreshError: null } : current));
+    const recordHandle = handleRecorder(state);
     state.api.profile(did).then(
       (profile) => {
-        recordVerifiedHandle(state, profile.did, profile.handle);
+        recordHandle(profile);
         setLoad((current) =>
           current.kind === 'ready' && current.profile.did === did
             ? { kind: 'ready', profile, refreshing: false, refreshError: null }
@@ -156,6 +158,8 @@ function ProfileView({ profile, refreshing, refreshError, onRefresh }: ProfileVi
   const state = useAppState();
   const session = state.session.value;
   const own = session !== null && session.did === profile.did;
+  // Not profile.handle: another read of this profile may have answered with a newer one.
+  const handle = useNewestHandle(profile.did);
   const outboxState = useOutbox();
   const outbox = outboxState.status === 'ready' ? outboxState.outbox : null;
   const ops = useOutboxOps(outbox);
@@ -163,7 +167,7 @@ function ProfileView({ profile, refreshing, refreshError, onRefresh }: ProfileVi
   return (
     <section aria-labelledby="page-title" class="profile">
       <header class="profile-header">
-        <h1 id="page-title">{profile.handle !== null ? `@${profile.handle}` : 'Unknown account'}</h1>
+        <h1 id="page-title">{handle === undefined ? 'Profile' : handle !== null ? `@${handle}` : 'Unknown account'}</h1>
         <dl class="stats-totals profile-counts">
           <div>
             <dt>Scrobbles</dt>

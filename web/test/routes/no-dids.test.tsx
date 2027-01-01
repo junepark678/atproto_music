@@ -26,6 +26,27 @@ const notFound = () =>
   );
 
 describe('web/test/routes/no-dids.test.tsx', () => {
+  it('active sign-in shows only a verified handle or a neutral account label', async () => {
+    const verified = mount('/signin');
+    setSession(verified.state, SESSION, 'alice.test');
+    // The shell header shows the handle too, before the lazy route renders.
+    await vi.waitFor(() => expect(verified.root.querySelector('main')?.textContent).toContain('@alice.test'));
+    expect(verified.root.textContent).not.toContain(DID);
+    assertNoDid(verified.root);
+    verified.cleanup();
+
+    const unknown = mount('/signin', async (input) => {
+      if (new URL(String(input), 'https://music.test').pathname.endsWith('/profile'))
+        return Response.json({ ...example<Record<string, unknown>>('profile'), handle: null });
+      return undefined;
+    });
+    setSession(unknown.state, SESSION);
+    await vi.waitFor(() => expect(unknown.root.textContent).toContain('You are signed in as your account'));
+    expect(unknown.root.textContent).not.toContain(DID);
+    assertNoDid(unknown.root);
+    unknown.cleanup();
+  });
+
   it('feed, profile, not-found profile and settings never render a DID as visible text or an accessible name', async () => {
     const feed = mount('/feed');
     feed.state.session.value = SESSION;

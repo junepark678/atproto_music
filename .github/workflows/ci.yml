@@ -1,7 +1,13 @@
 name: Backend checks
 on:
+  # scripts/deploy-master.sh installs a commit only after its master push run passes.
   push:
+    branches: [master]
   pull_request:
+# A newer push to a pull request replaces its older run. Master runs always finish.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
@@ -12,6 +18,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -45,6 +52,7 @@ jobs:
   # the static-linux job was removed by ADR 0004 §12.
   ts:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
 import { scrubDids } from '../components/format';
+import { SettingsNav } from '../components/settings-nav';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
 import { useAppState } from '../state/store';
 
@@ -37,6 +38,7 @@ export default function SettingsImports() {
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Import listening history</h1>
+        <SettingsNav />
         <SignInPrompt>Sign in to import listening history.</SignInPrompt>
       </section>
     );
@@ -67,6 +69,7 @@ export default function SettingsImports() {
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Import listening history</h1>
+      <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing imports.</p>}
       {error && <ErrorState title="Imports could not be updated." error={error} onRetry={() => void refresh()} />}
       <section aria-labelledby="account-import-title">

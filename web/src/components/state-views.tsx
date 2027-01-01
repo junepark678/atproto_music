@@ -7,7 +7,6 @@
 import type { Indexing } from '@atmusic/core/api-types';
 import type { ComponentChildren } from 'preact';
 import { describeFailure, formatLocalTime } from './format';
-import './screens.css';
 
 export function LoadingState({ label }: { label: string }) {
   return (
