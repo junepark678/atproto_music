@@ -145,7 +145,7 @@ The existing [`link.json`](../../api/examples/v1.2/link.json) fixture shows a cu
 | GET `/oauth/callback` | `__Host-atmusic_oauth` | `state`, `code`, `iss` or `error` | 303 to `/` (or `/signin?error=denied`) with the session cookie; 403 `oauth_binding_mismatch` or `signin_not_allowed`, 502 `oauth_upstream` |
 | GET `/api/v1/auth/session` | session | none | 200 Session; 401 |
 | POST `/api/v1/auth/logout` | session + CSRF | `{everywhere?}` | 204 |
-| DELETE `/api/v1/account/connection` | session + CSRF | none | 204: OAuth session revoked and deleted, every web session, protocol credential and link deleted, unsent operations cancelled |
+| DELETE `/api/v1/account/connection` | session + CSRF | none | 204: OAuth session deleted locally, every web session, protocol credential and link deleted, pending sign-in states removed, unsent operations cancelled; upstream revocation is attempted after the response |
 | POST `/api/v1/scrobbles` | session + CSRF | ScrobbleInput, `Idempotency-Key` | 202 Accepted; 400 `idempotency_key_required` or `invalid_idempotency_key`, 409 `idempotency_conflict`, 429 `rate_limited` with `Retry-After` over the daily listen cap (nothing written, key unbound), 503 `publication_disabled` |
 | DELETE `/api/v1/scrobbles/{id}` | session + CSRF | URL-encoded AT URI | 202 Accepted; another DID's record 404 |
 | PUT `/api/v1/follows/{did}` | session + CSRF | DID | 202 Accepted |

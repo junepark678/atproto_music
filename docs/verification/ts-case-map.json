@@ -1265,7 +1265,8 @@
     },
     {
       "case": "M6.3.3/disconnect_effect",
-      "target": "worker/test/node/http/auth.test.ts › disconnect_effect: deletes the grant and cancels pending work before revocation finishes; a reconnect survives the late revoke"
+      "target": "worker/test/node/http/auth.test.ts › disconnect_effect: deletes the grant and cancels pending work before revocation finishes; a reconnect survives the late revoke",
+      "note": "Node disconnect commits locally before its 204, removes pending OAuth state, fences in-flight refreshes and old writers, and drains bounded upstream revocation during graceful shutdown. The same file also asserts a pending authorization cannot sign in after disconnect, a late refresh leaves no grant or held session and is revoked upstream, and an old writer cannot dispatch after reconnect."
     },
     {
       "case": "M6.3.3/suppression",

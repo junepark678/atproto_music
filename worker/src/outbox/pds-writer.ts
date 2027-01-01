@@ -30,6 +30,8 @@ import type { Clock } from '@atmusic/core/deps';
 import { isTid } from '@atmusic/core/syntax';
 import { classify, classifyResponse, type WriteOperation } from '@atmusic/core/write-policy';
 import { TokenInvalidError, TokenRefreshError, TokenRevokedError } from '@atproto/oauth-client-node';
+import { type ConnectionToken, EndedOAuthFlowError, oauthConnectionFlow } from '../bff/oauth-stores';
+import { TransportError } from '../node/pinned-transport';
 import { WRITE_COST } from './budget';
 
 /** policyFetch caps for PdsWriter requests (bound by the composition, N2-03/N4-01). */
@@ -73,15 +75,21 @@ export function sessionWriter(
     fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
   },
   connected: () => boolean = () => true,
+  connectionToken?: ConnectionToken,
 ): PdsWriter {
+  const token = connectionToken;
   return {
     did: session.did,
     ...(typeof session.tokenSet?.scope === 'string' ? { scope: session.tokenSet.scope } : {}),
     fetchHandler: async (pathname, init) => {
-      if (!connected()) throw new ReauthRequiredError();
+      if (!connected() || token?.ended) throw new ReauthRequiredError();
       try {
-        return await session.fetchHandler(pathname, init);
+        return await oauthConnectionFlow.run(token ?? { ended: false }, () => session.fetchHandler(pathname, init));
       } catch (error) {
+        if (error instanceof EndedOAuthFlowError) {
+          if (token?.ended || !connected()) throw new ReauthRequiredError();
+          throw new TransportError('connect', 'OAuth refresh was superseded by another connection');
+        }
         if (isReauthError(error)) throw new ReauthRequiredError();
         throw error;
       }

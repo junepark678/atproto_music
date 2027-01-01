@@ -98,10 +98,13 @@ import type { OAuthKeyset } from './keyset';
 import {
   ClockTtlStore,
   type ConditionalDeleteOutcome,
+  type ConnectionToken,
+  EndedOAuthFlowError,
   encodeAppState,
   type NodeSavedSession,
   OAuthSessionStore,
   OAuthStateStore,
+  oauthConnectionFlow,
 } from './oauth-stores';
 
 /**
@@ -322,6 +325,7 @@ export interface CallbackResult {
   /** The handle sign-in started from, or null. */
   startedFrom: string | null;
   session: OAuthSession;
+  connectionToken: ConnectionToken;
 }
 
 export interface RevokeOptions {
@@ -354,12 +358,16 @@ export interface OAuthService {
     did: string,
     session: NodeSavedSession | undefined,
   ): Promise<'unconfirmed' | 'not_attempted' | 'failed'>;
+  scheduleDisconnectedRevoke(did: string, session: NodeSavedSession | undefined): void;
   /** `oauth_store_degraded` (§5.5). */
   degraded(): boolean;
   /** Retry the held session writes; true when none is left. */
   flush(): boolean;
   /** The expiry-sweep step for oauth_states. */
   sweepExpiredStates(nowMs?: number): number;
+  currentConnection(did: string): ConnectionToken;
+  connectionLive(token: ConnectionToken): boolean;
+  drainPendingRevocations(): Promise<void>;
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -386,6 +394,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   const { db, clock, random, log } = deps;
   const stateStore = new OAuthStateStore({ db, clock, box: deps.box, log });
   const sessionStore = new OAuthSessionStore({ db, clock, box: deps.box, log, revocations: deps.revocations });
+  const pendingRevocations = new Set<Promise<void>>();
 
   /** DIDs whose callback is running: the library's revoke of their previous session only deletes the old row. */
   const inCallback = new Map<string, number>();
@@ -400,6 +409,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   sessionStore.quiet = (did) => inCallback.has(did);
 
   const onSessionUpdated = (sub: string): void => {
+    if (oauthConnectionFlow.getStore()?.ended) return;
     try {
       const now = clock.nowMs();
       let unblocked = 0;
@@ -444,11 +454,13 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   };
 
   const onSessionDeleted = (sub: string, cause: unknown): void => {
+    if (oauthConnectionFlow.getStore()?.ended) return;
     if (inCallback.has(sub)) {
       log.log('info', 'oauth_session_replaced', { did: sub });
       return;
     }
     markSessionLost(sub, cause);
+    sessionStore.end(sub);
   };
 
   const markSignedOut = (did: string): void => {
@@ -468,7 +480,12 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     requestLock: requestLocalLock,
     identityResolver: createOAuthIdentityResolver(deps.identity),
     handleResolver: refusingHandleResolver as unknown as NonNullable<NodeOAuthClientOptions['handleResolver']>,
-    fetch: bindPolicyFetch(deps.policyFetch, OAUTH_FETCH_CAPS),
+    fetch: async (input, init) => {
+      const token = oauthConnectionFlow.getStore();
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (headers.has('authorization') && token?.ended) throw new EndedOAuthFlowError();
+      return bindPolicyFetch(deps.policyFetch, OAUTH_FETCH_CAPS)(input, init);
+    },
     runtimeImplementation: {
       requestLock: requestLocalLock,
       createKey: (algs) => createDpopKey(algs, random),
@@ -530,10 +547,28 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     }
   }
 
+  function scheduleDisconnectedRevoke(did: string, saved: NodeSavedSession | undefined): void {
+    let pending!: Promise<void>;
+    pending = revokeDisconnected(did, saved)
+      .then((outcome) => {
+        log.log('info', 'account_disconnect_revocation', { did, upstreamOutcome: outcome });
+      })
+      .catch((error) => {
+        log.log('warn', 'account_disconnect_revocation', { did, upstreamOutcome: 'failed', error: errorClass(error) });
+      })
+      .then(() => {
+        pendingRevocations.delete(pending);
+      });
+    pendingRevocations.add(pending);
+  }
+
   /** The binding check's revocation of the session this callback just stored. */
   async function revokeNewSession(did: string): Promise<void> {
     const outcome = await withDidLock(did, () => revokeCurrent(did));
-    if (outcome === 'deleted') markSessionLost(did, new Error('binding check'));
+    if (outcome === 'deleted') {
+      sessionStore.end(did);
+      markSessionLost(did, new Error('binding check'));
+    }
   }
 
   async function authorize(input: string, o: AuthorizeOptions): Promise<AuthorizeResult> {
@@ -562,6 +597,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       throw new OAuthFlowError('oauth_upstream', 'handle resolution failed', { cause: error });
     }
     if (o.allow && !o.allow(did)) throw new OAuthFlowError('signin_not_allowed', 'the sign-in policy refuses this DID');
+    const connection = sessionStore.current(did);
 
     // Capabilities first: an AS without PAR or S256 PKCE is refused before any state exists.
     let metadata: Awaited<ReturnType<NodeOAuthClient['oauthResolver']['resolveFromIdentity']>>['metadata'];
@@ -585,7 +621,13 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     const appState = encodeAppState({ v: 1, flow, binding: Buffer.from(o.bindingHash).toString('hex'), did, handle });
     let url: URL;
     try {
-      url = await client.authorize(did, { state: appState, signal: o.signal });
+      url = await oauthConnectionFlow.run(connection, () =>
+        client.authorize(did, { state: appState, signal: o.signal }),
+      );
+      if (connection.ended) {
+        stateStore.discardFlow(flow);
+        throw new EndedOAuthFlowError();
+      }
     } catch (error) {
       stateStore.discardFlow(flow);
       throw classify(error, 'authorize');
@@ -615,12 +657,14 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     const expected = seen.app;
 
     let result: Awaited<ReturnType<NodeOAuthClient['callback']>>;
-    const disconnectEpoch = sessionStore.currentDisconnectEpoch(expected.did);
-    sessionStore.beginCallback(expected.did, disconnectEpoch);
+    const connection = sessionStore.current(expected.did);
     enter(inCallback, expected.did);
     try {
-      result = await client.callback(params);
+      result = await oauthConnectionFlow.run(connection, () => client.callback(params));
     } catch (error) {
+      if (connection.ended) {
+        throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
+      }
       const upstreamError = params.get('error');
       if (upstreamError !== null && error instanceof OAuthCallbackError && error.cause === undefined) {
         throw new OAuthFlowError('oauth_denied', 'the authorization server refused the request', {
@@ -637,7 +681,6 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       }
       throw classify(error, 'callback');
     } finally {
-      sessionStore.endCallback(expected.did);
       leave(inCallback, expected.did);
       settlePendingSignOut(expected.did);
     }
@@ -692,7 +735,9 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       });
     }
     log.log('info', 'oauth_signed_in', { did: sub });
-    return { did: sub, handle: identity.handle, startedFrom: expected.handle, session };
+    if (connection.ended)
+      throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
+    return { did: sub, handle: identity.handle, startedFrom: expected.handle, session, connectionToken: connection };
   }
 
   /** A callback of `did` ended: apply the sign-out a revoke() deferred, unless a session exists now. */
@@ -714,6 +759,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         pendingSignOut.add(did);
         return 'revoked';
       }
+      sessionStore.end(did);
       markSignedOut(did);
       log.log('info', 'oauth_revoked', { did });
       return 'revoked';
@@ -727,15 +773,22 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     authorize,
     callback,
     restore: async (did, refresh = 'auto') => {
-      const session = await client.restore(did, refresh);
+      const connection = sessionStore.current(did);
+      const session = await oauthConnectionFlow.run(connection, () => client.restore(did, refresh));
       if (!sessionStore.has(did)) throw new OAuthFlowError('oauth_upstream', 'the local connection was removed');
       return session;
     },
     revoke,
     disconnectLocal: (did) => sessionStore.disconnect(did),
     revokeDisconnected,
+    scheduleDisconnectedRevoke,
+    drainPendingRevocations: async () => {
+      await Promise.all([...pendingRevocations]);
+    },
     degraded: () => sessionStore.degraded(),
     flush: () => sessionStore.flush(),
     sweepExpiredStates: (nowMs) => stateStore.sweepExpired(nowMs),
+    currentConnection: (did) => sessionStore.current(did),
+    connectionLive: (token) => !token.ended,
   };
 }

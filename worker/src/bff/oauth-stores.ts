@@ -51,6 +51,7 @@
 // in-memory per-DID version for this check; `generation` cannot serve, since
 // a row deleted and inserted again starts at 1 again.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { Clock } from '@atmusic/core/deps';
 import type {
@@ -65,6 +66,17 @@ import type { Logger } from '../do/contracts';
 import type { Db } from '../do/db';
 
 export type { NodeSavedSession };
+
+export interface ConnectionToken {
+  ended: boolean;
+}
+export const oauthConnectionFlow = new AsyncLocalStorage<ConnectionToken>();
+export class EndedOAuthFlowError extends Error {
+  constructor() {
+    super('OAuth flow ended by disconnect');
+    this.name = 'EndedOAuthFlowError';
+  }
+}
 
 /** ADR §5.5: covers the reference AS's 5-minute PAR and authorization inactivity windows. */
 export const OAUTH_STATE_TTL_MS = 600_000;
@@ -269,6 +281,21 @@ export class OAuthStateStore implements NodeSavedStateStore {
   sweepExpired(nowMs = this.deps.clock.nowMs()): number {
     return this.deps.db.run('DELETE FROM oauth_states WHERE expires_at_ms <= ?', nowMs).rowsWritten;
   }
+
+  deleteDid(did: string): number {
+    let deleted = 0;
+    for (const row of this.deps.db.all<{ key_hash: ArrayBuffer; ciphertext: ArrayBuffer; expires_at_ms: number }>(
+      'SELECT key_hash, ciphertext, expires_at_ms FROM oauth_states',
+    )) {
+      const hash = new Uint8Array(row.key_hash);
+      const value = this.deps.clock.nowMs() >= row.expires_at_ms ? undefined : this.open(hash, row.ciphertext);
+      const app = decodeAppState(value?.appState);
+      if (app?.did === did || app === null) {
+        deleted += this.deps.db.run('DELETE FROM oauth_states WHERE key_hash = ?', row.key_hash).rowsWritten;
+      }
+    }
+    return deleted;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +320,7 @@ export interface Held {
   session: NodeSavedSession;
   /** When set() was called: the refresh time the row records once the write succeeds. */
   atMs: number;
+  connection?: ConnectionToken;
 }
 
 /** What `snapshot(did)` saw: the session `revoke()` sets out to revoke. */
@@ -313,15 +341,28 @@ export type ConditionalDeleteOutcome = 'deleted' | 'absent' | 'superseded';
 
 export class OAuthSessionStore implements NodeSavedSessionStore {
   private readonly held = new Map<string, Held>();
-  private readonly disconnected = new Set<string>();
-  private readonly disconnectEpoch = new Map<string, number>();
-  private readonly callbackEpoch = new Map<string, number>();
+  private readonly connections = new Map<string, ConnectionToken>();
   /** Bumped by every set() and del() of a DID (the conditional-delete check). */
   private readonly versions = new Map<string, number>();
   /** DIDs whose deletions are not journaled right now (the callback's replacement of the old session). */
   quiet: (did: string) => boolean = () => false;
 
   constructor(private readonly deps: OAuthSessionStoreDeps) {}
+
+  current(did: string): ConnectionToken {
+    let token = this.connections.get(did);
+    if (token === undefined) {
+      token = { ended: false };
+      this.connections.set(did, token);
+    }
+    return token;
+  }
+
+  end(did: string): void {
+    const token = this.connections.get(did);
+    if (token !== undefined) token.ended = true;
+    this.connections.delete(did);
+  }
 
   /** True while a session update is only in memory (readiness and adminStatus: `oauth_store_degraded`). */
   degraded(): boolean {
@@ -363,6 +404,10 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
   /** Retry every held write. Returns true when nothing is held any more. Never throws. */
   flush(): boolean {
     for (const [did, h] of [...this.held]) {
+      if (h.connection?.ended || this.connections.get(did)?.ended) {
+        this.held.delete(did);
+        continue;
+      }
       try {
         this.write(did, h.session, h.atMs);
       } catch (error) {
@@ -390,10 +435,8 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
 
   /** Writes unconditionally; on a storage failure keeps the session in memory. Never throws. */
   set(did: string, session: NodeSavedSession): void {
-    if (this.disconnected.has(did)) {
-      if (this.callbackEpoch.get(did) !== this.currentDisconnectEpoch(did)) return;
-      this.disconnected.delete(did);
-    }
+    const connection = oauthConnectionFlow.getStore();
+    if (connection?.ended) throw new EndedOAuthFlowError();
     this.bump(did);
     const atMs = this.deps.clock.nowMs();
     this.flush();
@@ -401,7 +444,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
       this.write(did, session, atMs);
       this.held.delete(did);
     } catch (error) {
-      this.held.set(did, { session, atMs });
+      this.held.set(did, { session, atMs, ...(connection === undefined ? {} : { connection }) });
       this.deps.log.log('error', 'oauth_store_write_failed', { did, held: this.held.size, ...errorClass(error) });
     }
   }
@@ -434,25 +477,11 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
     return {
       session,
       commit: () => {
-        this.disconnected.add(did);
-        this.disconnectEpoch.set(did, (this.disconnectEpoch.get(did) ?? 0) + 1);
+        this.end(did);
         this.bump(did);
         this.held.delete(did);
       },
     };
-  }
-
-  /** Mark the library's callback set() as a deliberate new connection. */
-  beginCallback(did: string, epoch: number): void {
-    this.callbackEpoch.set(did, epoch);
-  }
-
-  endCallback(did: string): void {
-    this.callbackEpoch.delete(did);
-  }
-
-  currentDisconnectEpoch(did: string): number {
-    return this.disconnectEpoch.get(did) ?? 0;
   }
 
   get(did: string): NodeSavedSession | undefined {
@@ -483,6 +512,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
 
   /** Delete the session (held and stored); the deletion is journaled unless `quiet(did)`. */
   del(did: string): void {
+    if (oauthConnectionFlow.getStore()?.ended) return;
     this.bump(did);
     this.held.delete(did);
     const journal = !this.quiet(did);

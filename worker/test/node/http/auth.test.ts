@@ -28,6 +28,7 @@ import { seededRandom } from '@atmusic/core/test-support/random';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRevocations } from '../../../src/app/revocations';
 import { buildClientMetadata } from '../../../src/bff/client-metadata';
+import { EndedOAuthFlowError } from '../../../src/bff/oauth-stores';
 import type { SignInPolicy } from '../../../src/bff/reconcile';
 import { createAppPassword, revokeAppPassword } from '../../../src/credentials/app-passwords';
 import { createLastfmApp } from '../../../src/credentials/lastfm-apps';
@@ -42,7 +43,7 @@ import type { NodeEnv } from '../../../src/node/config';
 import { pullWriterAvailability } from '../../../src/node/pull-writer-availability';
 import type { Secrets } from '../../../src/node/secrets';
 import type { SqliteDb } from '../../../src/node/sqlite-db';
-import { sessionWriter } from '../../../src/outbox/pds-writer';
+import { PdsXrpc, sessionWriter } from '../../../src/outbox/pds-writer';
 import { outboxExtension } from '../../../src/outbox/runner';
 import { enqueueScrobbleCreates } from '../../../src/outbox/scrobble-ops';
 import { stagePullPage } from '../../../src/sync/pull-staging';
@@ -175,9 +176,11 @@ async function world(o: WorldOptions = {}) {
           writers: {
             writerFor: async (did) => {
               if (app === null) return null;
-              const session = await app.composed.app.auth.oauth.restore(did);
+              const oauth = app.composed.app.auth.oauth;
+              const connection = oauth.currentConnection(did);
+              const session = await oauth.restore(did);
               const { scope } = await session.getTokenInfo();
-              return { ...sessionWriter(session, () => app!.composed.app.auth.oauth.sessionStore.has(did)), scope };
+              return { ...sessionWriter(session, () => oauth.sessionStore.has(did), connection), scope };
             },
           },
         }),
@@ -1086,6 +1089,7 @@ describe('the auth routes', () => {
         headers: { cookie, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': await w.csrf(token) },
       }),
     );
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
     expect(res.status).toBe(204);
     expect(res.body).toBe('');
     expect(res.cookies).toEqual([CLEAR_SESSION]);
@@ -1195,6 +1199,9 @@ describe('the auth routes', () => {
       headers: { cookie: `${SESSION_COOKIE}=${token}`, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': csrf },
     });
     await reached;
+    const response = await read(await disconnect);
+    expect(response.status).toBe(204);
+    expect(response.cookies).toEqual([CLEAR_SESSION]);
     const localGone =
       w.count('oauth_sessions', 'did = ?', ALICE) === 0 &&
       w.count('web_sessions', 'did = ?', ALICE) === 0 &&
@@ -1205,15 +1212,14 @@ describe('the auth routes', () => {
     const replacement = await w.signIn(alice);
     expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(1);
     release();
-    const response = await read(await disconnect);
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
     expect(response.status).toBe(204);
     expect(localGone).toBe(true);
     expect(whileRevoking).toEqual(before);
     expect(w.app.log.logs).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          event: 'account_disconnected',
-          localOutcome: 'deleted',
+          event: 'account_disconnect_revocation',
           upstreamOutcome: 'unconfirmed',
         }),
       ]),
@@ -1233,10 +1239,15 @@ describe('the auth routes', () => {
     const refreshReached = new Promise<void>((resolve) => (markRefresh = resolve));
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
+    let revokeCalls = 0;
     w.state.intercept = (req) => {
-      if (new URL(req.url).pathname !== '/oauth/token') return null;
-      markRefresh();
-      return held.then(() => w.as.fetch(req));
+      const path = new URL(req.url).pathname;
+      if (path === '/oauth/revoke' && ++revokeCalls === 1) return Promise.resolve(new Response(null, { status: 503 }));
+      if (path === '/oauth/token') {
+        markRefresh();
+        return held.then(() => w.as.fetch(req));
+      }
+      return null;
     };
     const refresh = w.app.composed.app.auth.oauth.restore(ALICE, true);
     await refreshReached;
@@ -1251,9 +1262,194 @@ describe('the auth routes', () => {
     expect(w.count('web_sessions', 'did = ?', ALICE)).toBe(0);
     release();
     await expect(refresh).rejects.toThrow();
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
     expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(0);
     expect(w.app.composed.app.auth.oauth.sessionStore.heldDids()).not.toContain(ALICE);
     expect((await w.sessionGet(token)).status).toBe(401);
+    expect(w.accountStatus(ALICE)).toBe('signed_out');
+    expect(w.as.sessions(ALICE).filter((session) => session.revoked === null)).toHaveLength(0);
+    expect(w.as.revocations.filter((entry) => entry.source === 'endpoint')).toHaveLength(1);
+  });
+
+  it('disconnect_effect: a pending authorization is removed and cannot sign in after disconnect', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const session = await w.signIn(alice);
+    const pending = await w.begin(alice.handle);
+    const callback = await w.browse(pending.authorizeUrl);
+    const response = await read(
+      await w.app.fetch('/api/v1/account/connection', {
+        method: 'DELETE',
+        headers: {
+          cookie: `${SESSION_COOKIE}=${session}`,
+          origin: TEST_PUBLIC_ORIGIN,
+          'x-csrf-token': await w.csrf(session),
+        },
+      }),
+    );
+    expect(response.status).toBe(204);
+    expect(w.count('oauth_states')).toBe(0);
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
+    const refused = await read(await w.callback(callback, pending.binding));
+    expect(refused.status).toBe(403);
+    expect(refused.cookies).toEqual([expect.stringContaining(`${BINDING_COOKIE}=`)]);
+    expect(refused.cookies.some((cookie) => cookie.startsWith(`${SESSION_COOKIE}=`))).toBe(false);
+    expect(signInRows(w)).toEqual({ oauth: 0, web: 0, accounts: 1 });
+    expect(w.accountStatus(ALICE)).toBe('signed_out');
+    const reconnected = await w.signIn(alice);
+    expect((await w.sessionGet(reconnected)).status).toBe(200);
+  });
+
+  it('disconnect_effect: a callback held at code exchange is refused without storing its session', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const oldCookie = await w.signIn(alice);
+    const queued = await enqueueScrobbleCreates(w.app.composed.core.deps, {
+      did: ALICE,
+      origin: 'web',
+      inputs: [{ artist: 'A', track: 'Held', listenedAt: '2026-01-15T11:00:00Z' }],
+    });
+    if (!queued.ok) throw new Error('enqueue failed');
+    const operation = queued.operations[0]!;
+    w.db.run("UPDATE operations SET attempts = 1, state = 'blocked' WHERE id = ?", operation.id);
+    const pending = await w.begin(alice.handle);
+    const callback = await w.browse(pending.authorizeUrl);
+    let exchangeStarted!: () => void;
+    const reached = new Promise<void>((resolve) => (exchangeStarted = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    w.state.intercept = (req) => {
+      if (new URL(req.url).pathname !== '/oauth/token') return null;
+      exchangeStarted();
+      return held.then(() => w.as.fetch(req));
+    };
+    const callbackResponse = w.callback(callback, pending.binding);
+    await reached;
+    const disconnected = await read(
+      await w.app.fetch('/api/v1/account/connection', {
+        method: 'DELETE',
+        headers: {
+          cookie: `${SESSION_COOKIE}=${oldCookie}`,
+          origin: TEST_PUBLIC_ORIGIN,
+          'x-csrf-token': await w.csrf(oldCookie),
+        },
+      }),
+    );
+    expect(disconnected.status).toBe(204);
+    release();
+    const refused = await read(await callbackResponse);
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
+    expect(refused.status).toBe(403);
+    expect(refused.cookies.some((cookie) => cookie.startsWith(`${SESSION_COOKIE}=`))).toBe(false);
+    expect(w.count('oauth_sessions')).toBe(0);
+    expect(w.count('web_sessions')).toBe(0);
+    expect(w.accountStatus(ALICE)).toBe('signed_out');
+    expect(w.db.one<{ state: string }>('SELECT state FROM operations WHERE id = ?', operation.id)?.state).toBe(
+      'blocked',
+    );
+  });
+
+  it('disconnect_effect: a writer captured from the old grant cannot dispatch after reconnect', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const oldCookie = await w.signIn(alice);
+    const oauth = w.app.composed.app.auth.oauth;
+    const connection = oauth.currentConnection(ALICE);
+    const oldSession = await oauth.restore(ALICE, false);
+    const writer = sessionWriter(oldSession, () => oauth.sessionStore.has(ALICE), connection);
+    const disconnected = await read(
+      await w.app.fetch('/api/v1/account/connection', {
+        method: 'DELETE',
+        headers: {
+          cookie: `${SESSION_COOKIE}=${oldCookie}`,
+          origin: TEST_PUBLIC_ORIGIN,
+          'x-csrf-token': await w.csrf(oldCookie),
+        },
+      }),
+    );
+    expect(disconnected.status).toBe(204);
+    await oauth.drainPendingRevocations();
+    const replacement = await w.signIn(alice);
+    const writesBefore = w.calls.entries.filter((entry) =>
+      entry.path.endsWith('/com.atproto.repo.createRecord'),
+    ).length;
+    await expect(
+      writer.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
+        method: 'POST',
+        body: JSON.stringify({ repo: ALICE, collection: SCROBBLE, rkey: '3kdisconnect0002', record: {} }),
+      }),
+    ).rejects.toThrow('sign-in required');
+    expect(w.calls.entries.filter((entry) => entry.path.endsWith('/com.atproto.repo.createRecord'))).toHaveLength(
+      writesBefore,
+    );
+    expect((await w.sessionGet(replacement)).status).toBe(200);
+  });
+
+  it('disconnect_effect: an expired old writer held at refresh cannot write after disconnect', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    const cookie = await w.signIn(alice);
+    const oauth = w.app.composed.app.auth.oauth;
+    const connection = oauth.currentConnection(ALICE);
+    const session = await oauth.restore(ALICE, false);
+    const writer = sessionWriter(session, () => oauth.sessionStore.has(ALICE), connection);
+    w.advance(48 * 60 * 60 * 1000);
+    let refreshStarted!: () => void;
+    const reached = new Promise<void>((resolve) => (refreshStarted = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    w.state.intercept = (req) => {
+      if (new URL(req.url).pathname !== '/oauth/token') return null;
+      refreshStarted();
+      return held.then(() => w.as.fetch(req));
+    };
+    const writesBefore = w.calls.entries.filter((entry) =>
+      entry.path.endsWith('/com.atproto.repo.createRecord'),
+    ).length;
+    const write = writer.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
+      method: 'POST',
+      body: JSON.stringify({ repo: ALICE, collection: SCROBBLE, rkey: '3kdisconnect0003', record: {} }),
+    });
+    await reached;
+    const disconnected = await read(
+      await w.app.fetch('/api/v1/account/connection', {
+        method: 'DELETE',
+        headers: {
+          cookie: `${SESSION_COOKIE}=${cookie}`,
+          origin: TEST_PUBLIC_ORIGIN,
+          'x-csrf-token': await w.csrf(cookie),
+        },
+      }),
+    );
+    expect(disconnected.status).toBe(204);
+    release();
+    await expect(write).rejects.toThrow();
+    await oauth.drainPendingRevocations();
+    expect(w.calls.entries.filter((entry) => entry.path.endsWith('/com.atproto.repo.createRecord'))).toHaveLength(
+      writesBefore,
+    );
+    expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(0);
+  });
+
+  it('a live writer that joins an ended refresh classifies the failure as transient', async () => {
+    const w = await world();
+    const token = w.app.composed.app.auth.oauth.currentConnection(ALICE);
+    const writer = sessionWriter(
+      {
+        did: ALICE,
+        fetchHandler: async () => {
+          throw new EndedOAuthFlowError();
+        },
+      },
+      () => true,
+      token,
+    );
+    const result = await new PdsXrpc(writer, w.clock).procedure(
+      'com.atproto.repo.createRecord',
+      { repo: ALICE, collection: SCROBBLE, rkey: '3kdisconnect0004', record: {} },
+      'create',
+    );
+    expect(result).toMatchObject({ ok: false, failure: { kind: 'transient', code: 'transport_connect' } });
   });
 
   it('disconnect_effect: an upstream revocation failure still returns 204 after local deletion', async () => {
@@ -1270,6 +1466,7 @@ describe('the auth routes', () => {
         headers: { cookie: `${SESSION_COOKIE}=${token}`, origin: TEST_PUBLIC_ORIGIN, 'x-csrf-token': csrf },
       }),
     );
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
     expect(response.status).toBe(204);
     expect(w.count('oauth_sessions', 'did = ?', ALICE)).toBe(0);
     expect(w.count('web_sessions', 'did = ?', ALICE)).toBe(0);
@@ -1281,8 +1478,7 @@ describe('the auth routes', () => {
     expect(w.app.log.logs).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          event: 'account_disconnected',
-          localOutcome: 'deleted',
+          event: 'account_disconnect_revocation',
           upstreamOutcome: 'unconfirmed',
         }),
       ]),

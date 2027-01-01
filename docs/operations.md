@@ -37,7 +37,7 @@ The admin socket also reports forwarding storage: counts and a logical text-byte
 
 `journalctl --user -u atmusic` (add `-f` to follow, `-o cat` for the bare JSON). Every application event is one JSON line `{…fields, "level", "event"}`. Request lines carry method, route pattern, status, duration and request id, and **never a query string or body on any route**: Last.fm and the OAuth callback carry credentials in query strings, so no route is exempt. The only request parameter logged is the Last.fm `method` name, from a fixed allowlist. The logger also drops every field whose name looks like a credential and replaces the configured secret values wherever they occur. Error responses carry a `requestId` that also appears in the matching log line.
 
-Events to watch: `run.config_error` (exit 78), `run.database_locked` (exit 75), `run.migrated`, `run.ready`, `backup.*`, `oauth_store_write_failed` / `oauth_store_write_recovered`, `oauth_session_deleted`, `forward.credential_unreadable`, `alarm.failed`, `jetstream_disconnected`, `verify_failed` counters.
+Events to watch: `run.config_error` (exit 78), `run.database_locked` (exit 75), `run.migrated`, `run.ready`, `backup.*`, `oauth_store_write_failed` / `oauth_store_write_recovered`, `oauth_session_deleted`, `account_disconnect_revocation` (background upstream outcome after the local 204), `forward.credential_unreadable`, `alarm.failed`, `jetstream_disconnected`, `verify_failed` counters.
 
 ## MusicBrainz metadata sync (draft B23)
 

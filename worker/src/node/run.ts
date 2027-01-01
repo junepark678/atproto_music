@@ -575,6 +575,7 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
         await backups.idle();
       },
       closeServices: async () => {
+        await composed.app.auth.drainPendingRevocations();
         watchdog?.stop();
         await socket.close();
         journal.close();

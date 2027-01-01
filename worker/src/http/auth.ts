@@ -255,6 +255,7 @@ export function oauthBindingFromCookies(cookieHeader: string | null): string | n
 export interface AuthServices {
   /** The confidential OAuth client (the outbox writers and the keepalive may share it). */
   readonly oauth: OAuthService;
+  drainPendingRevocations(): Promise<void>;
   readonly sessions: WebSessions;
   readonly revocations: Revocations;
   /** ATMUSIC_PUBLIC_ORIGIN. */
@@ -361,10 +362,12 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
 
   let did: string;
   let verifiedHandle: string | null;
+  let connectionToken: ReturnType<typeof auth.oauth.currentConnection>;
   try {
     const result = await auth.oauth.callback(params, { bindingHash: binding === null ? null : hashToken(binding) });
     did = result.did;
     verifiedHandle = result.handle;
+    connectionToken = result.connectionToken;
   } catch (error) {
     if (!(error instanceof OAuthFlowError)) {
       log.log('error', 'oauth_callback_failed', { requestId: ctx.requestId, error: errorName(error) });
@@ -392,12 +395,15 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     }
 
     const { db, clock } = deps;
+    if (!auth.oauth.connectionLive(connectionToken)) {
+      return authErrorResponse('oauth_binding_mismatch', ctx.requestId, clear);
+    }
     ensureAccount({ db, clock }, { did, verifiedHandle });
     const admitted = admit(db, did, 'notify', clock.nowMs());
     if (admitted.status === 'busy') log.log('info', 'signin_admission_deferred', { did, reason: admitted.reason });
-    if (admitted.status === 'admitted') await armSnapshot(ctx, log);
     const issued = auth.sessions.create(did);
     log.log('info', 'signed_in', { requestId: ctx.requestId, did, admission: admitted.status });
+    if (admitted.status === 'admitted') void armSnapshot(ctx, log);
     return redirect(SIGNED_IN_LOCATION, [...clear, issued.setCookie]);
   } catch (error) {
     // No session cookie; the login-binding cookie is still cleared.
@@ -540,6 +546,7 @@ export function disconnectLocally(
     db: Db;
     revocations: Revocations;
     disconnectOAuth?: () => { session: NodeSavedSession | undefined; commit: () => void };
+    deletePendingOAuthStates?: (did: string) => number;
   },
   did: string,
   nowMs: number,
@@ -553,6 +560,7 @@ export function disconnectLocally(
   let oauthSession: NodeSavedSession | undefined;
   let completeOAuthDisconnect: (() => void) | undefined;
   db.tx(() => {
+    add('oauth_states', deps.deletePendingOAuthStates?.(did) ?? 0);
     const oauthRows = db.one<{ n: number }>('SELECT count(*) AS n FROM oauth_sessions WHERE did = ?', did)?.n ?? 0;
     const oauthDisconnect = deps.disconnectOAuth?.();
     oauthSession = oauthDisconnect?.session;
@@ -622,20 +630,25 @@ export async function deleteAccountConnection(req: Request, ctx: RequestCtx): Pr
   if (!guard.ok) return guard.response;
   const did = guard.session.did;
   const { db, clock, log } = need(ctx, 'deps');
-  // Local first: nothing of the DID is usable while the upstream revocation awaits the AS.
+  // Local first: nothing of the DID is usable when the response is sent.
   const report = disconnectLocally(
-    { db, revocations: auth.revocations, disconnectOAuth: () => auth.oauth.disconnectLocal(did) },
+    {
+      db,
+      revocations: auth.revocations,
+      disconnectOAuth: () => auth.oauth.disconnectLocal(did),
+      deletePendingOAuthStates: (accountDid) => auth.oauth.stateStore.deleteDid(accountDid),
+    },
     did,
     clock.nowMs(),
   );
-  const outcome = await auth.oauth.revokeDisconnected(did, report.oauthSession);
+  auth.oauth.scheduleDisconnectedRevoke(did, report.oauthSession);
   log.log('info', 'account_disconnected', {
     requestId: ctx.requestId,
     did,
     changed: report.changed,
     cancelled: report.cancelled.length,
     localOutcome: 'deleted',
-    upstreamOutcome: outcome,
+    upstreamOutcome: 'pending',
   });
   return noContent([clearSessionCookie()]);
 }
@@ -702,6 +715,7 @@ export async function authFeature(secrets: Secrets, options: AuthFeatureOptions)
         });
       const auth: AuthServices = {
         oauth,
+        drainPendingRevocations: () => oauth!.drainPendingRevocations(),
         sessions: createWebSessions({
           db: deps.db,
           clock: deps.clock,
