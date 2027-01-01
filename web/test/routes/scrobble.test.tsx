@@ -9,6 +9,8 @@ import { ScrobbleForm } from '../../src/routes/scrobble';
 import { type Session, sessionClient } from '../../src/session/client';
 import { announceSessionReady, listenForSessionReady } from '../../src/session/reauth-channel';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { setTimeZonePreference, TIME_ZONE_STORAGE_KEY } from '../../src/state/time-zone';
+import { setTimeZone } from '../setup';
 import { META, manualServices, mountOwned, ownTest, settleRouteImport } from './support';
 
 const session: Session = {
@@ -32,7 +34,62 @@ const uri = `at://${session.did}/com.example.atmusic.scrobble/r01`;
 afterEach(() => {
   vi.unstubAllGlobals();
   sessionStorage.removeItem('atmusic:scrobble-draft');
+  setTimeZonePreference('auto');
 });
+
+/** The form alone, with an outbox that only records what it is given. */
+function openForm() {
+  const state = createAppState();
+  setSession(state, session);
+  const outbox = new OutboxService(session, 'com.example.atmusic');
+  const sent: unknown[] = [];
+  outbox.scrobble = async (input) => {
+    sent.push(input);
+    throw new Error('not sent in this test');
+  };
+  const services: ScreenServices = {
+    clock: { nowMs: () => Date.parse('2026-01-15T12:00:00Z') },
+    random: { bytes: (n) => new Uint8Array(n), float: () => 0 },
+    ticker: { every: () => () => undefined },
+    session: async () => ({
+      signIn: async () => undefined,
+      signOut: async () => undefined,
+      expiry: async () => null,
+    }),
+    outbox: async () => outbox,
+    closeOutbox: async () => undefined,
+  };
+  const root = document.createElement('div');
+  render(
+    <AppStateContext.Provider value={state}>
+      <ServicesProvider value={services}>
+        <ScrobbleForm outbox={outbox} />
+      </ServicesProvider>
+    </AppStateContext.Provider>,
+    root,
+  );
+  const field = (name: string) => root.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+  return {
+    field,
+    label: () => root.querySelector('label[for="field-listenedAt"]')?.textContent,
+    type: (name: string, value: string) => {
+      field(name).value = value;
+      field(name).dispatchEvent(new Event('input', { bubbles: true }));
+    },
+    submit: async () => {
+      const before = sent.length;
+      root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await vi.waitFor(() => expect(sent).toHaveLength(before + 1));
+      await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>('button')!.disabled).toBe(false));
+      return sent.at(-1);
+    },
+    close: async () => {
+      render(null, root);
+      await outbox.stop();
+    },
+  };
+}
+
 describe('web/test/routes/scrobble.test.tsx', () => {
   it('invalid input shows field errors and does not create a scrobble operation', async () => {
     const submissions: unknown[] = [];
@@ -117,6 +174,54 @@ describe('web/test/routes/scrobble.test.tsx', () => {
     }
     render(null, root);
     await outbox.stop();
+  });
+
+  it('a draft keeps its moment when the zone is changed on Settings before coming back', async () => {
+    const first = openForm();
+    first.type('artist', 'Artist');
+    first.type('track', 'Track');
+    first.type('listenedAt', '2026-01-15T11:00:00');
+    await first.close();
+
+    setTimeZonePreference('America/New_York');
+    // A reload: the draft comes back from the tab's storage.
+    const second = openForm();
+    // The input drops zero seconds.
+    expect(second.field('listenedAt').value).toBe('2026-01-15T06:00');
+    expect(second.label()).toBe('Listened at (EST)');
+    expect(await second.submit()).toMatchObject({ listenedAt: '2026-01-15T11:00:00Z' });
+    await second.close();
+  });
+
+  it('an open form keeps its moment when another tab changes the zone, and reads new input in the new zone', async () => {
+    const form = openForm();
+    form.type('artist', 'Artist');
+    form.type('track', 'Track');
+    form.type('listenedAt', '2026-01-15T11:00:00');
+
+    localStorage.setItem(TIME_ZONE_STORAGE_KEY, 'Asia/Kolkata');
+    window.dispatchEvent(new StorageEvent('storage', { key: TIME_ZONE_STORAGE_KEY, newValue: 'Asia/Kolkata' }));
+    await vi.waitFor(() => expect(form.field('listenedAt').value).toBe('2026-01-15T16:30'));
+    form.type('track', 'Other track');
+    expect(await form.submit()).toMatchObject({ track: 'Other track', listenedAt: '2026-01-15T11:00:00Z' });
+
+    form.type('listenedAt', '2026-01-15T16:00:00');
+    expect(await form.submit()).toMatchObject({ listenedAt: '2026-01-15T10:30:00Z' });
+    await form.close();
+  });
+
+  it("a draft saved without a zone was typed in the browser's own zone", async () => {
+    setTimeZone('Europe/Berlin');
+    setTimeZonePreference('Asia/Tokyo');
+    const values = { artist: 'Artist', track: 'Track', album: '', durationSeconds: '', recordingMbid: '' };
+    sessionStorage.setItem(
+      'atmusic:scrobble-draft',
+      JSON.stringify({ did: session.did, revision: 1, values: { ...values, listenedAt: '2026-01-15T12:00:00' } }),
+    );
+    const form = openForm();
+    expect(form.field('listenedAt').value).toBe('2026-01-15T20:00');
+    expect(await form.submit()).toMatchObject({ listenedAt: '2026-01-15T11:00:00Z' });
+    await form.close();
   });
 
   it('a late submit response cannot clear a newer draft after the form remounts', async () => {

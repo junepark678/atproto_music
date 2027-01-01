@@ -11,12 +11,16 @@ import { createContext } from 'preact';
 import { useContext } from 'preact/hooks';
 import { type ApiClient, type ApiFailure, createApiClient, isApiFailure } from '../api/client';
 import type { Session, SessionChangeKind } from '../session/client';
+import { isTimeZone } from './time-zone';
 
 export interface ScrobbleDraftValues {
   artist: string;
   track: string;
   album: string;
+  /** Wall-clock text; it names a moment only together with `timeZone`. */
   listenedAt: string;
+  /** The zone `listenedAt` was typed in; absent in drafts from before it could be chosen (the browser's own). */
+  timeZone?: string;
   durationSeconds: string;
   recordingMbid: string;
 }
@@ -88,6 +92,7 @@ function readStoredDraft(): ScrobbleDraft | null {
         track: values.track,
         album: values.album,
         listenedAt: values.listenedAt,
+        ...(isTimeZone(values.timeZone) ? { timeZone: values.timeZone } : {}),
         durationSeconds: values.durationSeconds,
         recordingMbid: values.recordingMbid,
       },
