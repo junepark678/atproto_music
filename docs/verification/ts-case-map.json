@@ -1250,10 +1250,12 @@
         "worker/test/node/rate-limits.test.ts › public reads answer 429 with the remaining Retry-After and admit exactly at the next minute",
         "worker/test/node/http-bridge.test.ts › holds pipelined write slots until response finish, then admits another write",
         "worker/test/node/http-bridge.test.ts › answers writeClient failures with a logged internal error and acquires no slot",
+        "worker/test/node/http-bridge.test.ts › releases a disconnected write while cancellation of the other tee branch stays pending",
+        "worker/test/node/http-bridge.test.ts › answers a streamed tooLarge response while retaining its write slot until the handler settles",
+        "worker/test/node/http-bridge.test.ts › releases a write whose response body fails and destroys the socket",
+        "worker/test/node/http-bridge.test.ts › writeClient failures use each protocol’s controlled 500 format and normal CORS",
         "worker/test/node/compose.test.ts › composed admission caps a client at 128 pending writes and admits writes after responses finish",
-        "worker/test/node/run.test.ts › passes write admission callbacks to the production bridge",
-        "web/test/components/now-playing.test.tsx › waits for a 429 Retry-After on now-playing polls, including across hide and show",
-        "web/test/components/now-playing.test.tsx › waits for a 429 Retry-After before refreshing the listening feed after hide and show"
+        "worker/test/node/run.test.ts › passes write admission callbacks to the production bridge"
       ],
       "note": "Node dispatch applies fixed one-minute per-DID mutation and per-trusted-IP public-read counters once before handlers, using the composition clock."
     },

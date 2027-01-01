@@ -2,7 +2,7 @@ import type { Did, NowPlaying } from '@atmusic/core/api-types';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, expect, it, vi } from 'vitest';
-import { type ApiClient, ApiError } from '../../src/api/client';
+import type { ApiClient } from '../../src/api/client';
 import { ListeningNow, NowPlayingCard } from '../../src/components/now-playing';
 
 const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa' as Did;
@@ -24,17 +24,6 @@ const item: NowPlaying = {
 };
 const response = { nowPlaying: item, serverTime: '2026-01-15T12:00:00Z' };
 type NowPlayingResponse = { nowPlaying: NowPlaying | null; serverTime: string };
-function limited(seconds: number, endpoint: string) {
-  return new ApiError(
-    'rate_limited',
-    'The request rate limit was exceeded.',
-    undefined,
-    429,
-    'request-id',
-    seconds,
-    endpoint,
-  );
-}
 async function setup(
   value: typeof response = response,
   profileDid: Did = did,
@@ -109,85 +98,6 @@ it('ticks elapsed time against the server clock skew and refreshes on visibility
   document.dispatchEvent(new Event('visibilitychange'));
   await vi.waitFor(() => expect(app.nowPlaying.mock.calls.length).toBe(calls + 1));
   app.cleanup();
-});
-
-it('waits for a 429 Retry-After on now-playing polls, including across hide and show', async () => {
-  vi.useFakeTimers();
-  vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
-  const nowPlaying = vi
-    .fn()
-    .mockRejectedValueOnce(limited(10, 'GET /api/v1/users/{did}/now-playing'))
-    .mockResolvedValue(response);
-  const api = { nowPlaying } as unknown as ApiClient;
-  const root = document.createElement('div');
-  document.body.append(root);
-  await act(async () => {
-    render(<NowPlayingCard api={api} did={did} owner />, root);
-    await Promise.resolve();
-  });
-  expect(nowPlaying).toHaveBeenCalledTimes(1);
-
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-  document.dispatchEvent(new Event('visibilitychange'));
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(5_000);
-  });
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-  document.dispatchEvent(new Event('visibilitychange'));
-  await act(async () => {
-    await Promise.resolve();
-  });
-  expect(nowPlaying).toHaveBeenCalledTimes(1);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(4_999);
-  });
-  expect(nowPlaying).toHaveBeenCalledTimes(1);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(1);
-  });
-  expect(nowPlaying).toHaveBeenCalledTimes(2);
-  expect(root.textContent).toContain('Jóga');
-  render(null, root);
-  root.remove();
-});
-
-it('waits for a 429 Retry-After before refreshing the listening feed after hide and show', async () => {
-  vi.useFakeTimers();
-  vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
-  const nowPlayingFeed = vi
-    .fn()
-    .mockRejectedValueOnce(limited(10, 'GET /api/v1/feed/now-playing'))
-    .mockResolvedValue({ items: [], serverTime: response.serverTime });
-  const api = { nowPlayingFeed } as unknown as ApiClient;
-  const root = document.createElement('div');
-  document.body.append(root);
-  await act(async () => {
-    render(<ListeningNow api={api} viewer={did} />, root);
-    await Promise.resolve();
-  });
-  expect(nowPlayingFeed).toHaveBeenCalledTimes(1);
-
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-  document.dispatchEvent(new Event('visibilitychange'));
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(5_000);
-  });
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-  document.dispatchEvent(new Event('visibilitychange'));
-  await act(async () => {
-    await Promise.resolve();
-  });
-  expect(nowPlayingFeed).toHaveBeenCalledTimes(1);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(4_999);
-  });
-  expect(nowPlayingFeed).toHaveBeenCalledTimes(1);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(1);
-  });
-  expect(nowPlayingFeed).toHaveBeenCalledTimes(2);
-  render(null, root);
-  root.remove();
 });
 
 it('drops the previous profile immediately and ignores its deferred response after switching DID', async () => {

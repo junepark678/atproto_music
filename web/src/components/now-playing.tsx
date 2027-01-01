@@ -1,6 +1,6 @@
 import type { Did, NowPlaying } from '@atmusic/core/api-types';
 import { useCallback, useEffect, useState } from 'preact/hooks';
-import { type ApiClient, ApiError } from '../api/client';
+import type { ApiClient } from '../api/client';
 import { formatLocalClock } from './format';
 import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
 
@@ -60,18 +60,10 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
   useEffect(() => {
     let active = true;
     let requestSequence = 0;
-    let retryAt = 0;
-    let retryTimer: number | undefined;
     let ticker: number | undefined;
     setSnapshot(null);
     setError(false);
     const refresh = async () => {
-      if (Date.now() < retryAt) return;
-      retryAt = 0;
-      if (retryTimer !== undefined) {
-        clearTimeout(retryTimer);
-        retryTimer = undefined;
-      }
       const sequence = ++requestSequence;
       try {
         const response = await api.nowPlaying(did);
@@ -88,16 +80,8 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
           nowPlaying: isUnexpired(response.nowPlaying, clientNow, skew) ? response.nowPlaying : null,
         });
         setError(false);
-      } catch (cause) {
+      } catch {
         if (active && sequence === requestSequence) {
-          if (cause instanceof ApiError && (cause.status === 429 || cause.status === 503)) {
-            retryAt = Date.now() + Math.max(1, cause.retryAfterSeconds ?? 60) * 1000;
-            if (retryTimer !== undefined) clearTimeout(retryTimer);
-            retryTimer = window.setTimeout(() => {
-              retryTimer = undefined;
-              if (document.visibilityState === 'visible') void refresh();
-            }, retryAt - Date.now());
-          }
           reevaluate();
           setError(true);
         }
@@ -131,7 +115,6 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(interval);
       if (ticker !== undefined) clearInterval(ticker);
-      if (retryTimer !== undefined) clearTimeout(retryTimer);
       active = false;
     };
   }, [api, did, owner, reevaluate]);
@@ -275,15 +258,8 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
   useEffect(() => {
     let active = true;
     let requestSequence = 0;
-    let retryAt = 0;
-    let retryTimer: number | undefined;
     const refresh = () => {
-      if (document.visibilityState !== 'visible' || Date.now() < retryAt) return;
-      retryAt = 0;
-      if (retryTimer !== undefined) {
-        clearTimeout(retryTimer);
-        retryTimer = undefined;
-      }
+      if (document.visibilityState !== 'visible') return;
       const sequence = ++requestSequence;
       void api.nowPlayingFeed().then(
         (result) => {
@@ -299,16 +275,8 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
             setPollVersion((version) => version + 1);
           }
         },
-        (cause: unknown) => {
+        () => {
           if (active && sequence === requestSequence) {
-            if (cause instanceof ApiError && (cause.status === 429 || cause.status === 503)) {
-              retryAt = Date.now() + Math.max(1, cause.retryAfterSeconds ?? 60) * 1000;
-              if (retryTimer !== undefined) clearTimeout(retryTimer);
-              retryTimer = window.setTimeout(() => {
-                retryTimer = undefined;
-                if (document.visibilityState === 'visible') refresh();
-              }, retryAt - Date.now());
-            }
             reevaluate();
             setPollVersion((version) => version + 1);
           }
@@ -330,7 +298,6 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
       requestSequence += 1;
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(timer);
-      if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
   }, [api, viewer, reevaluate]);
   const items =
