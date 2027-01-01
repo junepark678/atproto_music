@@ -502,6 +502,48 @@ describe('HTTP bridge', () => {
     expect(methods).toEqual(['HEAD', 'GET']);
   });
 
+  it('admits exactly 1,024 pending writes, refuses the next before dispatch, keeps reads live, and accepts a retry after acknowledgement', async () => {
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let admitted = 0;
+    let committed = 0;
+    let arrived!: () => void;
+    const full = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    const { port } = await start(async (request) => {
+      if (request.method === 'GET') return Response.json({ read: true });
+      admitted++;
+      if (admitted === 1_024) arrived();
+      await barrier;
+      committed++;
+      return Response.json({ accepted: true }, { status: 202 });
+    });
+    const writes = Array.from({ length: 1_024 }, () =>
+      fetch(`http://127.0.0.1:${port}/api/v1/write`, { method: 'POST', body: '{}' }),
+    );
+    await full;
+    const refused = await fetch(`http://127.0.0.1:${port}/api/v1/write`, {
+      method: 'POST',
+      headers: { 'idempotency-key': 'must-not-bind' },
+      body: '{}',
+    });
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get('retry-after')).toBe('1');
+    expect(await refused.json()).toMatchObject({ error: { code: 'service_busy' } });
+    expect(admitted).toBe(1_024);
+    expect(committed).toBe(0);
+    expect((await fetch(`http://127.0.0.1:${port}/api/v1/read`)).status).toBe(200);
+    release();
+    const responses = await Promise.all(writes);
+    expect(responses.filter((response) => response.status === 202)).toHaveLength(1_024);
+    expect(committed).toBe(1_024);
+    expect((await fetch(`http://127.0.0.1:${port}/api/v1/write`, { method: 'POST', body: '{}' })).status).toBe(202);
+    expect(committed).toBe(1_025);
+  }, 15_000);
+
   it('ATMUSIC_LISTEN 0.0.0.0:8888 and 192.168.1.2:8888 are startup errors; 127.2.0.1:8888 and [::1]:0 are accepted; LISTEN_FDS=1 with a non-loopback fd is refused', {
     timeout: 30_000,
   }, async () => {

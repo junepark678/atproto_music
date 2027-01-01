@@ -456,7 +456,14 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
       app,
       peer: info.peer ?? UNKNOWN_PEER,
     });
-    const dispatcher = createDispatcher({ routes, assets, context: buildCtx, log, random });
+    const dispatcher = createDispatcher({
+      routes,
+      assets,
+      context: buildCtx,
+      log,
+      random,
+      rateNow: () => clock.nowMs(),
+    });
 
     // 5. Start, last: everything that can refuse the composition has run.
     if (schema.status === 'ready') index.start();

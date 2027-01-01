@@ -222,7 +222,15 @@
     "method": "POST",
     "path": "/api/v1/scrobbles",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "DELETE",
@@ -258,7 +266,15 @@
     "method": "DELETE",
     "path": "/api/v1/scrobbles/{id}",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "PUT",
@@ -288,7 +304,15 @@
     "method": "PUT",
     "path": "/api/v1/follows/{did}",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "DELETE",
@@ -318,7 +342,15 @@
     "method": "DELETE",
     "path": "/api/v1/follows/{did}",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "PUT",
@@ -360,7 +392,15 @@
     "method": "PUT",
     "path": "/api/v1/loves",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "DELETE",
@@ -390,7 +430,15 @@
     "method": "DELETE",
     "path": "/api/v1/loves",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "PUT",
@@ -432,7 +480,15 @@
     "method": "PUT",
     "path": "/api/v1/account/indexing",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "GET",
@@ -857,7 +913,15 @@
     "method": "POST",
     "path": "/api/v1/links/lastfm/start",
     "status": 503,
-    "example": "v1.2-error-503-lastfm"
+    "example": "v1.2-error-503-lastfm",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "GET",
@@ -1071,6 +1135,12 @@
     "alternatives": [
       {
         "example": "v1.2-error-503-lastfm"
+      },
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
       }
     ]
   },
@@ -1123,7 +1193,15 @@
     "method": "POST",
     "path": "/api/v1/imports/upload",
     "status": 503,
-    "example": "v1.2-error-503-publication"
+    "example": "v1.2-error-503-publication",
+    "alternatives": [
+      {
+        "example": "error-503-service-busy",
+        "headers": {
+          "Retry-After": "1"
+        }
+      }
+    ]
   },
   {
     "method": "POST",
@@ -1252,6 +1330,150 @@
     "example": "error-429",
     "headers": {
       "Cache-Control": "no-store"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/auth/logout",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/account/connection",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/account",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/account/app-passwords",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/account/listenbrainz-tokens",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/account/lastfm-apps",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/account/app-passwords/{id}",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/account/listenbrainz-tokens/{id}",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/account/lastfm-apps/{apiKey}",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/account/lastfm-sessions/{id}",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/lastfm/authorize",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/links/listenbrainz",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/links/{id}",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/links/{id}",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/imports/{id}/cancel",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/imports/{id}/resume",
+    "status": 503,
+    "example": "error-503-service-busy",
+    "headers": {
+      "Retry-After": "1"
     }
   }
 ]

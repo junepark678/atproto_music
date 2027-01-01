@@ -23,6 +23,7 @@ export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   validation_failed: 'A request field is invalid.',
   identity_mismatch: 'The handle and DID do not verify in both directions.',
   rate_limited: 'The request rate limit was exceeded.',
+  service_busy: 'The service is temporarily busy; retry the request shortly.',
   internal_error: 'An internal error occurred.',
   upstream_error: 'The upstream request permanently failed.',
   not_ready: 'Index storage is not initialized.',

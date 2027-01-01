@@ -232,7 +232,8 @@
      "worker/test/node/static-assets.test.ts",
      "worker/test/node/client-ip.test.ts",
      "worker/src/http/limits.ts",
-     "worker/test/node/limits-node.test.ts"
+     "worker/test/node/limits-node.test.ts",
+     "worker/test/node/rate-limits.test.ts"
     ],
     "dependsOn": [
      "N0-01"
@@ -243,6 +244,7 @@
      "worker/test/node/http-bridge.test.ts › a Host outside {public host, listen address} gets 421 misdirected_request",
      "worker/test/node/http-bridge.test.ts › a body over the route cap gets 413 after at most cap+1 bytes read; a client abort fires the handler AbortSignal",
      "worker/test/node/http-bridge.test.ts › HEAD returns headers and no body; the server has keepAliveTimeout 100000 and headersTimeout 60000",
+     "worker/test/node/http-bridge.test.ts › admits exactly 1,024 pending writes, refuses the next before dispatch, keeps reads live, and accepts a retry after acknowledgement",
      "worker/test/node/http-bridge.test.ts › ATMUSIC_LISTEN 0.0.0.0:8888 and 192.168.1.2:8888 are startup errors; 127.2.0.1:8888 and [::1]:0 are accepted; LISTEN_FDS=1 with a non-loopback fd is refused",
      "worker/test/node/static-assets.test.ts › files are served with the _headers CSP, nosniff, immutable /assets/* and no-cache /, an ETag, and 304 on If-None-Match",
      "worker/test/node/static-assets.test.ts › /index.html redirects to /, /_headers is 404, and POST to an existing file is 405 with Allow: GET, HEAD and the JSON envelope",
@@ -250,6 +252,9 @@
      "worker/test/node/client-ip.test.ts › CF-Connecting-IP is honoured only in cf-connecting-ip mode and only from a peer in ATMUSIC_TRUSTED_PROXIES; otherwise the peer address is used",
      "worker/test/node/client-ip.test.ts › x-forwarded-for mode returns the rightmost untrusted entry and ignores a forged leftmost entry",
      "worker/test/node/client-ip.test.ts › a forged CF-Connecting-IP relayed by a trusted proxy is ignored in x-forwarded-for, x-real-ip and none modes, and is used only when the operator chose cf-connecting-ip",
+     "worker/test/node/rate-limits.test.ts › allows 120 public reads per trusted IP, refuses 121 with the exact window remainder, ignores spoofed forwarding headers, and rolls over exactly",
+     "worker/test/node/rate-limits.test.ts › shares 60 authenticated mutations across sessions by DID and keeps identities independent",
+     "worker/test/node/rate-limits.test.ts › keeps the fixed-window map at 10,000 entries and expires idle keys",
      "worker/test/node/limits-node.test.ts › 10,001 distinct addresses inside one IPv6 /64 share one bucket and the 31st request in 10 s from any of them is refused, while an address in another /64 is allowed",
      "worker/test/node/limits-node.test.ts › a per-IP BucketSet with onFull evict-lru and 10,000 live keys admits a new key by evicting the least recently used one; the default refuse mode still answers retryAfter for a new key"
     ]

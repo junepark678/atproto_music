@@ -1,6 +1,6 @@
 import type { Did, NowPlaying } from '@atmusic/core/api-types';
 import { useCallback, useEffect, useState } from 'preact/hooks';
-import type { ApiClient } from '../api/client';
+import { type ApiClient, ApiError } from '../api/client';
 import { formatLocalClock } from './format';
 import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
 
@@ -60,10 +60,12 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
   useEffect(() => {
     let active = true;
     let requestSequence = 0;
+    let retryAt = 0;
     let ticker: number | undefined;
     setSnapshot(null);
     setError(false);
     const refresh = async () => {
+      if (Date.now() < retryAt) return;
       const sequence = ++requestSequence;
       try {
         const response = await api.nowPlaying(did);
@@ -80,8 +82,11 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
           nowPlaying: isUnexpired(response.nowPlaying, clientNow, skew) ? response.nowPlaying : null,
         });
         setError(false);
-      } catch {
+      } catch (cause) {
         if (active && sequence === requestSequence) {
+          if (cause instanceof ApiError && (cause.status === 429 || cause.status === 503)) {
+            retryAt = Date.now() + Math.max(1, cause.retryAfterSeconds ?? 60) * 1000;
+          }
           reevaluate();
           setError(true);
         }

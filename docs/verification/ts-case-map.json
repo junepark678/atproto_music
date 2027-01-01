@@ -191,11 +191,11 @@
     },
     {
       "case": "M1.3.4/queue_full",
-      "target": "worker/test/ingest/admission.test.ts › 1,024 pending jobs → next admission busy and writes nothing",
+      "target": "worker/test/node/http-bridge.test.ts › admits exactly 1,024 pending writes, refuses the next before dispatch, keeps reads live, and accepts a retry after acknowledgement",
       "also": [
         "worker/test/ingest/notify.test.ts › did notify for unknown DID admits snapshot; busy → 503 queue_full"
       ],
-      "note": "These tests cover bounded indexing/snapshot admission only, not the original Rust writer-command queue/service_busy contract. Node uses synchronous SQLite transactions and has no separate writer queue; exact replacement/full-response semantics remain an owner-review item, with no queue_full retirement claimed."
+      "note": "The Node bridge holds 1,024 process-wide write slots before dispatch and refuses the next request with service_busy before handler side effects. The existing notify queue_full case remains covered separately."
     },
     {
       "case": "M1.3.4/locked_database",
@@ -1161,21 +1161,23 @@
     },
     {
       "case": "M6.2.1/rate_boundary",
-      "target": "worker/test/ingest/notify.test.ts › 61st request per IP per minute → 429 and no DB change",
+      "target": "worker/test/node/rate-limits.test.ts › allows 120 public reads per trusted IP, refuses 121 with the exact window remainder, ignores spoofed forwarding headers, and rolls over exactly",
       "also": [
         "worker/test/http/limits.test.ts › bucket refills exactly with injected clock; 61st request in a minute is limited",
         "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start {handle} returns an authorizeUrl at the fake AS; a malformed handle is 422 fields.handle; the 11th request in a minute from one IP is 429",
         "worker/test/node/http/writes.test.ts › a listen over the daily listen cap is 429 rate_limited with Retry-After until the oldest live listen leaves the 24 h window, writes nothing and leaves the Idempotency-Key unbound"
       ],
-      "note": "Historical Workers M6.2.1 amendment/ADR 0004 §8 target: only notify is rate-limited. Current Node supporting targets show separate auth-start IP-bucket and rolling per-DID listen caps; they do not reconcile the published fixed-window 60-mutation/120-read thresholds."
+      "note": "Node dispatch applies fixed one-minute per-DID mutation and per-trusted-IP public-read counters once before handlers, using the composition clock."
     },
     {
       "case": "M6.2.1/bounded_state",
-      "target": "worker/test/http/limits.test.ts › 10,001 distinct IP keys keep BucketSet at its cap and expired buckets are evicted",
+      "target": "worker/test/node/rate-limits.test.ts › keeps the fixed-window map at 10,000 entries and expires idle keys",
       "also": [
+        "worker/test/http/limits.test.ts › 10,001 distinct IP keys keep BucketSet at its cap and expired buckets are evicted",
+        "worker/test/node/limits-node.test.ts › a per-IP BucketSet with onFull evict-lru and 10,000 live keys admits a new key by evicting the least recently used one; the default refuse mode still answers retryAfter for a new key",
         "worker/test/node/client-ip.test.ts › CF-Connecting-IP is honoured only in cf-connecting-ip mode and only from a peer in ATMUSIC_TRUSTED_PROXIES; otherwise the peer address is used"
       ],
-      "note": "Buckets fail open after a DO restart (ADR 0004 §8)."
+      "note": "The Node fixed-window map is bounded at 10,000 keys; new keys evict the least recently touched entry and idle entries expire after one window."
     },
     {
       "case": "M6.2.2/metrics_auth",

@@ -300,6 +300,12 @@ V12_STATUSES = {
     ('POST', '/api/v1/imports/{id}/cancel'): {200, 401, 403, 404},
     ('POST', '/api/v1/imports/{id}/resume'): {200, 401, 403, 404},
 }
+# The Node bridge can reject any application mutation before dispatch when its
+# process-wide pending-write admission reaches 1,024. Notify keeps queue_full;
+# sign-in start has its own admission policy and is excluded.
+for method, path in tuple(V12_STATUSES):
+    if method in {'POST', 'PUT', 'PATCH', 'DELETE'} and path not in {'/api/v1/auth/start'}:
+        V12_STATUSES[(method, path)] = V12_STATUSES[(method, path)] | {503}
 EXPECTED_STATUSES = {**V11_STATUSES, **V12_STATUSES}
 
 # ADR 0005 §5.7 "Not restored": these v1.0 routes stay dropped, with their schema.
