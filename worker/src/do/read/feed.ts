@@ -20,7 +20,7 @@ import { isDid } from '@atmusic/core/syntax';
 import type { FeedQuery, ModuleDeps, RowsResult, ScrobbleRow } from '../contracts';
 import { indexing } from '../status';
 import { checkKeyset, keysetWhere, splitPage } from './history';
-import { MUSICBRAINZ_SCROBBLE_COLUMNS, MUSICBRAINZ_SCROBBLE_JOIN } from './musicbrainz-join';
+import { MUSICBRAINZ_SCROBBLE_COLUMNS, MUSICBRAINZ_SCROBBLE_JOIN, musicbrainzJoin } from './musicbrainz-join';
 import { visibleFollowEdge, visibleScrobblesFrom } from './visibility';
 
 export function feed(m: ModuleDeps, q: FeedQuery): RowsResult<ScrobbleRow> {
@@ -39,11 +39,17 @@ export function feed(m: ModuleDeps, q: FeedQuery): RowsResult<ScrobbleRow> {
   } else if (q.scope === 'following') {
     const viewer = q.viewer;
     if (typeof viewer !== 'string' || !isDid(viewer)) throw new RangeError('the following feed needs a viewer DID');
+    // The page is chosen before the join. SQLite stops each followed account's
+    // newest-first walk once the page is full only if that walk is the innermost
+    // loop; with a join inside it, it reads every scrobble of all of them.
     rows = m.db.all<ScrobbleRow>(
-      `SELECT s.*, ${MUSICBRAINZ_SCROBBLE_COLUMNS} FROM ${visibleScrobblesFrom('s', 'u')} ${MUSICBRAINZ_SCROBBLE_JOIN}
-       WHERE s.did IN (SELECT f.subject FROM follows f WHERE f.actor = ? AND ${visibleFollowEdge('f')})${keyset.sql}
-       ORDER BY s.listened_at DESC, s.uri DESC
-       LIMIT ?`,
+      `SELECT page.*, ${MUSICBRAINZ_SCROBBLE_COLUMNS} FROM (
+         SELECT s.* FROM ${visibleScrobblesFrom('s', 'u')}
+         WHERE s.did IN (SELECT f.subject FROM follows f WHERE f.actor = ? AND ${visibleFollowEdge('f')})${keyset.sql}
+         ORDER BY s.listened_at DESC, s.uri DESC
+         LIMIT ?
+       ) page ${musicbrainzJoin('page')}
+       ORDER BY page.listened_at DESC, page.uri DESC`,
       viewer,
       ...keyset.params,
       q.limit + 1,
