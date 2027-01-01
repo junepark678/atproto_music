@@ -411,7 +411,7 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
   const params = new URL(req.url).searchParams;
   const refuse = (code: AuthErrorCode, page: SignInErrorCode): Response =>
     isPageNavigation(req.headers) ? signInErrorRedirect(page, clear) : authErrorResponse(code, ctx.requestId, clear);
-  /** The account was disconnected while this sign-in was finishing. */
+  /** The account was disconnected, or lost its new session, while this sign-in was finishing. */
   const ended = (): Response => {
     log.log('warn', 'oauth_callback_refused', {
       requestId: ctx.requestId,
@@ -453,12 +453,13 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     // The sign-in policy on the session's subject: the new session is revoked and nothing is stored.
     if (!signInAllowed(auth.signIn, did)) {
       log.log('warn', 'oauth_callback_refused', { requestId: ctx.requestId, code: 'signin_not_allowed', did });
-      await auth.oauth.revoke(did, {}, connection);
+      // The policy check that runs on a timer may have signed the account out already.
+      if (!connection.ended) await auth.oauth.revoke(did, {}, connection);
       return refuse('signin_not_allowed', 'not_allowed');
     }
 
     const { db, clock } = deps;
-    if (connection.ended) return ended();
+    if (connection.ended || !auth.oauth.sessionStore.has(did)) return ended();
     ensureAccount({ db, clock }, { did, verifiedHandle });
     const admitted = admit(db, did, 'notify', clock.nowMs());
     if (admitted.status === 'busy') log.log('info', 'signin_admission_deferred', { did, reason: admitted.reason });

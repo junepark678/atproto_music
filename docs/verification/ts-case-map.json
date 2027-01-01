@@ -1365,7 +1365,11 @@
         "worker/test/node/http/auth.test.ts › disconnect_effect: an upstream revocation failure still returns 204 after local deletion",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns another account leaves the connection of that account alone",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns a disconnected account cannot give it access back",
-        "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost while a callback still checks the identity asks for a new sign-in",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost during the last check of a sign-in is journaled when $next",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost during a sign-in stays stored when the journal cannot record it",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a second sign-in of the same account succeeds when the first one $first",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that the policy refuses is refused as such when the timed check came first",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late refusal of an old request does not put the old session cookie back",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a token check that refreshes late cannot disturb a new connection",
         "worker/test/node/http/auth.test.ts › disconnect_effect: a held cookie body for $label is fenced after reconnect",
         "scripts/test/restore.test.ts › disconnect_effect: restore clears pending OAuth states from both readable and accepted-loss copies"

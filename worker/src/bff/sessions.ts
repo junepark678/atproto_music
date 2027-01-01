@@ -90,8 +90,11 @@ export interface WebSession {
   createdAtMs: number;
   expiresAtMs: number;
   lastSeenMs: number;
-  /** Set when this resolve renewed the session: the Set-Cookie the response must carry. */
-  renewCookie: string | null;
+  /**
+   * Set when this resolve renewed the session: the Set-Cookie the response must carry. Null again once the
+   * session has ended, when its old cookie could replace the one of a newer sign-in.
+   */
+  readonly renewCookie: string | null;
 }
 
 /** A newly created session. */
@@ -174,7 +177,7 @@ export function createWebSessions(deps: WebSessionsDeps): WebSessions {
       const termStart = row.expires_at_ms - SESSION_TTL_MS;
       let expiresAtMs = row.expires_at_ms;
       let lastSeenMs = row.last_seen_ms;
-      let renewCookie: string | null = null;
+      let renewed = false;
       if (now - termStart > SESSION_RENEW_AFTER_MS) {
         expiresAtMs = now + SESSION_TTL_MS;
         lastSeenMs = now;
@@ -184,7 +187,7 @@ export function createWebSessions(deps: WebSessionsDeps): WebSessions {
           now,
           hash,
         );
-        renewCookie = sessionCookie(session.token);
+        renewed = true;
       }
       return {
         did: row.did,
@@ -193,7 +196,9 @@ export function createWebSessions(deps: WebSessionsDeps): WebSessions {
         createdAtMs: row.created_at_ms,
         expiresAtMs,
         lastSeenMs,
-        renewCookie,
+        get renewCookie() {
+          return renewed && lookup(session.token) !== null ? sessionCookie(session.token) : null;
+        },
       };
     });
   };

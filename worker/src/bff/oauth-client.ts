@@ -57,13 +57,18 @@
 // **Hooks (§5.2).** `onSessionUpdated(sub)` sets `accounts.oauth_status` to
 // `active` and moves the DID's `blocked` operations back to `queued`.
 // `onSessionDeleted(sub)` sets `reauth_required` and blocks the DID's queued
-// operations — except while the callback's connection-local callback count is
-// nonzero: `OAuthClient.callback()` always revokes the previous session of the DID
-// before storing the new one (oauth-client.js:196-205), and that deletion only
-// removes the old row. If no session is left when the last callback ends, the
-// loss is marked then. A user who signs in again with queued and blocked
-// operations therefore ends `active` with them runnable, never
-// `reauth_required`.
+// operations — except inside the library's own callback (`replacingSession`):
+// `OAuthClient.callback()` always revokes the previous session of the DID before
+// storing the new one (oauth-client.js:196-205), and that deletion only removes
+// the old row. A user who signs in again with queued and blocked operations
+// therefore ends `active` with them runnable, never `reauth_required`. A session
+// lost in any other way is marked and journaled at once, also during a callback;
+// the callback route then refuses a sign-in that is left without a session.
+//
+// **One callback at a time per connection.** Each replaces the session before it
+// and may have to revoke its own after a failed binding check, so a second one
+// waits: it can neither lose its session to the first one's check nor leave a
+// session at the provider that nothing here refers to.
 //
 // **revoke(did)** (sign-out, keepalive, reconciliation) does not use the
 // library's `revoke(sub)`, whose `finally` deletes whatever session the DID has
@@ -112,6 +117,7 @@ import {
   OtherAccountError,
   oauthConnectionFlow,
   outsideConnection,
+  replacingSession,
 } from './oauth-stores';
 
 /**
@@ -348,7 +354,6 @@ export interface BoundOAuthSession {
   readonly serverMetadata: OAuthSession['serverMetadata'];
   getTokenSet(refresh?: boolean | 'auto'): ReturnType<OAuthSession['getTokenSet']>;
   getTokenInfo(refresh?: boolean | 'auto'): ReturnType<OAuthSession['getTokenInfo']>;
-  signOut(): Promise<void>;
   fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
 }
 
@@ -467,7 +472,6 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       },
       getTokenSet: (refresh = 'auto') => call(() => getTokenSet(refresh)),
       getTokenInfo: (refresh) => call(() => session.getTokenInfo(refresh)),
-      signOut: () => call(() => session.signOut()),
       fetchHandler: (pathname, init) => call(() => session.fetchHandler(pathname, init)),
     };
   }
@@ -490,7 +494,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         ).rowsWritten;
       });
       // The timer this starts serves every account, so it must not keep this connection (and its end) as its context.
-      if (unblocked > 0) oauthConnectionFlow.exit(() => deps.onAccountActive?.(sub));
+      if (unblocked > 0) oauthConnectionFlow.exit(() => replacingSession.exit(() => deps.onAccountActive?.(sub)));
     } catch (error) {
       // A hook must never fail the library's store path (that would revoke the new tokens).
       log.log('error', 'oauth_session_hook_failed', { did: sub, hook: 'updated', error: errorClass(error) });
@@ -520,14 +524,14 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
 
   const onSessionDeleted = (sub: string, cause: unknown): void => {
     if (outsideConnection(sub)) return;
-    const connection = oauthConnectionFlow.getStore();
-    if (connection !== undefined && connection.callbacks > 0) {
-      connection.lost = { cause };
+    if (replacingSession.getStore() === true) {
       log.log('info', 'oauth_session_replaced', { did: sub });
       return;
     }
     markSessionLost(sub, cause);
-    if (connection !== undefined) sessionStore.end(connection);
+    // A running callback may still store a session; without one the connection ends here.
+    const connection = oauthConnectionFlow.getStore();
+    if (connection?.callbacks === 0) sessionStore.end(connection);
   };
 
   const markSignedOut = (did: string): void => {
@@ -688,7 +692,6 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     });
     if (connection.ended) return;
     if (outcome === 'deleted') {
-      delete connection.lost; // journaled by the deletion, marked here
       markSessionLost(did, new Error('binding check'));
     }
   }
@@ -787,7 +790,8 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         : new OAuthFlowError('oauth_binding_mismatch', 'unknown state', { reason: 'state_unknown' });
     }
     const expected = seen.app;
-    return withConnection(expected.did, async (connection) => {
+    const finish = async (connection: Connection): Promise<CallbackResult> => {
+      assertLive(connection);
       const activeClient = clientFor(connection);
       connection.callbacks++;
       try {
@@ -804,7 +808,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
 
         let result: Awaited<ReturnType<NodeOAuthClient['callback']>>;
         try {
-          result = await activeClient.callback(params);
+          result = await replacingSession.run(true, () => activeClient.callback(params));
           assertLive(connection);
         } catch (error) {
           if (connection.ended) {
@@ -892,26 +896,22 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         };
       } finally {
         connection.callbacks--;
-        settleCallbacks(connection);
+        settlePendingSignOut(connection);
       }
-    });
+    };
+    // One callback at a time: each replaces the session before it, and may have to revoke its own.
+    return withConnection(expected.did, (connection) =>
+      Promise.resolve(scopedRequestLock('callback', () => finish(connection))),
+    );
   }
 
-  /** The last callback of a connection ended: if it leaves no session, apply the sign-out or loss it deferred. */
-  function settleCallbacks(connection: Connection): void {
-    if (connection.ended || connection.callbacks > 0) return;
-    const { did, signOutPending, lost } = connection;
+  /** A callback ended: apply only the sign-out deferred by this connection. */
+  function settlePendingSignOut(connection: Connection): void {
+    if (connection.ended || connection.callbacks > 0 || !connection.signOutPending) return;
     connection.signOutPending = false;
-    delete connection.lost;
-    if (sessionStore.has(did)) return;
-    if (signOutPending) {
-      markSignedOut(did);
-      log.log('info', 'oauth_revoked', { did, deferred: true });
-    } else if (lost !== undefined) {
-      deps.revocations.record({ kind: 'oauth_session', did });
-      markSessionLost(did, lost.cause);
-    } else return;
-    sessionStore.end(connection);
+    if (sessionStore.has(connection.did)) return;
+    markSignedOut(connection.did);
+    log.log('info', 'oauth_revoked', { did: connection.did, deferred: true });
   }
 
   async function revoke(did: string, o: RevokeOptions = {}, connection?: Connection): Promise<RevokeOutcome> {

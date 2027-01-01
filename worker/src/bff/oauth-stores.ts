@@ -37,10 +37,9 @@
 // is left in place, so a restore with the right key can still read it.
 //
 // Deleting a session row is journaled (`oauth_session`, the revocation journal
-// of N1-08) in the same transaction, except while that connection's callback
-// replaces its previous session (if nothing replaced it, the end of the
-// callback journals it); a callback from an ended connection cannot quiet a
-// later connection's session loss.
+// of N1-08) in the same transaction, except when a callback replaces its
+// account's previous session. A session lost in any other way is journaled,
+// also while a callback runs.
 //
 // **Conditional deletion (review round 1 of N2-03).** The library's own
 // `revoke(sub)` deletes whatever session the DID has once its upstream request
@@ -74,10 +73,10 @@ export interface Connection {
   flows: number;
   callbacks: number;
   signOutPending: boolean;
-  /** The session was deleted while a callback ran; the last callback to end says so if nothing replaced it. */
-  lost?: { cause: unknown };
 }
 export const oauthConnectionFlow = new AsyncLocalStorage<Connection>();
+/** True inside the library's callback, which deletes the previous session only to store the next one. */
+export const replacingSession = new AsyncLocalStorage<boolean>();
 
 /** Work that belongs to a connection may touch only its account, and nothing once the connection has ended. */
 export function outsideConnection(did: string): boolean {
@@ -541,10 +540,9 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
     return session;
   }
 
-  /** Delete the session (held and stored); callback replacement is handled by its connection hook. */
+  /** Delete the session (held and stored); a callback's replacement is not journaled. */
   del(did: string): void {
     if (outsideConnection(did)) return;
-    const replacing = (oauthConnectionFlow.getStore()?.callbacks ?? 0) > 0;
     this.bump(did);
     this.held.delete(did);
     this.deps.db.tx(() => {
@@ -552,7 +550,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
         'DELETE FROM oauth_sessions WHERE did = ? RETURNING 1 AS one',
         did,
       ).length;
-      if (deleted > 0 && !replacing) {
+      if (deleted > 0 && replacingSession.getStore() !== true) {
         this.deps.revocations.record({ kind: 'oauth_session', did });
       }
     });
