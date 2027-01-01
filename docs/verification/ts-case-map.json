@@ -1308,7 +1308,7 @@
         "scripts/test/benchmark-read-models.test.ts › fails closed when a limit file below the root is missing or malformed",
         "scripts/test/benchmark-read-models.test.ts › uses the tightest current or ancestor cgroup limit and fails closed when hierarchy data is missing"
       ],
-      "note": "The --require-visible-profile option checks only the paced schedule and visible 2-vCPU/2-GiB cgroup limits; it does not verify host-level effective limits or operator attestation. A constrained run plus separately reviewed host-resource attestation is still required for M6.2.3 acceptance."
+      "note": "The --require-visible-profile option checks only the paced schedule and visible 2-vCPU/2-GiB cgroup limits; it does not verify host-level effective limits or operator attestation. The constrained run and its host attestation are recorded in docs/verification/milestones/m6-audit.md (#103)."
     },
     {
       "case": "M6.2.3/slow_query_detection",

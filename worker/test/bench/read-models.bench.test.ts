@@ -631,7 +631,11 @@ async function seedRepo(
   records: ReadonlyArray<{ collection: string; rkey: string; record: unknown }>,
 ): Promise<SeedResult> {
   const repo = new SignedRepo(did, key, { clock: fixedClock() });
-  await repo.writes(records.map((r) => ({ action: 'put' as const, ...r })));
+  // In slices: the repo keeps the tree after every single record until gc.
+  for (let i = 0; i < records.length; i += MAX_CHUNK_ENTRIES) {
+    await repo.writes(records.slice(i, i + MAX_CHUNK_ENTRIES).map((r) => ({ action: 'put' as const, ...r })));
+    await repo.gc();
+  }
   const head = repo.head;
   if (head === null) throw new Error('no commit');
   // The signature, DID, version and rev are checked against the key's did:key.
@@ -901,7 +905,7 @@ async function measureRead(h: Harness, spec: ReadSpec): Promise<MeasuredRead> {
   const result = run();
   const coldMs = performance.now() - t0;
   const pageStatement = trace[0] as Trace;
-  if (!pageStatement.sql.trimStart().startsWith('SELECT s.*') || !pageStatement.sql.includes('FROM scrobbles s')) {
+  if (!/^SELECT (s|page)\.\*/.test(pageStatement.sql.trimStart()) || !pageStatement.sql.includes('FROM scrobbles s')) {
     throw new Error(`${spec.name}: unexpected first statement ${pageStatement.sql}`);
   }
   const statements = trace.length;
