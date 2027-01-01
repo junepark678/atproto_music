@@ -277,6 +277,27 @@ describe('scrobbler journeys', () => {
     // The resend (a client retrying after a timeout) is the same listen: nothing new anywhere.
     const resent = await w.lastfm2(form);
     expect(resent.status).toBe(200);
+    const tokenResponse = await w.send('POST', '/api/v1/account/listenbrainz-tokens', {
+      as: session,
+      body: { label: 'same-time duplicate test' },
+    });
+    expect(tokenResponse.status).toBe(201);
+    const token = (tokenResponse.body as { token: string }).token;
+    const listenbrainz = await w.send('POST', '/1/submit-listens', {
+      headers: { authorization: `Token ${token}` },
+      body: {
+        listen_type: 'single',
+        payload: [
+          {
+            listened_at: T0_S - 300,
+            track_metadata: { artist_name: 'Portishead', track_name: 'Roads', release_name: 'Dummy' },
+          },
+        ],
+      },
+    });
+    expect([listenbrainz.status, listenbrainz.body]).toEqual([200, { status: 'ok' }]);
+    expect(w.db.all('SELECT id, kind, state FROM operations ORDER BY id')).toEqual(operations);
+    expect(w.count('listen_keys')).toBe(listenKeys);
     for (let i = 0; i < 5; i++) {
       w.advance(60_000);
       await w.pump();

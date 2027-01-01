@@ -37,6 +37,9 @@
     {
       "case": "M1.1.2/unicode_limits",
       "target": "packages/core/test/scrobble.test.ts › validation.json vectors match Rust verdicts and reasons",
+      "also": [
+        "packages/core/test/scrobble.test.ts › buildScrobbleRecord rejects unknown input fields"
+      ],
       "note": "The W0-03 description of validation.json lists the 256/257-scalar, 1,024-byte and trim-to-empty vectors."
     },
     {
@@ -476,6 +479,7 @@
       "case": "M3.1.1/owner_and_validation",
       "target": "web/test/routes/scrobble.test.tsx › invalid input shows field errors and does not create a scrobble operation",
       "also": [
+        "worker/test/node/http/writes.test.ts › no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled",
         "packages/core/test/scrobble.test.ts › buildScrobbleRecord rejects unknown input fields"
       ],
       "note": "The owner is the authenticated PDS repository (A2)."
@@ -487,6 +491,9 @@
     {
       "case": "M3.1.2/visibility",
       "target": "worker/test/read/history.test.ts › r08 deleted never appears; lookup of r08 is 404",
+      "also": [
+        "worker/test/node/http/writes.test.ts › public v1.1 read responses are byte-identical with and without the owner's session cookie"
+      ],
       "note": "A12: a pending record exists only in the SPA outbox, so the index never holds it."
     },
     {
@@ -571,6 +578,7 @@
       "case": "M3.3.1/hide_immediately",
       "target": "worker/test/read/feed.test.ts › a durable local delete hides a scrobble while queued, running, blocked, or failed, but cancellation restores visibility",
       "also": [
+        "worker/test/node/http/writes.test.ts › an HTTP delete failure hides the local record while reporting failure without claiming remote absence",
         "worker/test/read/feed.test.ts › a succeeded PDS delete remains hidden by its swap CID until absence proof, without hiding a recreated CID",
         "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it",
         "worker/test/node/outbox/delete.test.ts › cancelling an unsent delete intent invalidates the public statistics version"
@@ -625,12 +633,17 @@
     },
     {
       "case": "M3.4.1/validation_matrix",
-      "target": "web/test/routes/scrobble.test.tsx › invalid input shows field errors and does not create a scrobble operation"
+      "target": "web/test/routes/scrobble.test.tsx › invalid input shows field errors and does not create a scrobble operation",
+      "also": [
+        "worker/test/node/http/writes.test.ts › no cookie is 401, missing CSRF is 403 csrf_failed, invalid fields are 422 with the v1.0 ScrobbleInput field names, a closed publication gate is 503 publication_disabled"
+      ]
     },
     {
       "case": "M3.4.1/same_time_distinct",
       "target": "worker/test/write/apply-record.test.ts › two records with identical track and listenedAt under different rkeys are two rows and two listens",
       "also": [
+        "worker/test/node/http/writes.test.ts › a listen already accepted under one Idempotency-Key and re-sent under another is 422 and leaves the second key unbound",
+        "worker/test/node/journey/scrobbler-journey.test.ts › that scrobble is forwarded exactly once to fake Last.fm and to fake ListenBrainz, and a resend changes nothing",
         "packages/core/test/record-key.test.ts › TIDs are monotonic and valid for fixed clock and seeded random"
       ]
     },
@@ -1343,7 +1356,10 @@
     },
     {
       "case": "M7.1.2/csrf_client",
-      "target": "web/test/session/client.test.ts › getSession caches csrfToken; every mutation sends X-CSRF-Token with same-origin credentials; 401 shows signed-out and reauth_required shows the re-sign-in banner"
+      "target": "web/test/session/client.test.ts › getSession caches csrfToken; every mutation sends X-CSRF-Token with same-origin credentials; 401 shows signed-out and reauth_required shows the re-sign-in banner",
+      "also": [
+        "web/test/api/node-client.test.ts › propagates missing-CSRF 403 csrf_failed without retrying the mutation"
+      ]
     },
     {
       "case": "M7.1.2/session_loss",
