@@ -62,7 +62,7 @@
 // Jetstream connector. None of them relaxes a rule: the URL policy, the
 // pinned transport and every verification stay on whatever is passed.
 
-import { closeSync, constants, mkdirSync, openSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Transport } from '@atmusic/atproto/transport';
 import { type Clock, cryptoRandom, type Random, systemClock } from '@atmusic/core/deps';
@@ -330,6 +330,30 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
     return finish(code);
   };
 
+  if (args.migrateOnly) {
+    try {
+      const activation = socketActivation(env, pid);
+      if (activation !== null) {
+        let isSocket = false;
+        try {
+          isSocket = fstatSync(activation.fd).isSocket();
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'EBADF')) throw error;
+        }
+        if (isSocket) closeSync(activation.fd);
+      }
+    } catch (error) {
+      return fail(
+        EXIT_FAILURE,
+        'run.migration_activation_socket_failed',
+        'the inherited activation socket could not be closed',
+        {
+          error: errorName(error),
+        },
+      );
+    }
+  }
+
   let db: SqliteDb;
   try {
     db = openDatabase(config.dbPath, busyTimeoutMs, args.init, log);
@@ -391,15 +415,40 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
   const backupOptions = { db, dir: config.backupDir, clock, log, minFreeBytes: config.minFreeBytes, statfs };
 
   if (args.migrateOnly) {
-    const schema = readSchemaState(db);
-    if (schema.status === 'too_new') {
-      return fail(EXIT_FAILURE, 'run.migration_incompatible', 'the database schema is incompatible with this release', {
-        version: schema.version,
-      });
+    let schema: ReturnType<typeof readSchemaState>;
+    try {
+      schema = readSchemaState(db);
+    } catch (error) {
+      return fail(
+        EXIT_FAILURE,
+        'run.migration_ledger_read_failed',
+        `the migration ledger cannot be read (${errorName(error)})`,
+        {
+          error: errorName(error),
+        },
+      );
     }
     if (schema.status === 'pending') {
       const refused = await migratePending(createBackups(backupOptions), schema.version);
       if (refused !== null) return refused();
+    } else {
+      try {
+        const result = migrate(db);
+        if (result.status === 'too_new') {
+          return fail(
+            EXIT_FAILURE,
+            'run.migration_incompatible',
+            'the database schema is incompatible with this release',
+            {
+              version: result.version,
+            },
+          );
+        }
+      } catch (error) {
+        return fail(EXIT_FAILURE, 'run.migration_failed', `the migration failed (${errorName(error)})`, {
+          error: errorName(error),
+        });
+      }
     }
     await cleanup();
     return finish(EXIT_OK);
@@ -432,7 +481,19 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
   const backups = createBackups({ ...backupOptions, revocations });
   cleanups.push(() => backups.idle());
 
-  const schema = readSchemaState(db);
+  let schema: ReturnType<typeof readSchemaState>;
+  try {
+    schema = readSchemaState(db);
+  } catch (error) {
+    return fail(
+      EXIT_FAILURE,
+      'run.migration_ledger_read_failed',
+      `the migration ledger cannot be read (${errorName(error)})`,
+      {
+        error: errorName(error),
+      },
+    );
+  }
   if (schema.status === 'pending') {
     const extending = keepExtending(notifier, { timers });
     const refused = await migratePending(backups, schema.version);

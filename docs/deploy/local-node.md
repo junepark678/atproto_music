@@ -67,12 +67,36 @@ curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
 
 `npm ci` never runs inside the sandboxed unit. A migration, if any, runs at the next start, after a pre-migration backup, while systemd extends the start timeout (`TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC`).
 
-To rehearse or apply a migration while the service is stopped, use the release's `main.mjs --migrate-only` with the same validated environment and secrets as the service. Stop both units first so socket activation cannot accept connections:
+For a rehearsal, make a disposable copy of the database and an environment file whose `ATMUSIC_DB` and `ATMUSIC_BACKUP_DIR` point into that rehearsal directory. Use a separate state directory and a copy of the encrypted credential. The command below creates a transient user unit with the service's environment file and credential handling; it must reference only those rehearsal copies:
+
+```sh
+release="$HOME/.local/lib/atmusic/current"
+rehearsal="$HOME/.local/state/atmusic-rehearsal"
+systemd-run --user --wait --collect --unit=atmusic-migrate-rehearsal \
+  --property="WorkingDirectory=$release" \
+  --property='Environment=NODE_ENV=production ATMUSIC_LISTEN=127.2.0.1:8888 ATMUSIC_PUBLIC_ORIGIN=https://music.214510.xyz' \
+  --property="EnvironmentFile=$rehearsal/atmusic.env" \
+  --property='UnsetEnvironment=NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS NODE_USE_ENV_PROXY NODE_PATH HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR' \
+  --property=StateDirectory=atmusic-rehearsal \
+  --property=RuntimeDirectory=atmusic-rehearsal \
+  --property="LoadCredentialEncrypted=secrets:$rehearsal/secrets.cred" \
+  /usr/bin/node "$release/worker/dist/node/main.mjs" --migrate-only
+```
+
+The rehearsal environment file must set both database and backup paths under `$rehearsal`; set any other path-valued `ATMUSIC_*` entries there to rehearsal-owned paths too. Do not use the production `atmusic.env`, `secrets.cred`, database, state directory, or backup directory for this rehearsal. The automatic pre-migration backup uses the configured backup directory and applies the normal backup retention policy.
+
+For production, first stop both units so socket activation cannot accept connections, then run the same transient-unit pattern with `WorkingDirectory=$HOME/.local/lib/atmusic/current`, `EnvironmentFile=%E/atmusic/atmusic.env`, `StateDirectory=atmusic`, `RuntimeDirectory=atmusic`, and `LoadCredentialEncrypted=secrets:%E/atmusic/secrets.cred`. Run only after the deployment plan gates and operator approval above are satisfied:
 
 ```sh
 systemctl --user stop atmusic.socket atmusic.service
-cd ~/.local/lib/atmusic/current
-node worker/dist/node/main.mjs --migrate-only
+systemd-run --user --wait --collect --unit=atmusic-migrate-production \
+  --property="WorkingDirectory=$HOME/.local/lib/atmusic/current" \
+  --property='Environment=NODE_ENV=production ATMUSIC_LISTEN=127.2.0.1:8888 ATMUSIC_PUBLIC_ORIGIN=https://music.214510.xyz' \
+  --property='EnvironmentFile=%E/atmusic/atmusic.env' \
+  --property='UnsetEnvironment=NODE_OPTIONS NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS NODE_USE_ENV_PROXY NODE_PATH HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy SSL_CERT_FILE SSL_CERT_DIR' \
+  --property=StateDirectory=atmusic --property=RuntimeDirectory=atmusic \
+  --property='LoadCredentialEncrypted=secrets:%E/atmusic/secrets.cred' \
+  /usr/bin/node "$HOME/.local/lib/atmusic/current/worker/dist/node/main.mjs" --migrate-only
 ```
 
 The command validates configuration and secrets, takes the exclusive database lock, makes the normal pre-migration backup when the database has an older schema, applies pending migrations, closes the database and exits. It does not bind either socket, start background work or notify systemd readiness. A missing database is refused; include `--init` only for an intentional first database creation. Exit 0 means migration completed or was already current; 78 means configuration or backup-space refusal, 75 means another process holds the database, and 1 means another database or migration failure. After a successful migration, start the service through the usual approved procedure.
