@@ -46,6 +46,8 @@ export interface AppState {
   /** `GET /api/v1/meta`, once loaded. */
   readonly meta: Signal<Meta | null>;
   readonly metaError: Signal<ApiFailure | null>;
+  /** Said once to a signed-out visitor, on the page at `path`. */
+  readonly notice: Signal<{ path: string; text: string } | null>;
   readonly signedIn: ReadonlySignal<boolean>;
   /**
    * The write UI is offered only when the deployment publishes under an owned
@@ -128,6 +130,7 @@ export function createAppState(options: { api?: ApiClient } = {}): AppState {
     reauthRequired: signal(false),
     meta,
     metaError: signal<ApiFailure | null>(null),
+    notice: signal<{ path: string; text: string } | null>(null),
     signedIn: computed(() => session.value !== null),
     canPublish: computed(() => {
       const m = meta.value;

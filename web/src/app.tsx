@@ -35,12 +35,29 @@ function focusMain(): void {
   document.getElementById('main')?.focus();
 }
 
+/** Shown until the visitor moves on or signs in. */
+function OneTimeNotice({ text }: { text: string }) {
+  const { notice } = useAppState();
+  useEffect(
+    () => () => {
+      notice.value = null;
+    },
+    [notice],
+  );
+  return (
+    <p class="notice" role="status">
+      {text}
+    </p>
+  );
+}
+
 export function Shell() {
   const state = useAppState();
   const { path } = useLocation();
   const session = state.session.value;
   const handle = state.handle.value;
   const canPublish = state.canPublish.value;
+  const notice = state.notice.value;
 
   useEffect(() => {
     document.title = titleFor(path);
@@ -98,6 +115,7 @@ export function Shell() {
             Your session has ended. <a href="/signin">Sign in again</a> to keep publishing.
           </PrivatePart>
         ) : null}
+        {notice?.path === path && session === null ? <OneTimeNotice text={notice.text} /> : null}
       </header>
       <main id="main" tabIndex={-1}>
         <AppRouter onRouteChange={focusMain} />
