@@ -78,10 +78,15 @@ const playing = (track: string, shared?: boolean) => ({
 });
 
 /** The reads anyone may make; only alice sees her unshared track. */
-function publicRead(pathname: string, viewer: Session | null, server: { shared: boolean; unindexed: boolean }) {
+function publicRead(
+  pathname: string,
+  viewer: Session | null,
+  server: { shared: boolean; unindexed: boolean; empty: boolean },
+) {
   const user = decodeURIComponent(/^\/api\/v1\/users\/([^/]+)\//.exec(pathname)?.[1] ?? '');
   const serverTime = new Date().toISOString();
-  if (pathname === '/api/v1/feed' || pathname.endsWith('/scrobbles')) return example<object>('scrobble-page');
+  if (pathname === '/api/v1/feed' || pathname.endsWith('/scrobbles'))
+    return { ...example<object>('scrobble-page'), ...(server.empty ? { items: [] } : {}) };
   if (pathname === '/api/v1/feed/now-playing')
     return {
       items: viewer?.did === DID ? [{ did: bob.did, handle: 'bob.test', nowPlaying: playing('Friend Track') }] : [],
@@ -99,9 +104,9 @@ function publicRead(pathname: string, viewer: Session | null, server: { shared: 
   return null;
 }
 
-async function open(path: string, { unindexed = false } = {}) {
+async function open(path: string, { unindexed = false, empty = false, cookie = SESSION as Session | null } = {}) {
   const server = {
-    cookie: SESSION as Session | null,
+    cookie,
     /** Answers every session check with this status instead. */
     failing: null as number | null,
     logoutStatus: 204,
@@ -109,6 +114,10 @@ async function open(path: string, { unindexed = false } = {}) {
     shared: false,
     /** The index knows nobody. */
     unindexed,
+    /** Nobody has listened to anything. */
+    empty,
+    /** Answers the start of a sign-in. */
+    start: () => Promise.reject(new TypeError('offline')) as Promise<Response>,
     sent: [] as string[],
   };
   let held: PromiseWithResolvers<void> | null = null;
@@ -125,6 +134,7 @@ async function open(path: string, { unindexed = false } = {}) {
       if (failing !== null) return new Response(null, { status: failing });
       return cookie === null ? new Response(null, { status: 401 }) : Response.json(cookie);
     }
+    if (pathname === '/api/v1/auth/start') return server.start();
     const found = publicRead(pathname, cookie, server);
     if (found !== null) return cookie === null ? Response.json(found) : answerFor(cookie.did, Response.json(found));
     if (cookie === null) return new Response(null, { status: 401 });
@@ -574,4 +584,309 @@ it('keeps the outbox polling after a sign-out the server refused', async () => {
   await vi.waitFor(() => expect(h.visible()).toContain('Sign out did not complete.'));
   h.tick();
   await vi.waitFor(() => expect(polls()).toBe(2));
+});
+
+it.each([
+  ['the feed', '/feed'],
+  ['one’s own profile', `/u/${DID}`],
+])(
+  'shows a listen with a queued delete on %s while locked, as everyone sees it, and hides it again',
+  async (_n, path) => {
+    sessionStorage.setItem(
+      `atmusic:server-operations:${DID}`,
+      JSON.stringify([op('op-1', 1, { kind: 'scrobble_delete', uri: OWN_ROW })]),
+    );
+    const h = await open(path);
+    await vi.waitFor(() => expect(h.visible()).toContain('No scrobbles yet.'));
+    const release = h.hold();
+    show();
+    await nextRender();
+    expect(h.reachable('.scrobble-row')).toBe(true);
+    expect(h.visible()).not.toContain('No scrobbles yet.');
+    for (const text of ['Delete', 'queued']) expect(h.visible()).not.toContain(text);
+    await release();
+    expect(h.visible()).toContain('No scrobbles yet.');
+    expect(h.root.querySelector('.scrobble-row')).toBeNull();
+  },
+);
+
+it('hides the “Add scrobble” link of an empty feed, but not that it is empty', async () => {
+  const h = await open('/feed', { empty: true });
+  await vi.waitFor(() => expect(h.reachable('main a[href="/scrobble"]')).toBe(true));
+  const release = h.hold();
+  show();
+  await nextRender();
+  expect(h.reachable('main a[href="/scrobble"]')).toBe(false);
+  expect(h.visible()).toContain('No scrobbles yet.');
+  await release();
+  expect(h.reachable('main a[href="/scrobble"]')).toBe(true);
+});
+
+describe('the sign-in form', () => {
+  const ended: Session = { ...SESSION, status: 'reauth_required' };
+  const bobEnded: Session = { ...bob, status: 'reauth_required' };
+  const field = (h: Harness) => h.root.querySelector<HTMLInputElement>('#signin-handle')!;
+  const submit = (h: Harness) => h.root.querySelector<HTMLButtonElement>('form button[type="submit"]')!;
+  const retries = (h: Harness) =>
+    [...h.root.querySelectorAll('button')].filter(
+      (button) => button.textContent === 'Try again' && button.closest('[inert]') === null,
+    );
+  function stubPopup() {
+    const popup = { location: { replace: vi.fn() }, sessionStorage: { setItem: vi.fn() }, close: vi.fn() };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    return popup;
+  }
+
+  it('is hidden while locked, beside one retry and the public text, and goes with its session', async () => {
+    const h = await open('/signin?error=denied', { cookie: ended });
+    await h.type('#signin-handle', 'alice.test');
+    expect(h.visible()).toContain('Your previous session has ended.');
+    h.server.failing = 503;
+    show();
+    await vi.waitFor(() => expect(h.visible()).toContain('Your sign-in could not be checked.'));
+    expect(h.reachable('#signin-handle')).toBe(false);
+    expect(h.visible()).not.toContain('Your previous session has ended.');
+    expect(h.visible()).toContain('Authorization was cancelled.');
+    expect(retries(h)).toHaveLength(1);
+
+    h.server.failing = null;
+    retries(h)[0]!.click();
+    await settle();
+    expect(h.reachable('#signin-handle')).toBe(true);
+    expect(field(h).value).toBe('alice.test');
+    expect(h.visible()).toContain('Your previous session has ended.');
+    expect(retries(h)).toHaveLength(1);
+
+    h.server.cookie = bobEnded;
+    show();
+    await settle();
+    expect(h.state.session.value?.did).toBe(bob.did);
+    expect(h.reachable('#signin-handle')).toBe(true);
+    expect(field(h).value).toBe('');
+    expect(h.visible()).toContain('Authorization was cancelled.');
+  });
+
+  it('hides why a sign-in could not be started, and drops it with its session', async () => {
+    stubPopup();
+    const h = await open('/signin', { cookie: ended });
+    await h.type('#signin-handle', 'alice.test');
+    h.submit('#signin-handle');
+    await vi.waitFor(() => expect(h.visible()).toContain('Sign-in could not be started'));
+    h.server.cookie = bobEnded;
+    const release = h.hold();
+    show();
+    await nextRender();
+    expect(h.visible()).not.toContain('Sign-in could not be started');
+    await release();
+    expect(h.visible()).not.toContain('Sign-in could not be started');
+    expect(submit(h).textContent).toBe('Sign in');
+  });
+
+  it('is usable after a replacement and a sign-out, and a late answer of the old attempt changes nothing', async () => {
+    for (const late of ['answered', 'refused'] as const) {
+      const popup = stubPopup();
+      const h = await open('/signin', { cookie: ended });
+      const starts: PromiseWithResolvers<Response>[] = [];
+      h.server.start = () => {
+        starts.push(Promise.withResolvers<Response>());
+        return starts.at(-1)!.promise;
+      };
+      await h.type('#signin-handle', 'alice.test');
+      h.submit('#signin-handle');
+      await vi.waitFor(() => expect(submit(h).disabled).toBe(true));
+      h.server.cookie = bobEnded;
+      show();
+      await settle();
+      h.server.cookie = null;
+      announceSignedOut(bobEnded);
+      await vi.waitFor(() => expect(h.state.session.value).toBeNull());
+      await settle();
+      expect(submit(h).disabled, late).toBe(false);
+      expect(field(h).value, late).toBe('');
+
+      // A new attempt is under way when the old one is answered.
+      await h.type('#signin-handle', 'carol.test');
+      h.submit('#signin-handle');
+      await vi.waitFor(() => expect(starts).toHaveLength(2));
+      starts[0]!.resolve(
+        late === 'answered'
+          ? Response.json({ authorizeUrl: 'https://issuer.test/alice' })
+          : Response.json({ error: { code: 'validation_failed' } }, { status: 422 }),
+      );
+      await settle();
+      expect(popup.location.replace, late).not.toHaveBeenCalled();
+      expect(popup.close, late).toHaveBeenCalledOnce();
+      expect(submit(h).disabled, late).toBe(true);
+      expect(h.visible(), late).not.toContain('could not be');
+      expect(field(h).value, late).toBe('carol.test');
+      starts[1]!.reject(new TypeError('offline'));
+      await settle();
+      render(null, h.root);
+    }
+  });
+
+  it('keeps a visitor’s half-typed handle while nobody is signed in, until a session is there', async () => {
+    const h = await open('/signin', { cookie: null });
+    const input = await h.type('#signin-handle', 'half.ty');
+    const release = h.hold();
+    show();
+    await nextRender();
+    expect(h.reachable('#signin-handle')).toBe(true);
+    await release();
+    expect(field(h)).toBe(input);
+    expect(input.value).toBe('half.ty');
+    h.server.failing = 503;
+    show();
+    await settle();
+    expect(field(h)).toBe(input);
+    h.server.failing = null;
+    h.server.cookie = bobEnded;
+    show();
+    await settle();
+    expect(field(h).value).toBe('');
+  });
+
+  it('survives the expiry of its session, but not a sign-out from it', async () => {
+    const h = await open('/signin', { cookie: ended });
+    await h.type('#signin-handle', 'alice.test');
+    h.server.cookie = null;
+    show();
+    await settle();
+    expect(h.state.session.value).toBeNull();
+    expect(field(h).value).toBe('alice.test');
+    announceSignedOut(ended);
+    await vi.waitFor(() => expect(h.state.reauthRequired.value).toBe(false));
+    await settle();
+    expect(field(h).value).toBe('');
+  });
+});
+
+it('lets a page whose first read waited catch up when only the status of its session changed', async () => {
+  const reads = (h: Harness, path: string) => h.server.sent.filter((sent) => sent === path).length;
+  for (const [page, api, text] of [
+    ['/settings/imports', '/api/v1/imports', 'alice-history'],
+    ['/settings/links', '/api/v1/links', 'No music services are connected.'],
+  ] as const) {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    const h = await open(page);
+    await vi.waitFor(() => expect(h.visible()).toContain('Loading'));
+    await settle();
+    expect(reads(h, api)).toBe(0);
+    delete (document as { hidden?: boolean }).hidden;
+    h.server.cookie = { ...SESSION, status: 'reauth_required' };
+    show();
+    await vi.waitFor(() => expect(h.visible()).toContain(text));
+    await settle();
+    expect(reads(h, api)).toBe(1);
+    expect(h.visible()).toContain('Sign in again before changing');
+    render(null, h.root);
+  }
+});
+
+describe.each([
+  ['/settings/imports', '/api/v1/imports', '#import-username', 'Imports could not be updated.'],
+  ['/settings/links', '/api/v1/links', '#listenbrainz-token', 'Connected services could not be updated.'],
+  ['/settings/credentials', null, '#credential-label', 'Credentials could not be updated.'],
+])('an action on %s that waited for a check which failed', (path, list, input, title) => {
+  it('says that nothing was sent, through later reads, until it is dismissed or the next action', async () => {
+    const h = await open(path);
+    await h.type(input, 'typed');
+    const fail = async () => {
+      h.server.failing = 503;
+      const release = h.hold();
+      focus();
+      h.submit(input);
+      await settle();
+      await release();
+      await vi.waitFor(() => expect(h.visible()).toContain('Your sign-in could not be checked.'));
+      h.server.failing = null;
+      h.server.sent.length = 0;
+      h.button('Try again')!.click();
+      await settle();
+      expect(h.reachable(input)).toBe(true);
+    };
+    await fail();
+    if (list !== null) expect(h.server.sent).toContain(list);
+    expect(h.visible()).toContain(title);
+    expect(h.visible()).toContain('Your sign-in could not be checked, so nothing was sent. Try again.');
+    expect(h.root.querySelector<HTMLInputElement>(input)!.value).toBe('typed');
+    show();
+    await settle();
+    expect(h.visible()).toContain(title);
+    h.button('Dismiss')!.click();
+    await settle();
+    expect(h.visible()).not.toContain(title);
+
+    await fail();
+    expect(h.visible()).toContain(title);
+    expect(h.server.sent.filter((sent) => sent.startsWith('POST'))).toEqual([]);
+    const release = h.hold();
+    focus();
+    h.submit(input);
+    await settle();
+    expect(h.visible()).not.toContain(title);
+    await release();
+    expect(h.server.sent.filter((sent) => sent.startsWith('POST'))).toHaveLength(1);
+  });
+});
+
+it('says that a sharing choice was not sent when the check it waited for failed', async () => {
+  const h = await open('/settings');
+  const box = () => h.root.querySelector<HTMLInputElement>('.share-now-playing input')!;
+  await vi.waitFor(() => expect(box().disabled).toBe(false));
+  h.server.failing = 503;
+  const release = h.hold();
+  focus();
+  box().click();
+  await settle();
+  await release();
+  h.server.failing = null;
+  h.button('Try again')!.click();
+  await settle();
+  expect(h.visible()).toContain(
+    'Your sharing setting could not be saved. Your sign-in could not be checked, so nothing',
+  );
+  expect(box().checked).toBe(true);
+});
+
+describe.each([
+  ['the feed', '/feed', /^\/api\/v1\/feed\/now-playing$/],
+  ['the feed’s own card', '/feed', /^\/api\/v1\/users\/.*\/now-playing$/],
+  ['one’s own profile', `/u/${DID}`, /^\/api\/v1\/users\/.*\/now-playing$/],
+  ['another profile', `/u/${bob.did}`, /^\/api\/v1\/users\/.*\/now-playing$/],
+  ['the links', '/settings/links', /^\/api\/v1\/links$/],
+  ['the imports', '/settings/imports', /^\/api\/v1\/imports$/],
+])('a return to %s', (_name, path, polled) => {
+  it.each([
+    ['the same session', SESSION],
+    ['a later session of the same account', { ...SESSION, csrfToken: 'second-session' }],
+    ['another account', { ...bob, did: 'did:plc:cccccccccccccccccccccccc' as Session['did'] }],
+    ['the session only on a retry', null],
+  ])('reads once, after the check has found %s', async (_found, next) => {
+    const h = await open(path);
+    await vi.waitFor(() => expect(h.server.sent.filter((sent) => polled.test(sent)).length).toBeGreaterThan(0));
+    await settle();
+    h.server.sent.length = 0;
+    const reads = () => h.server.sent.filter((sent) => polled.test(sent));
+    if (next === null) {
+      h.server.failing = 503;
+      show();
+      await vi.waitFor(() => expect(h.visible()).toContain('Your sign-in could not be checked.'));
+      await settle();
+      expect(reads()).toEqual([]);
+      h.server.failing = null;
+      h.button('Try again')!.click();
+    } else {
+      h.server.cookie = next;
+      const release = h.hold();
+      show();
+      window.dispatchEvent(new Event('focus'));
+      await settle();
+      expect(reads()).toEqual([]);
+      await release();
+    }
+    await vi.waitFor(() => expect(reads()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(reads()).toHaveLength(1);
+  });
 });

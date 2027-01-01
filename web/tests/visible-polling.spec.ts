@@ -118,7 +118,7 @@ async function holdSessionChecks(page: Page) {
   let holding = true;
   await page.route('**/api/v1/auth/session', async (route) => {
     const status = holding ? await gate.promise : undefined;
-    await (status === undefined ? route.continue() : route.fulfill({ status }));
+    await (status === undefined ? route.fallback() : route.fulfill({ status }));
   });
   return (status?: number) => {
     holding = false;
@@ -223,7 +223,7 @@ const operations = (network: ReturnType<typeof readNetwork>) => {
 };
 
 /** Answers the public reads as `viewer` gets them: only alice sees her unshared track and what her friends play. */
-async function stubPublicReads(page: Page, viewer: { name: 'alice' | 'carol' | null }) {
+async function stubPublicReads(page: Page, viewer: { name: 'alice' | 'carol' | null }, onlyOwn = false) {
   const network = readNetwork();
   const byDid = new Map(network.accounts.map((who) => [who.did, who]));
   const at = '2026-01-15T12:00:00Z';
@@ -257,7 +257,7 @@ async function stubPublicReads(page: Page, viewer: { name: 'alice' | 'carol' | n
     const serverTime = new Date().toISOString();
     const isAlice = viewer.name === 'alice';
     const page = (items: unknown[]) => ({ items, nextCursor: null, asOf: at, indexing });
-    if (path === '/api/v1/feed') return page([own, scrobble('bob', 'public', 'Public Track')]);
+    if (path === '/api/v1/feed') return page(onlyOwn ? [own] : [own, scrobble('bob', 'public', 'Public Track')]);
     if (path === '/api/v1/feed/now-playing') {
       const { did, handle } = account(network, 'bob');
       return { items: isAlice ? [{ did, handle, nowPlaying: playing('Friend Track') }] : [], serverTime };
@@ -324,6 +324,24 @@ const publicLayout = (page: Page) =>
     ),
   }));
 
+/** What `path` gives a signed-out visitor, without the invitations to sign in. */
+async function asEveryone(browser: Browser, path: string, onlyOwn = false): Promise<string> {
+  const stranger = await (await browser.newContext(contextOptions)).newPage();
+  await stubPublicReads(stranger, { name: null }, onlyOwn);
+  await stranger.goto(path);
+  await expect(stranger.locator('.scrobble-row').last()).toBeVisible();
+  await expect(stranger.getByText('Loading')).toHaveCount(0);
+  await stranger.evaluate(() => document.querySelector('[data-state="signin-required"]')?.remove());
+  const { main } = await exposed(stranger);
+  await stranger.context().close();
+  return main;
+}
+const seedOperations = (page: Page, rows: object[]) =>
+  page.addInitScript(
+    ([key, value]) => sessionStorage.setItem(key!, value!),
+    [`atmusic:server-operations:${account(readNetwork(), 'alice').did}`, JSON.stringify(rows)],
+  );
+
 const PRIVATE_TEXT = [
   'Unshared Track',
   'Only you can see this',
@@ -350,22 +368,12 @@ for (const [name, path, mine] of [
   }) => {
     const network = readNetwork();
     const carol = await cookiesOf(browser, 'carol');
-    const stranger = await (await browser.newContext(contextOptions)).newPage();
-    await stubPublicReads(stranger, { name: null });
-    await stranger.goto(path());
-    await expect(stranger.locator('.scrobble-row').last()).toBeVisible();
-    await expect(stranger.getByText('Loading')).toHaveCount(0);
-    await stranger.evaluate(() => document.querySelector('[data-state="signin-required"]')?.remove());
-    const everyone = (await exposed(stranger)).main;
-    await stranger.context().close();
+    const everyone = await asEveryone(browser, path());
 
     await context.addCookies(await cookiesOf(browser, 'alice'));
     const viewer: Parameters<typeof stubPublicReads>[1] = { name: 'alice' };
     await stubPublicReads(page, viewer);
-    await page.addInitScript(
-      ([key, rows]) => sessionStorage.setItem(key!, rows!),
-      [`atmusic:server-operations:${account(network, 'alice').did}`, JSON.stringify(operations(network))],
-    );
+    await seedOperations(page, operations(network));
     await page.goto(path());
     for (const text of mine) await expect(page.getByText(text).first()).toBeVisible();
     await expect(page.locator('.session-identity')).toHaveText('Signed in as @alice.test');
@@ -436,6 +444,164 @@ for (const [name, path, mine] of [
     await page.waitForTimeout(300);
     expect(await drawn()).toEqual([]);
   });
+
+for (const [name, path] of [
+  ['the feed', () => '/feed'],
+  ['one’s own profile', () => `/u/${account(readNetwork(), 'alice').did}`],
+] as const)
+  test(`on ${name}, the only listen stays public while its delete is queued and the page is locked`, async ({
+    browser,
+    context,
+    page,
+  }) => {
+    const everyone = await asEveryone(browser, path(), true);
+    await context.addCookies(await cookiesOf(browser, 'alice'));
+    await stubPublicReads(page, { name: 'alice' }, true);
+    const { uri, ...row } = operations(readNetwork())[2]!;
+    await seedOperations(page, [{ ...row, uri, kind: 'scrobble_delete', state: 'queued' }]);
+    await page.goto(path());
+    await expect(page.getByText('No scrobbles yet.')).toBeVisible();
+    await expect(page.locator('.scrobble-row')).toHaveCount(0);
+
+    const answer = await holdSessionChecks(page);
+    await comeBack(page);
+    await expect(page.locator('.scrobble-row')).toBeVisible();
+    expect((await exposed(page)).main).toBe(everyone);
+    answer();
+    await expect(page.getByText('No scrobbles yet.')).toBeVisible();
+    await expect(page.locator('.scrobble-row')).toHaveCount(0);
+  });
+
+test('the sign-in form goes with the session it was typed in, and a locked page has one retry', async ({
+  browser,
+  context,
+  page,
+}) => {
+  const carol = await cookiesOf(browser, 'carol');
+  await context.addCookies(await cookiesOf(browser, 'alice'));
+  let token = '';
+  // Both sessions need a new sign-in.
+  await page.route('**/api/v1/auth/session', async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const session = await response.json();
+    token = session.csrfToken;
+    await route.fulfill({ response, json: { ...session, status: 'reauth_required' } });
+  });
+  await page.goto('/signin?error=denied');
+  const ended = page.getByText('Your previous session has ended.');
+  const cancelled = page.getByText('Authorization was cancelled.');
+  const handle = page.locator('#signin-handle');
+  const retry = page.getByRole('button', { name: 'Try again' });
+  await expect(ended).toBeVisible();
+  await handle.fill('alice.test');
+
+  let answer = await holdSessionChecks(page);
+  await comeBack(page);
+  await expect(handle).toBeHidden();
+  await expect(ended).toBeHidden();
+  await expect(cancelled).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  answer(503);
+  await expect(page.getByText('Your sign-in could not be checked.')).toBeVisible();
+  await expect(retry).toHaveCount(1);
+  await expect(handle).toBeHidden();
+  await retry.click();
+  await expect(handle).toHaveValue('alice.test');
+  await expect(handle).toBeVisible();
+  await expect(retry).toHaveCount(1);
+
+  // A popup is on its way when carol's session replaces alice's, and then ends.
+  const start = Promise.withResolvers<void>();
+  await page.route('**/api/v1/auth/start', async (route) => {
+    await start.promise;
+    await route.fulfill({ json: { authorizeUrl: 'https://music.e2e.test/health/live' } }).catch(() => undefined);
+  });
+  const opened = context.waitForEvent('page');
+  await retry.click();
+  const popup = await opened;
+  await expect(page.getByText('Opening a sign-in window…')).toBeVisible();
+  const closed = popup.waitForEvent('close');
+  await context.addCookies(carol);
+  answer = await holdSessionChecks(page);
+  await comeBack(page);
+  answer();
+  await expect(page.locator('.session-identity')).toHaveText('Signed in as @carol.test');
+  await expect(handle).toBeVisible();
+  await expect(handle).toHaveValue('');
+  await expect(page.getByText('Opening a sign-in window…')).toHaveCount(0);
+  await closed;
+
+  await handle.fill('carol.test');
+  await context.clearCookies();
+  await page.evaluate((signedOut) => new BroadcastChannel('atmusic-session').postMessage({ signedOut }), token);
+  await expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible();
+  await expect(handle).toHaveValue('');
+  await expect(retry).toBeEnabled();
+  start.resolve();
+  await page.waitForTimeout(300);
+  await expect(page).toHaveURL('/signin?error=denied');
+  await expect(cancelled).toBeVisible();
+
+  // Nobody is signed in now, and a check that finds nobody again takes nothing away.
+  await handle.fill('half.ty');
+  answer = await holdSessionChecks(page);
+  await comeBack(page);
+  await expect(handle).toBeVisible();
+  answer();
+  await page.waitForTimeout(300);
+  await expect(handle).toHaveValue('half.ty');
+});
+
+test('a return reads what is polled once: after the check beside a session, at once without one', async ({
+  browser,
+  context,
+  page,
+}) => {
+  const carol = await cookiesOf(browser, 'carol');
+  const alice = await cookiesOf(browser, 'alice');
+  const profile = `/u/${account(readNetwork(), 'alice').did}`;
+  const viewer: Parameters<typeof stubPublicReads>[1] = { name: null };
+  await stubPublicReads(page, viewer);
+  let reads: string[] = [];
+  page.on('request', (request) => {
+    const { pathname } = new URL(request.url());
+    if (/now-playing$|^\/api\/v1\/links$/.test(pathname)) reads.push(pathname);
+  });
+  const settle = () => page.waitForTimeout(500);
+
+  await page.goto(profile);
+  await expect.poll(() => reads).toHaveLength(1);
+  await settle();
+  reads = [];
+  const answer = await holdSessionChecks(page);
+  await comeBack(page);
+  await expect.poll(() => reads).toHaveLength(1);
+  answer();
+  await settle();
+  expect(reads).toHaveLength(1);
+
+  for (const path of [profile, '/settings/links'])
+    for (const next of ['alice', 'carol'] as const) {
+      await context.addCookies(alice);
+      viewer.name = 'alice';
+      reads = [];
+      await page.goto(path);
+      await expect.poll(() => reads, `${path} before ${next}`).toHaveLength(1);
+      await settle();
+      reads = [];
+      const release = await holdSessionChecks(page);
+      await context.addCookies(next === 'carol' ? carol : alice);
+      viewer.name = next;
+      await comeBack(page);
+      await settle();
+      expect(reads, `${path} while ${next} is checked`).toEqual([]);
+      release();
+      await expect.poll(() => reads, `${path} after ${next}`).toHaveLength(1);
+      await settle();
+      expect(reads, `${path} after ${next}`).toHaveLength(1);
+    }
+});
 
 test('the click that focuses a window in sight is kept, and sent only once its session is confirmed', async ({
   browser,
