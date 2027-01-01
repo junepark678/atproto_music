@@ -352,7 +352,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -388,7 +389,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -406,7 +408,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -424,7 +427,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Publication is disabled (meta.capabilities lacks publication).",
@@ -442,7 +446,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -1544,7 +1549,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -1604,7 +1610,8 @@
         },
         "responses": {
           "204": {
-            "description": "Signed out; the session cookie is cleared."
+            "description": "Signed out; the session cookie is cleared.",
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON or request header.",
@@ -1623,7 +1630,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -1659,7 +1667,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -1677,7 +1686,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -1702,7 +1712,8 @@
         ],
         "responses": {
           "204": {
-            "description": "Disconnected."
+            "description": "Disconnected.",
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -1738,7 +1749,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -1794,7 +1806,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON, a missing Idempotency-Key (idempotency_key_required) or a malformed one (invalid_idempotency_key).",
@@ -1821,7 +1834,8 @@
               "invalid_json",
               "idempotency_key_required",
               "invalid_idempotency_key"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -1857,7 +1871,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "409": {
             "description": "The Idempotency-Key was used with a different request.",
@@ -1875,7 +1890,8 @@
             },
             "x-error-codes": [
               "idempotency_conflict"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -1893,7 +1909,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -1911,7 +1928,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "429": {
             "description": "Over the account's daily listen cap (ADR 0005 §5.7, Q16); nothing was written and the Idempotency-Key stays unbound.",
@@ -1938,7 +1956,8 @@
                   "type": "string",
                   "pattern": "^[0-9]+$"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "503": {
@@ -1957,7 +1976,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -1997,7 +2017,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -2033,7 +2054,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -2051,7 +2073,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Publication is disabled (meta.capabilities lacks publication).",
@@ -2069,7 +2092,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       },
@@ -2107,7 +2131,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -2143,7 +2168,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -2161,7 +2187,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Publication is disabled (meta.capabilities lacks publication).",
@@ -2179,7 +2206,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -2232,7 +2260,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON or request header.",
@@ -2251,7 +2280,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -2287,7 +2317,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -2305,7 +2336,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -2323,7 +2355,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Publication is disabled (meta.capabilities lacks publication).",
@@ -2341,7 +2374,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       },
@@ -2382,7 +2416,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -2418,7 +2453,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -2436,7 +2472,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Publication is disabled (meta.capabilities lacks publication).",
@@ -2454,7 +2491,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -2507,7 +2545,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON or request header.",
@@ -2526,7 +2565,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -2562,7 +2602,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -2580,7 +2621,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -2598,7 +2640,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Publication is disabled (meta.capabilities lacks publication).",
@@ -2616,7 +2659,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -2660,7 +2704,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -2697,7 +2742,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -2736,7 +2782,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -2806,7 +2853,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON or request header.",
@@ -2825,7 +2873,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -2861,7 +2910,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "409": {
             "description": "The username is taken.",
@@ -2879,7 +2929,8 @@
             },
             "x-error-codes": [
               "username_taken"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -2897,7 +2948,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A field is invalid (validation_failed), or a dotted username is not the caller's own verified handle (username_invalid).",
@@ -2919,7 +2971,8 @@
             "x-error-codes": [
               "validation_failed",
               "username_invalid"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -2966,7 +3019,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "400": {
@@ -2986,7 +3040,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_cursor"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3022,7 +3077,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3061,7 +3117,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -3141,7 +3198,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "400": {
@@ -3161,7 +3219,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3197,7 +3256,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -3215,7 +3275,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -3233,7 +3294,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3294,7 +3356,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "400": {
@@ -3314,7 +3377,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3350,7 +3414,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -3368,7 +3433,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -3386,7 +3452,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3447,7 +3514,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "400": {
@@ -3467,7 +3535,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3503,7 +3572,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -3521,7 +3591,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -3539,7 +3610,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3567,7 +3639,8 @@
         ],
         "responses": {
           "204": {
-            "description": "Revoked."
+            "description": "Revoked.",
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3603,7 +3676,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -3621,7 +3695,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3649,7 +3724,8 @@
         ],
         "responses": {
           "204": {
-            "description": "Revoked."
+            "description": "Revoked.",
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3685,7 +3761,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -3703,7 +3780,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3731,7 +3809,8 @@
         ],
         "responses": {
           "204": {
-            "description": "Revoked."
+            "description": "Revoked.",
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3767,7 +3846,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -3785,7 +3865,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3813,7 +3894,8 @@
         ],
         "responses": {
           "204": {
-            "description": "Revoked."
+            "description": "Revoked.",
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3849,7 +3931,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -3867,7 +3950,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -3928,7 +4012,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "400": {
@@ -3948,7 +4033,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -3984,7 +4070,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -4002,7 +4089,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -4020,7 +4108,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -4038,7 +4127,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -4077,7 +4167,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -4141,7 +4232,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -4178,7 +4270,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Last.fm is not configured on this server.",
@@ -4196,7 +4289,8 @@
             },
             "x-error-codes": [
               "lastfm_not_configured"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -4232,7 +4326,8 @@
                   "type": "string",
                   "pattern": "^/"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "400": {
@@ -4251,7 +4346,8 @@
             },
             "x-error-codes": [
               "bad_request"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -4287,7 +4383,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "502": {
             "description": "An upstream request failed.",
@@ -4305,7 +4402,8 @@
             },
             "x-error-codes": [
               "upstream_error"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Last.fm is not configured on this server.",
@@ -4323,7 +4421,8 @@
             },
             "x-error-codes": [
               "lastfm_not_configured"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -4376,7 +4475,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON or request header.",
@@ -4395,7 +4495,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -4431,7 +4532,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -4449,7 +4551,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -4467,7 +4570,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "502": {
             "description": "An upstream request failed.",
@@ -4485,7 +4589,8 @@
             },
             "x-error-codes": [
               "upstream_error"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -4541,7 +4646,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON or request header.",
@@ -4560,7 +4666,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -4596,7 +4703,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -4614,7 +4722,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -4632,7 +4741,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -4650,7 +4760,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       },
@@ -4676,7 +4787,8 @@
         ],
         "responses": {
           "204": {
-            "description": "Unlinked."
+            "description": "Unlinked.",
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -4712,7 +4824,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -4730,7 +4843,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -4769,7 +4883,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -4839,7 +4954,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "400": {
             "description": "Malformed JSON or request header.",
@@ -4858,7 +4974,8 @@
             "x-error-codes": [
               "bad_request",
               "invalid_json"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -4894,7 +5011,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "409": {
             "description": "An import job is already active.",
@@ -4912,7 +5030,8 @@
             },
             "x-error-codes": [
               "import_active"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The request body exceeds its cap (64 KiB).",
@@ -4930,7 +5049,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -4948,7 +5068,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "503": {
             "description": "Publication is disabled (publication_disabled), or Last.fm is not configured (lastfm_not_configured).",
@@ -4970,7 +5091,8 @@
             "x-error-codes": [
               "publication_disabled",
               "lastfm_not_configured"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -5023,7 +5145,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -5059,7 +5182,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "409": {
             "description": "An import job is already active.",
@@ -5077,7 +5201,8 @@
             },
             "x-error-codes": [
               "import_active"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "413": {
             "description": "The upload exceeds 64 MiB.",
@@ -5095,7 +5220,8 @@
             },
             "x-error-codes": [
               "payload_too_large"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "422": {
             "description": "A request field is invalid.",
@@ -5113,7 +5239,8 @@
             },
             "x-error-codes": [
               "validation_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "429": {
             "description": "The request rate limit was exceeded.",
@@ -5140,7 +5267,8 @@
                   "type": "string",
                   "pattern": "^[0-9]+$"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "503": {
@@ -5159,7 +5287,8 @@
             },
             "x-error-codes": [
               "publication_disabled"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "507": {
             "description": "The upload would exceed the storage limits.",
@@ -5177,7 +5306,8 @@
             },
             "x-error-codes": [
               "insufficient_storage"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -5221,7 +5351,8 @@
                 "schema": {
                   "const": "no-store"
                 }
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             }
           },
           "401": {
@@ -5258,7 +5389,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -5298,7 +5430,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -5334,7 +5467,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -5352,7 +5486,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -5392,7 +5527,8 @@
                   }
                 }
               }
-            }
+            },
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "401": {
             "description": "No valid session cookie.",
@@ -5428,7 +5564,8 @@
             },
             "x-error-codes": [
               "csrf_failed"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           },
           "404": {
             "description": "The resource is absent or not owned by the session DID.",
@@ -5446,7 +5583,8 @@
             },
             "x-error-codes": [
               "not_found"
-            ]
+            ],
+            "headers": {"X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}}
           }
         }
       }
@@ -5470,7 +5608,8 @@
                   "type": "string"
                 },
                 "example": "no-store"
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             },
             "content": {
               "application/json": {
@@ -5560,7 +5699,8 @@
                   "type": "string"
                 },
                 "example": "no-store"
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             },
             "content": {
               "application/json": {
@@ -5609,7 +5749,8 @@
                   "type": "string"
                 },
                 "example": "no-store"
-              }
+              },
+              "X-Atmusic-Session-Did": {"$ref": "#/components/headers/SessionDid"}
             },
             "content": {
               "application/json": {
@@ -8612,6 +8753,14 @@
       "cover-art-webp": {
         "summary": "Tiny binary fixture described by the validator adapter.",
         "externalValue": "examples/cover-art-webp.json"
+      }
+    },
+    "headers": {
+      "SessionDid": {
+        "description": "The DID whose session cookie authenticated this request. The browser discards an answer that names another account than the one that asked. Every answer that carries it is Cache-Control: no-store. Absent from a 401, from every answer that reads no session cookie (public routes and protocol credentials), and from a refusal made before the cookie is read, such as a 413.",
+        "schema": {
+          "$ref": "#/components/schemas/Did"
+        }
       }
     },
     "securitySchemes": {
