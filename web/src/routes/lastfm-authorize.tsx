@@ -1,13 +1,31 @@
+import type { Did } from '@atmusic/core/api-types';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { approveLastfmAuthorization, listCredentials } from '../api/account';
 import { formatLocalTimeMs } from '../components/format';
+import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
 export default function LastfmAuthorize() {
   const session = useAppState().session.value;
+  const scope = useSessionScope();
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
+  if (!session || !scope)
+    return (
+      <section aria-labelledby="page-title">
+        <h1 id="page-title">Last.fm authorization</h1>
+        <SignInPrompt>Sign in before authorizing a Last.fm application.</SignInPrompt>
+      </section>
+    );
+  return <SessionAuthorization key={scope.id} session={session} expectedDid={ownerDid.current ?? session.did} />;
+}
+
+/** The application details, the approval and its outcome belong to one session and are unmounted with it. */
+function SessionAuthorization({ session, expectedDid }: { session: Session; expectedDid: Did }) {
+  const state = useAppState();
+  const [isCurrent] = useState(() => sessionGuard(state));
   const params = new URLSearchParams(window.location.search);
   const apiKey = params.get('api_key') ?? '';
   const token = params.get('token') ?? undefined;
@@ -24,7 +42,6 @@ export default function LastfmAuthorize() {
   const [error, setError] = useState<unknown>(null);
   const [decision, setDecision] = useState<'pending' | 'approved' | 'denied'>('pending');
   useEffect(() => {
-    if (!session) return;
     void listCredentials().then(
       (value) => setClientName(value.lastfmApps.find((app) => app.apiKey === apiKey)?.name ?? null),
       (e) => {
@@ -32,15 +49,7 @@ export default function LastfmAuthorize() {
         setError(e);
       },
     );
-  }, [session, apiKey]);
-  if (!session)
-    return (
-      <section aria-labelledby="page-title">
-        <h1 id="page-title">Last.fm authorization</h1>
-        <SignInPrompt>Sign in before authorizing a Last.fm application.</SignInPrompt>
-      </section>
-    );
-  const expectedDid = ownerDid.current ?? session.did;
+  }, [apiKey]);
   const canApprove = session.status === 'active' && session.did === expectedDid;
   const approve = async () => {
     if (!canApprove) return;
@@ -48,6 +57,7 @@ export default function LastfmAuthorize() {
     setError(null);
     try {
       const result = await approveLastfmAuthorization(apiKey, expectedDid, token);
+      if (!isCurrent()) return;
       if (!callback) {
         setDecision('approved');
         window.history.replaceState(null, '', window.location.pathname);
@@ -69,7 +79,7 @@ export default function LastfmAuthorize() {
     window.history.replaceState(null, '', window.location.pathname);
   };
   return (
-    <main aria-labelledby="page-title">
+    <section aria-labelledby="page-title">
       <h1 id="page-title">Authorize Last.fm application</h1>
       {error && <ErrorState title="Authorization could not be completed." error={error} />}
       {decision === 'denied' ? (
@@ -111,6 +121,6 @@ export default function LastfmAuthorize() {
         </>
       )}
       {clientName === undefined && !error && <LoadingState label="Checking application details…" />}
-    </main>
+    </section>
   );
 }

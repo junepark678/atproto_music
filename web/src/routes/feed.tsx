@@ -67,9 +67,7 @@ export default function Feed() {
   return (
     <section aria-labelledby="page-title">
       <header class="feed-masthead">
-        <div class="masthead-record" aria-hidden="true">
-          <span />
-        </div>
+        <span class="masthead-record" aria-hidden="true" />
         <h1 id="page-title">Feed</h1>
       </header>
       {session !== null ? (
