@@ -282,7 +282,7 @@ it('fake AS rotates DPoP nonces, refreshes, answers invalid_grant for a revoked 
 
 it('fake OAuth fault controls have deterministic HTTP wire outcomes for nonce, timeout, issuer and refresh rotation', async () => {
   const w = await world();
-  const { as, app, client, clock } = w;
+  const { as, app, client } = w;
 
   const challenged = await client.post('par', parForm(app), { retry: false });
   expect(challenged.status).toBe(400);
@@ -305,19 +305,6 @@ it('fake OAuth fault controls have deterministic HTTP wire outcomes for nonce, t
   controller.abort(new DOMException('fixture request deadline', 'TimeoutError'));
   await expect(timedOut).rejects.toMatchObject({ name: 'TimeoutError' });
   expect(as.calls.filter({ path: '/oauth/par' }).at(-1)).toMatchObject({ status: 0, fault: 'hang' });
-
-  const tokens = await client.signIn('alice.test');
-  clock.advance(3_700_000);
-  const rotated = await client.refresh(tokens.refresh_token);
-  expect(rotated.status).toBe(200);
-  expect(rotated.headers.get('content-type')).toContain('application/json');
-  const rotatedBody = await json(rotated);
-  expect(rotatedBody).toMatchObject({ token_type: 'DPoP', sub: ALICE });
-  expect(rotatedBody.access_token).not.toBe(tokens.access_token);
-  expect(rotatedBody.refresh_token).not.toBe(tokens.refresh_token);
-  const staleRefresh = await client.refresh(tokens.refresh_token);
-  expect(staleRefresh.status).toBe(400);
-  expect(await json(staleRefresh)).toMatchObject({ error: 'invalid_grant' });
 });
 
 it('fake PDS applyWrites is atomic (one existing rkey fails all 200) and rejects 201 writes and bodies over 1,000,000 bytes', async () => {

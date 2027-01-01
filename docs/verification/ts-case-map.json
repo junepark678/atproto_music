@@ -421,9 +421,11 @@
         "worker/test/node/bff/oauth-client.test.ts › authorization start rejects AS metadata whose issuer differs from the advertised issuer before state or PAR",
         "worker/test/node/bff/oauth-client.test.ts › a token response whose iss differs from the authorize issuer or whose sub differs from the handle-resolved DID stores no session",
         "worker/test/node/bff/oauth-client.test.ts › PAR HTTP failures and a stalled request surface oauth_upstream and leave no oauth_states row or late PAR",
-        "worker/test/node/bff/oauth-client.test.ts › a k1-bound session keeps refreshing after k2 is prepended and becomes reauth_required when k1 is removed"
+        "worker/test/node/bff/oauth-client.test.ts › a k1-bound session keeps refreshing after k2 is prepended and becomes reauth_required when k1 is removed",
+        "packages/atproto/test/fake-upstreams.test.ts › fake AS rotates DPoP nonces, refreshes, answers invalid_grant for a revoked refresh token and records revocations",
+        "worker/test/node/bff/oauth-stores.test.ts › a rotated refresh token is persisted sealed before use, and after close and reopen the next refresh sends the rotated token"
       ],
-      "note": "Current Node OAuth fixture coverage asserts nonce challenge statuses and bodies, regenerated DPoP nonce/jti, issuer rejection, timeout mapping and refresh-token rotation."
+      "note": "Current Node OAuth fixture coverage asserts nonce challenge statuses and bodies, regenerated DPoP nonce/jti, issuer rejection and timeout mapping. Rotated-token usability and replay refusal are covered by the listed fake-AS test; persistence and reuse after close/reopen are covered by the listed store test."
     },
     {
       "case": "M2.4.1/no_prod_bypass",
@@ -1206,7 +1208,7 @@
         "worker/test/node/journey/secret-logs.test.ts › no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run",
         "worker/test/node/journey/secret-logs.test.ts › with sessions, sk values, app passwords, ListenBrainz tokens and linked credentials seeded, no public /api/v1, /2.0 or /1 response body in the journeys contains any of those values"
       ],
-      "note": "The primary target is the historical Workers-era required wave amendment (not current Node secret evidence). The confidential Node BFF holds OAuth/session and protocol credentials; the two additional fixture journeys seed these values and check logs, errors and public responses for leaks. Deterministic evidence only, not deployed secret-management acceptance."
+      "note": "The primary Node journey performs a real sign-in, authenticates with its session cookie and CSRF token, then refreshes the stored OAuth session through the fake AS; it checks the sign-in code/state/binding, session credentials, OAuth tokens and DPoP key against every captured log line. The additional journeys check logs, errors and public responses for leaked credentials. Deterministic evidence only, not deployed secret-management acceptance."
     },
     {
       "case": "M6.2.3/benchmark_dataset",
