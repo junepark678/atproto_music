@@ -93,7 +93,7 @@ import { errorResponse, toErrorResponse } from './error';
 import { json, NO_STORE } from './json';
 import { topLevelKeys } from './notify';
 import { invalidField, readJsonBody } from './params';
-import { SessionEnded, writeInLiveSession } from './session-write';
+import { SessionEnded, withLiveSession } from './session-write';
 import type { RequestCtx, RouteDef } from './types';
 
 export const CREDENTIALS_PATTERN = '/api/v1/account/credentials';
@@ -303,8 +303,12 @@ export const getCredentials: CredentialHandler = (svc, req, ctx) =>
 export const postAppPassword: CredentialHandler = (svc, req, ctx) =>
   withSession(svc, req, ctx, async (session) => {
     const label = await readLabelBody(req, 'label');
-    const made = writeInLiveSession(svc.deps.db, svc.sessions, req, session, () =>
-      createAppPassword(svc.deps, { did: session.did, label }),
+    const made = withLiveSession(
+      svc.sessions,
+      req,
+      session,
+      () => createAppPassword(svc.deps, { did: session.did, label }),
+      svc.deps.db,
     );
     return created({
       id: made.id,
@@ -317,8 +321,12 @@ export const postAppPassword: CredentialHandler = (svc, req, ctx) =>
 export const postLbToken: CredentialHandler = (svc, req, ctx) =>
   withSession(svc, req, ctx, async (session) => {
     const label = await readLabelBody(req, 'label');
-    const made = writeInLiveSession(svc.deps.db, svc.sessions, req, session, () =>
-      createLbToken(svc.deps, { did: session.did, label }),
+    const made = withLiveSession(
+      svc.sessions,
+      req,
+      session,
+      () => createLbToken(svc.deps, { did: session.did, label }),
+      svc.deps.db,
     );
     return created({ id: made.id, label: made.label ?? label, token: made.token, createdAt: iso(made.createdAtMs) });
   });
@@ -326,8 +334,12 @@ export const postLbToken: CredentialHandler = (svc, req, ctx) =>
 export const postLastfmApp: CredentialHandler = (svc, req, ctx) =>
   withSession(svc, req, ctx, async (session) => {
     const name = await readLabelBody(req, 'name');
-    const made = writeInLiveSession(svc.deps.db, svc.sessions, req, session, () =>
-      createLastfmApp(svc.deps, { did: session.did, name }),
+    const made = withLiveSession(
+      svc.sessions,
+      req,
+      session,
+      () => createLastfmApp(svc.deps, { did: session.did, name }),
+      svc.deps.db,
     );
     return created({
       apiKey: made.apiKey,
@@ -344,7 +356,9 @@ function deleteHandler(param: 'id' | 'apiKey', shape: RegExp, revoke: Revoke): C
     withSession(svc, req, ctx, (session) => {
       const id = params[param];
       if (id === undefined || !shape.test(id)) return notFound(ctx.requestId);
-      return revoke(svc.deps, session.did, id) ? noContent() : notFound(ctx.requestId);
+      return withLiveSession(svc.sessions, req, session, () =>
+        revoke(svc.deps, session.did, id) ? noContent() : notFound(ctx.requestId),
+      );
     });
 }
 

@@ -9,19 +9,21 @@ export class SessionEnded extends Error {
   }
 }
 
-/** Run a synchronous credential write only while the request's original cookie still names its admitted session. */
-export function writeInLiveSession<T>(
-  db: Pick<Db, 'tx'>,
+/** Run an effect only while the request's original cookie still names its admitted session. */
+export function withLiveSession<T>(
   sessions: Pick<WebSessions, 'lookupCookieHeader'>,
   req: Request,
   session: WebSession,
-  write: () => T extends Promise<unknown> ? never : T,
+  write: () => T,
+  db?: Pick<Db, 'tx'>,
 ): T {
-  return db.tx(() => {
+  const run = () => {
     const current = sessions.lookupCookieHeader(req.headers.get('cookie'));
     if (current === null || current.tokenHash !== session.tokenHash || current.did !== session.did) {
       throw new SessionEnded();
     }
     return write();
-  });
+  };
+  if (db === undefined) return run();
+  return db.tx(run as () => T extends Promise<unknown> ? never : T) as T;
 }

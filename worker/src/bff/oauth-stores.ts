@@ -22,8 +22,8 @@
 // (session-getter.js:190-212; the callback path does the same,
 // oauth-client.js:213-215), so a transient SQLITE_FULL would sign users out.
 // Instead `set()` writes unconditionally (incrementing `generation`, kept for
-// diagnostics only); concurrent refreshes are already serialised by
-// requestLocalLock in this single process. On a failed write the session is
+// diagnostics only); refreshes within one connection are serialised by its
+// request lock. On a failed write the session is
 // held in an in-memory write-behind map that `get()` reads first,
 // `oauth_store_write_failed` is logged (DID and error class only, no secret),
 // `degraded()` turns true (readiness and adminStatus report
@@ -37,9 +37,9 @@
 // is left in place, so a restore with the right key can still read it.
 //
 // Deleting a session row is journaled (`oauth_session`, the revocation journal
-// of N1-08) in the same transaction, except while the callback replaces the
-// previous session of the DID that is signing in again (the `quiet` predicate),
-// which the new session supersedes at once.
+// of N1-08) in the same transaction, except while that connection's callback
+// replaces its previous session; a callback from an ended connection cannot
+// quiet a later connection's session loss.
 //
 // **Conditional deletion (review round 1 of N2-03).** The library's own
 // `revoke(sub)` deletes whatever session the DID has once its upstream request
@@ -67,10 +67,14 @@ import type { Db } from '../do/db';
 
 export type { NodeSavedSession };
 
-export interface ConnectionToken {
+export interface Connection {
+  did: string;
   ended: boolean;
+  flows: number;
+  callbacks: number;
+  signOutPending: boolean;
 }
-export const oauthConnectionFlow = new AsyncLocalStorage<ConnectionToken>();
+export const oauthConnectionFlow = new AsyncLocalStorage<Connection>();
 export class EndedOAuthFlowError extends Error {
   constructor() {
     super('OAuth flow ended by disconnect');
@@ -320,7 +324,7 @@ export interface Held {
   session: NodeSavedSession;
   /** When set() was called: the refresh time the row records once the write succeeds. */
   atMs: number;
-  connection?: ConnectionToken;
+  connection?: Connection;
 }
 
 /** What `snapshot(did)` saw: the session `revoke()` sets out to revoke. */
@@ -341,27 +345,34 @@ export type ConditionalDeleteOutcome = 'deleted' | 'absent' | 'superseded';
 
 export class OAuthSessionStore implements NodeSavedSessionStore {
   private readonly held = new Map<string, Held>();
-  private readonly connections = new Map<string, ConnectionToken>();
+  private readonly connections = new Map<string, Connection>();
   /** Bumped by every set() and del() of a DID (the conditional-delete check). */
   private readonly versions = new Map<string, number>();
-  /** DIDs whose deletions are not journaled right now (the callback's replacement of the old session). */
-  quiet: (did: string) => boolean = () => false;
 
   constructor(private readonly deps: OAuthSessionStoreDeps) {}
 
-  current(did: string): ConnectionToken {
-    let token = this.connections.get(did);
-    if (token === undefined) {
-      token = { ended: false };
-      this.connections.set(did, token);
+  current(did: string): Connection {
+    let connection = this.connections.get(did);
+    if (connection === undefined) {
+      connection = { did, ended: false, flows: 0, callbacks: 0, signOutPending: false };
+      this.connections.set(did, connection);
     }
-    return token;
+    return connection;
   }
 
-  end(did: string): void {
-    const token = this.connections.get(did);
-    if (token !== undefined) token.ended = true;
-    this.connections.delete(did);
+  /** End only this connection; an older flow cannot remove a replacement. */
+  end(connection: Connection): void {
+    connection.ended = true;
+    if (this.connections.get(connection.did) === connection) this.connections.delete(connection.did);
+  }
+
+  /** Remove an idle entry once its last flow has left and it has no grant. */
+  finish(connection: Connection): void {
+    if (connection.flows === 0 && !connection.ended && !this.has(connection.did)) this.end(connection);
+  }
+
+  hasConnection(did: string): boolean {
+    return this.connections.has(did);
   }
 
   /** True while a session update is only in memory (readiness and adminStatus: `oauth_store_degraded`). */
@@ -404,7 +415,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
   /** Retry every held write. Returns true when nothing is held any more. Never throws. */
   flush(): boolean {
     for (const [did, h] of [...this.held]) {
-      if (h.connection?.ended || this.connections.get(did)?.ended) {
+      if (h.connection?.ended) {
         this.held.delete(did);
         continue;
       }
@@ -477,7 +488,8 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
     return {
       session,
       commit: () => {
-        this.end(did);
+        const connection = this.connections.get(did);
+        if (connection !== undefined) this.end(connection);
         this.bump(did);
         this.held.delete(did);
       },
@@ -485,6 +497,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
   }
 
   get(did: string): NodeSavedSession | undefined {
+    if (oauthConnectionFlow.getStore()?.ended) return undefined;
     this.flush();
     const held = this.held.get(did);
     if (held !== undefined) return held.session;
@@ -510,28 +523,40 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
     return session;
   }
 
-  /** Delete the session (held and stored); the deletion is journaled unless `quiet(did)`. */
+  /** Delete the session (held and stored); callback replacement is handled by its connection hook. */
   del(did: string): void {
-    if (oauthConnectionFlow.getStore()?.ended) return;
+    const connection = oauthConnectionFlow.getStore();
+    if (connection?.ended) return;
     this.bump(did);
     this.held.delete(did);
-    const journal = !this.quiet(did);
     this.deps.db.tx(() => {
       const deleted = this.deps.db.all<{ one: number }>(
         'DELETE FROM oauth_sessions WHERE did = ? RETURNING 1 AS one',
         did,
       ).length;
-      if (deleted > 0 && journal) this.deps.revocations.record({ kind: 'oauth_session', did });
+      if (deleted > 0 && !(connection?.did === did && connection.callbacks > 0)) {
+        this.deps.revocations.record({ kind: 'oauth_session', did });
+      }
     });
   }
 
   /** Whether the DID has a session, held or stored. */
   has(did: string): boolean {
+    if (oauthConnectionFlow.getStore()?.ended) return false;
     return this.held.has(did) || this.storedCiphertext(did) !== null;
   }
 
   /** The DID's current session and the version it is at (see the header). Never throws for a storage read of a held session. */
   snapshot(did: string): OAuthSessionSnapshot {
+    if (oauthConnectionFlow.getStore()?.ended) {
+      return {
+        did,
+        session: undefined,
+        version: this.versions.get(did) ?? 0,
+        held: undefined,
+        ciphertext: null,
+      };
+    }
     const session = this.get(did); // flushes first
     return {
       did,
@@ -553,6 +578,7 @@ export class OAuthSessionStore implements NodeSavedSessionStore {
    */
   delIfUnchanged(snap: OAuthSessionSnapshot): ConditionalDeleteOutcome {
     const { did } = snap;
+    if (oauthConnectionFlow.getStore()?.ended) return 'superseded';
     this.flush();
     if ((this.versions.get(did) ?? 0) !== snap.version) return 'superseded';
     const held = this.held.get(did);

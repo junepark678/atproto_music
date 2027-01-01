@@ -30,7 +30,7 @@ import type { Clock } from '@atmusic/core/deps';
 import { isTid } from '@atmusic/core/syntax';
 import { classify, classifyResponse, type WriteOperation } from '@atmusic/core/write-policy';
 import { TokenInvalidError, TokenRefreshError, TokenRevokedError } from '@atproto/oauth-client-node';
-import { type ConnectionToken, EndedOAuthFlowError, oauthConnectionFlow } from '../bff/oauth-stores';
+import { type Connection, EndedOAuthFlowError, oauthConnectionFlow } from '../bff/oauth-stores';
 import { TransportError } from '../node/pinned-transport';
 import { WRITE_COST } from './budget';
 
@@ -81,24 +81,20 @@ function superseded(): TransportError {
 export function sessionWriter(
   session: {
     readonly did: string;
-    readonly tokenSet?: { readonly scope?: string };
+    readonly connection: Connection;
     fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
   },
   connected: () => boolean = () => true,
-  connectionToken?: ConnectionToken,
 ): PdsWriter {
-  const token = connectionToken;
+  const token = session.connection;
   return {
     did: session.did,
-    ...(typeof session.tokenSet?.scope === 'string' ? { scope: session.tokenSet.scope } : {}),
     fetchHandler: async (pathname, init) => {
       if (!connected()) throw new ReauthRequiredError();
       if (token?.ended) throw superseded();
       const signInRequired = () => (token?.ended && connected() ? superseded() : new ReauthRequiredError());
       try {
-        const response = await oauthConnectionFlow.run(token ?? { ended: false }, () =>
-          session.fetchHandler(pathname, init),
-        );
+        const response = await oauthConnectionFlow.run(token, () => session.fetchHandler(pathname, init));
         // The old grant was refused after the request left; the record was not written.
         if (response.status === 401 && token?.ended) throw signInRequired();
         return response;

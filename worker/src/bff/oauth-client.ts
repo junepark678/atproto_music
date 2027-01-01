@@ -1,12 +1,13 @@
 // The confidential atproto OAuth client of the BFF (ADR 0005 §5.1, §5.2, §5.5,
 // §5.6; N2-03).
 //
-// One NodeOAuthClient (@atproto/oauth-client-node 0.5.10) at the client_id of
-// client-metadata.ts, constructed with:
+// NodeOAuthClient instances (@atproto/oauth-client-node 0.5.10) at the
+// client_id of client-metadata.ts, one per live DID connection, constructed
+// with:
 //   - the keyset of keyset.ts (private_key_jwt, ES256);
 //   - the sealed stores of oauth-stores.ts;
-//   - `requestLock: requestLocalLock` (one process: refreshes of one DID are
-//     serialised in memory, so a rotated refresh token is never used twice);
+//   - a connection-scoped `requestLock` (refreshes within one connection are
+//     serialised; an old connection cannot hold or share a new one's cache);
 //   - `identityResolver` = identity-adapter.ts over our identity module, and a
 //     refusing `handleResolver`, so the library never builds its own PLC or DNS
 //     resolver (§5.2, review round 1 #13);
@@ -53,8 +54,8 @@
 // **Hooks (§5.2).** `onSessionUpdated(sub)` sets `accounts.oauth_status` to
 // `active` and moves the DID's `blocked` operations back to `queued`.
 // `onSessionDeleted(sub)` sets `reauth_required` and blocks the DID's queued
-// operations — except while the callback wrapper's per-sub in-callback flag is
-// set: `OAuthClient.callback()` always revokes the previous session of the DID
+// operations — except while the callback's connection-local callback count is
+// nonzero: `OAuthClient.callback()` always revokes the previous session of the DID
 // before storing the new one (oauth-client.js:196-205), and that deletion only
 // removes the old row. A user who signs in again with queued and blocked
 // operations therefore ends `active` with them runnable, never
@@ -64,8 +65,8 @@
 // library's `revoke(sub)`, whose `finally` deletes whatever session the DID has
 // once the upstream request returns — possibly one a concurrent sign-in stored
 // meanwhile, which would then stay live at the AS with no local record
-// (review round 1). Instead, under the library's per-DID request lock (so a
-// refresh cannot rotate the tokens under it), it snapshots the session,
+// (review round 1). Instead, under the connection-scoped per-DID request lock
+// (so a same-connection refresh cannot rotate the tokens under it), it snapshots the session,
 // revokes that session's token upstream, and then, synchronously, deletes the
 // row only if it is still that session (`delIfUnchanged`, journaled in the
 // same transaction). It writes `signed_out` and blocks queued operations only
@@ -98,7 +99,7 @@ import type { OAuthKeyset } from './keyset';
 import {
   ClockTtlStore,
   type ConditionalDeleteOutcome,
-  type ConnectionToken,
+  type Connection,
   EndedOAuthFlowError,
   encodeAppState,
   type NodeSavedSession,
@@ -116,6 +117,9 @@ export const OAUTH_FETCH_CAPS: PolicyCaps = Object.freeze({ maxRequestBytes: 1_0
 /** The library's defaults: metadata and DPoP nonces are reused for a minute. */
 export const OAUTH_METADATA_CACHE_TTL_MS = 60_000;
 export const OAUTH_NONCE_CACHE_TTL_MS = 60_000;
+export const DISCONNECT_REVOCATION_DRAIN_MS = 5_000;
+
+let nextOAuthServiceId = 0;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -324,8 +328,19 @@ export interface CallbackResult {
   handle: string | null;
   /** The handle sign-in started from, or null. */
   startedFrom: string | null;
-  session: OAuthSession;
-  connectionToken: ConnectionToken;
+  session: BoundOAuthSession;
+  connection: Connection;
+}
+
+/** The OAuth session methods exposed to the rest of the Node process. */
+export interface BoundOAuthSession {
+  readonly did: string;
+  readonly connection: Connection;
+  readonly serverMetadata: OAuthSession['serverMetadata'];
+  getTokenSet(refresh?: boolean | 'auto'): ReturnType<OAuthSession['getTokenSet']>;
+  getTokenInfo(refresh?: boolean | 'auto'): ReturnType<OAuthSession['getTokenInfo']>;
+  signOut(): Promise<void>;
+  fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
 }
 
 export interface RevokeOptions {
@@ -336,13 +351,12 @@ export interface RevokeOptions {
 export type RevokeOutcome = 'revoked' | 'superseded' | 'skipped';
 
 export interface OAuthService {
-  readonly client: NodeOAuthClient;
   readonly stateStore: OAuthStateStore;
   readonly sessionStore: OAuthSessionStore;
   authorize(input: string, options: AuthorizeOptions): Promise<AuthorizeResult>;
   callback(params: URLSearchParams, options: CallbackOptions): Promise<CallbackResult>;
   /** The DID's session, refreshed when stale (`refresh: true` forces it, `false` never refreshes). */
-  restore(did: string, refresh?: boolean | 'auto'): Promise<OAuthSession>;
+  restore(did: string, refresh?: boolean | 'auto'): Promise<BoundOAuthSession>;
   /**
    * Revoke the DID's current session upstream (best effort), delete it locally
    * (journaled) if it is still the current session, then set `signed_out` and
@@ -350,7 +364,7 @@ export interface OAuthService {
    * concurrent sign-in stored a newer session, which is kept; `skipped`:
    * `unless()` was true and nothing was done.
    */
-  revoke(did: string, options?: RevokeOptions): Promise<RevokeOutcome>;
+  revoke(did: string, options?: RevokeOptions, connection?: Connection): Promise<RevokeOutcome>;
   /** Delete local grant state synchronously and return its revocation copy. */
   disconnectLocal(did: string): { session: NodeSavedSession | undefined; commit: () => void };
   /** Best-effort upstream revocation of the captured disconnect grant. */
@@ -365,8 +379,8 @@ export interface OAuthService {
   flush(): boolean;
   /** The expiry-sweep step for oauth_states. */
   sweepExpiredStates(nowMs?: number): number;
-  currentConnection(did: string): ConnectionToken;
-  connectionLive(token: ConnectionToken): boolean;
+  /** Probe a captured grant after sign-out without exposing the OAuth library session. */
+  probeRefresh(saved: NodeSavedSession): Promise<void>;
   drainPendingRevocations(): Promise<void>;
 }
 
@@ -396,17 +410,58 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   const sessionStore = new OAuthSessionStore({ db, clock, box: deps.box, log, revocations: deps.revocations });
   const pendingRevocations = new Set<Promise<void>>();
 
-  /** DIDs whose callback is running: the library's revoke of their previous session only deletes the old row. */
-  const inCallback = new Map<string, number>();
-  /** DIDs whose revoke() found no session left while a callback of theirs was running (settled when it ends). */
-  const pendingSignOut = new Set<string>();
-  const enter = (m: Map<string, number>, did: string) => m.set(did, (m.get(did) ?? 0) + 1);
-  const leave = (m: Map<string, number>, did: string) => {
-    const n = (m.get(did) ?? 1) - 1;
-    if (n <= 0) m.delete(did);
-    else m.set(did, n);
+  const assertLive = (connection: Connection): void => {
+    if (connection.ended) throw new EndedOAuthFlowError();
   };
-  sessionStore.quiet = (did) => inCallback.has(did);
+
+  /** One scoped entry point for all work that belongs to a DID connection. */
+  async function withConnection<T>(
+    did: string,
+    fn: (connection: Connection) => Promise<T> | T,
+    connection = sessionStore.current(did),
+  ): Promise<T> {
+    if (connection.did !== did) throw new TypeError('OAuth connection DID mismatch');
+    connection.flows++;
+    try {
+      assertLive(connection);
+      // Each operation checks its own awaited effects; revoke may end this connection intentionally.
+      return await oauthConnectionFlow.run(connection, () => fn(connection));
+    } finally {
+      connection.flows--;
+      sessionStore.finish(connection);
+    }
+  }
+
+  function bindSession(session: OAuthSession, connection: Connection): BoundOAuthSession {
+    const call = <T>(fn: () => Promise<T>): Promise<T> =>
+      withConnection(
+        session.did,
+        async () => {
+          const value = await fn();
+          assertLive(connection);
+          return value;
+        },
+        connection,
+      ).catch((error: unknown) => {
+        if (connection.ended) throw new EndedOAuthFlowError();
+        throw error;
+      });
+    const getTokenSet = (session as unknown as { getTokenSet: BoundOAuthSession['getTokenSet'] }).getTokenSet.bind(
+      session,
+    );
+    return {
+      did: session.did,
+      connection,
+      get serverMetadata() {
+        assertLive(connection);
+        return session.serverMetadata;
+      },
+      getTokenSet: (refresh = 'auto') => call(() => getTokenSet(refresh)),
+      getTokenInfo: (refresh) => call(() => session.getTokenInfo(refresh)),
+      signOut: () => call(() => session.signOut()),
+      fetchHandler: (pathname, init) => call(() => session.fetchHandler(pathname, init)),
+    };
+  }
 
   const onSessionUpdated = (sub: string): void => {
     if (oauthConnectionFlow.getStore()?.ended) return;
@@ -454,13 +509,14 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   };
 
   const onSessionDeleted = (sub: string, cause: unknown): void => {
-    if (oauthConnectionFlow.getStore()?.ended) return;
-    if (inCallback.has(sub)) {
+    const connection = oauthConnectionFlow.getStore();
+    if (connection?.ended) return;
+    if (connection?.did === sub && connection.callbacks > 0) {
       log.log('info', 'oauth_session_replaced', { did: sub });
       return;
     }
     markSessionLost(sub, cause);
-    sessionStore.end(sub);
+    if (connection?.did === sub) sessionStore.end(connection);
   };
 
   const markSignedOut = (did: string): void => {
@@ -471,13 +527,39 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     });
   };
 
+  const serviceId = ++nextOAuthServiceId;
+  const connectionIds = new WeakMap<Connection, number>();
+  let nextConnectionId = 0;
+  const scopedRequestLock: NonNullable<NodeOAuthClientOptions['requestLock']> = (name, fn) => {
+    const connection = oauthConnectionFlow.getStore();
+    let scope = 'unbound';
+    if (connection !== undefined) {
+      let id = connectionIds.get(connection);
+      if (id === undefined) {
+        id = ++nextConnectionId;
+        connectionIds.set(connection, id);
+      }
+      scope = `connection-${id}`;
+    }
+    return requestLocalLock(`@atmusic-oauth-service-${serviceId}-${scope}:${name}`, fn);
+  };
+  const nonceValues = new ClockTtlStore<string>(clock, OAUTH_NONCE_CACHE_TTL_MS);
+  // A PAR nonce is needed by the later callback, which gets a new connection client.
+  // The value is server-scoped, while writes from an ended connection are discarded.
+  const dpopNonceCache: NonNullable<NodeOAuthClientOptions['dpopNonceCache']> = {
+    get: (key) => nonceValues.get(key),
+    set: (key, value) => {
+      if (!oauthConnectionFlow.getStore()?.ended) nonceValues.set(key, value);
+    },
+    del: (key) => nonceValues.del(key),
+  };
   const options: NodeOAuthClientOptions = {
     clientMetadata: deps.clientMetadata,
     keyset: deps.keyset.keyset,
     responseMode: 'query',
     stateStore,
     sessionStore,
-    requestLock: requestLocalLock,
+    requestLock: scopedRequestLock,
     identityResolver: createOAuthIdentityResolver(deps.identity),
     handleResolver: refusingHandleResolver as unknown as NonNullable<NodeOAuthClientOptions['handleResolver']>,
     fetch: async (input, init) => {
@@ -487,27 +569,40 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       return bindPolicyFetch(deps.policyFetch, OAUTH_FETCH_CAPS)(input, init);
     },
     runtimeImplementation: {
-      requestLock: requestLocalLock,
+      requestLock: scopedRequestLock,
       createKey: (algs) => createDpopKey(algs, random),
       getRandomValues: (length) => random.bytes(length),
       digest: (bytes, algorithm) => new Uint8Array(createHash(algorithm.name).update(bytes).digest()),
     },
-    authorizationServerMetadataCache: new ClockTtlStore<AsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
-    protectedResourceMetadataCache: new ClockTtlStore<RsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
-    dpopNonceCache: new ClockTtlStore<string>(clock, OAUTH_NONCE_CACHE_TTL_MS),
     onSessionUpdated,
     onSessionDeleted,
   };
-  const client = new NodeOAuthClient(options);
+  const makeClient = (): NodeOAuthClient =>
+    new NodeOAuthClient({
+      ...options,
+      authorizationServerMetadataCache: new ClockTtlStore<AsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
+      protectedResourceMetadataCache: new ClockTtlStore<RsMetadata>(clock, OAUTH_METADATA_CACHE_TTL_MS),
+      dpopNonceCache,
+    });
+  const client = makeClient();
+  const clients = new WeakMap<Connection, NodeOAuthClient>();
+  const clientFor = (connection: Connection): NodeOAuthClient => {
+    let scoped = clients.get(connection);
+    if (scoped === undefined) {
+      scoped = makeClient();
+      clients.set(connection, scoped);
+    }
+    return scoped;
+  };
 
   /**
-   * The library's per-DID request lock (session-getter.js: every getSession,
+   * The connection-scoped library request lock (session-getter.js: every getSession,
    * so every refresh and the callback's revoke of the previous session, runs
    * under `@atproto-oauth-client-${sub}`). Holding it keeps a refresh from
    * rotating the tokens between our snapshot and our conditional delete.
    */
   const withDidLock = <T>(did: string, fn: () => Promise<T>): Promise<T> =>
-    Promise.resolve(requestLocalLock(`@atproto-oauth-client-${did}`, fn));
+    Promise.resolve(scopedRequestLock(`@atproto-oauth-client-${did}`, fn));
 
   /**
    * Revoke the DID's current session upstream (best effort) and delete it
@@ -563,10 +658,25 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   }
 
   /** The binding check's revocation of the session this callback just stored. */
-  async function revokeNewSession(did: string): Promise<void> {
-    const outcome = await withDidLock(did, () => revokeCurrent(did));
+  async function revokeNewSession(did: string, connection: Connection): Promise<void> {
+    if (connection.ended) return;
+    const outcome = await withDidLock(did, async () => {
+      if (connection.ended) return 'superseded';
+      const snap = sessionStore.snapshot(did);
+      const saved = snap.session;
+      if (saved === undefined) return 'absent';
+      try {
+        const dpopKey = await JoseKey.fromJWK(saved.dpopJwk);
+        const server = await client.serverFactory.fromIssuer(saved.tokenSet.iss, saved.authMethod, dpopKey);
+        await server.revoke(saved.tokenSet.access_token);
+      } catch (error) {
+        log.log('warn', 'oauth_revoke_failed', { did, error: errorClass(error) });
+      }
+      if (connection.ended) return 'superseded';
+      return sessionStore.delIfUnchanged(snap);
+    });
+    if (connection.ended) return;
     if (outcome === 'deleted') {
-      sessionStore.end(did);
       markSessionLost(did, new Error('binding check'));
     }
   }
@@ -585,15 +695,6 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         handle = normalizeHandleInput(input);
         did = await deps.identity.resolveHandle(handle);
       }
-      if (o.allow && !o.allow(did)) {
-        throw new OAuthFlowError('signin_not_allowed', 'the sign-in policy refuses this DID');
-      }
-      if (handle !== null) {
-        const identity = await deps.identity.resolveDid(did, { fresh: true, resolvedFrom: handle });
-        if (identity.handle !== handle) {
-          throw new OAuthFlowError('handle_unresolved', 'the DID document does not claim the handle');
-        }
-      }
     } catch (error) {
       if (error instanceof OAuthFlowError) throw error;
       if (isIdentityError(error, 'invalid_handle'))
@@ -602,44 +703,64 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         throw new OAuthFlowError('handle_unresolved', 'the handle does not resolve', { cause: error });
       throw new OAuthFlowError('oauth_upstream', 'handle resolution failed', { cause: error });
     }
-    const connection = sessionStore.current(did);
-
-    // Capabilities first: an AS without PAR or S256 PKCE is refused before any state exists.
-    let metadata: Awaited<ReturnType<NodeOAuthClient['oauthResolver']['resolveFromIdentity']>>['metadata'];
-    try {
-      ({ metadata } = await client.oauthResolver.resolveFromIdentity(did, { signal: o.signal }));
-    } catch (error) {
-      throw classify(error, 'authorize');
-    }
-    if (!metadata.pushed_authorization_request_endpoint) {
-      throw new OAuthFlowError('oauth_upstream', 'the authorization server does not support PAR', {
-        reason: 'as_capabilities',
-      });
-    }
-    if (!(metadata.code_challenge_methods_supported ?? []).includes('S256')) {
-      throw new OAuthFlowError('oauth_upstream', 'the authorization server does not support S256 PKCE', {
-        reason: 'as_capabilities',
-      });
-    }
-
-    const flow = b64url(random.bytes(16));
-    const appState = encodeAppState({ v: 1, flow, binding: Buffer.from(o.bindingHash).toString('hex'), did, handle });
-    let url: URL;
-    try {
-      url = await oauthConnectionFlow.run(connection, () =>
-        client.authorize(did, { state: appState, signal: o.signal }),
-      );
-      if (connection.ended) {
-        stateStore.discardFlow(flow);
-        throw new EndedOAuthFlowError();
+    return withConnection(did, async (connection) => {
+      const activeClient = clientFor(connection);
+      if (o.allow && !o.allow(did)) {
+        throw new OAuthFlowError('signin_not_allowed', 'the sign-in policy refuses this DID');
       }
-    } catch (error) {
-      stateStore.discardFlow(flow);
-      throw classify(error, 'authorize');
-    }
-    stateStore.forgetFlow(flow);
-    log.log('info', 'oauth_authorize', { did });
-    return { url, did, handle };
+      if (handle !== null) {
+        try {
+          const identity = await deps.identity.resolveDid(did, { fresh: true, resolvedFrom: handle });
+          assertLive(connection);
+          if (identity.handle !== handle) {
+            throw new OAuthFlowError('handle_unresolved', 'the DID document does not claim the handle');
+          }
+        } catch (error) {
+          if (connection.ended) throw new EndedOAuthFlowError();
+          if (error instanceof OAuthFlowError) throw error;
+          if (isIdentityError(error))
+            throw new OAuthFlowError('handle_unresolved', 'the DID document does not claim the handle', {
+              cause: error,
+            });
+          throw new OAuthFlowError('oauth_upstream', 'identity lookup failed', { cause: error });
+        }
+      }
+
+      // Capabilities first: an AS without PAR or S256 PKCE is refused before any state exists.
+      let metadata: Awaited<ReturnType<NodeOAuthClient['oauthResolver']['resolveFromIdentity']>>['metadata'];
+      try {
+        ({ metadata } = await activeClient.oauthResolver.resolveFromIdentity(did, { signal: o.signal }));
+        assertLive(connection);
+      } catch (error) {
+        if (connection.ended) throw new EndedOAuthFlowError();
+        throw classify(error, 'authorize');
+      }
+      if (!metadata.pushed_authorization_request_endpoint) {
+        throw new OAuthFlowError('oauth_upstream', 'the authorization server does not support PAR', {
+          reason: 'as_capabilities',
+        });
+      }
+      if (!(metadata.code_challenge_methods_supported ?? []).includes('S256')) {
+        throw new OAuthFlowError('oauth_upstream', 'the authorization server does not support S256 PKCE', {
+          reason: 'as_capabilities',
+        });
+      }
+
+      const flow = b64url(random.bytes(16));
+      const appState = encodeAppState({ v: 1, flow, binding: Buffer.from(o.bindingHash).toString('hex'), did, handle });
+      let url: URL;
+      try {
+        url = await activeClient.authorize(did, { state: appState, signal: o.signal });
+        assertLive(connection);
+      } catch (error) {
+        stateStore.discardFlow(flow);
+        if (connection.ended) throw new EndedOAuthFlowError();
+        throw classify(error, 'authorize');
+      }
+      stateStore.forgetFlow(flow);
+      log.log('info', 'oauth_authorize', { did });
+      return { url, did, handle };
+    });
   }
 
   async function callback(params: URLSearchParams, o: CallbackOptions): Promise<CallbackResult> {
@@ -653,147 +774,186 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         ? new OAuthFlowError('oauth_binding_mismatch', 'expired state', { reason: 'state_expired' })
         : new OAuthFlowError('oauth_binding_mismatch', 'unknown state', { reason: 'state_unknown' });
     }
-    if (o.bindingHash === null || !(o.bindingHash instanceof Uint8Array) || !sameBytes(seen.binding, o.bindingHash)) {
-      stateStore.del(stateKey); // consumed: the flow cannot be completed by anyone else either
-      throw new OAuthFlowError('oauth_binding_mismatch', 'the login-binding cookie does not match this sign-in', {
-        reason: 'cookie_mismatch',
-      });
-    }
     const expected = seen.app;
+    return withConnection(expected.did, async (connection) => {
+      const activeClient = clientFor(connection);
+      connection.callbacks++;
+      try {
+        if (
+          o.bindingHash === null ||
+          !(o.bindingHash instanceof Uint8Array) ||
+          !sameBytes(seen.binding, o.bindingHash)
+        ) {
+          stateStore.del(stateKey);
+          throw new OAuthFlowError('oauth_binding_mismatch', 'the login-binding cookie does not match this sign-in', {
+            reason: 'cookie_mismatch',
+          });
+        }
 
-    let result: Awaited<ReturnType<NodeOAuthClient['callback']>>;
-    const connection = sessionStore.current(expected.did);
-    enter(inCallback, expected.did);
-    try {
-      result = await oauthConnectionFlow.run(connection, () => client.callback(params));
-    } catch (error) {
-      if (connection.ended) {
-        throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
-      }
-      const upstreamError = params.get('error');
-      if (upstreamError !== null && error instanceof OAuthCallbackError && error.cause === undefined) {
-        throw new OAuthFlowError('oauth_denied', 'the authorization server refused the request', {
-          cause: error,
-          upstreamError,
-        });
-      }
-      if (error instanceof OAuthCallbackError && error.cause === undefined) {
-        // A malformed authorization response (no code, `iss` naming another issuer, JARM).
-        throw new OAuthFlowError('oauth_binding_mismatch', error.message, {
-          cause: error,
-          reason: error.message === 'Issuer mismatch' ? 'issuer_mismatch' : 'response_invalid',
-        });
-      }
-      throw classify(error, 'callback');
-    } finally {
-      leave(inCallback, expected.did);
-      settlePendingSignOut(expected.did);
-    }
-    const session = result.session;
-    const sub = session.did;
+        let result: Awaited<ReturnType<NodeOAuthClient['callback']>>;
+        try {
+          result = await activeClient.callback(params);
+          assertLive(connection);
+        } catch (error) {
+          if (connection.ended) {
+            throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
+          }
+          const upstreamError = params.get('error');
+          if (upstreamError !== null && error instanceof OAuthCallbackError && error.cause === undefined) {
+            throw new OAuthFlowError('oauth_denied', 'the authorization server refused the request', {
+              cause: error,
+              upstreamError,
+            });
+          }
+          if (error instanceof OAuthCallbackError && error.cause === undefined) {
+            throw new OAuthFlowError('oauth_binding_mismatch', error.message, {
+              cause: error,
+              reason: error.message === 'Issuer mismatch' ? 'issuer_mismatch' : 'response_invalid',
+            });
+          }
+          throw classify(error, 'callback');
+        }
+        const session = result.session;
+        const sub = session.did;
 
-    // Binding check (§5.5).
-    if (sub !== expected.did) {
-      log.log('warn', 'oauth_binding_mismatch', { did: sub, reason: 'subject' });
-      await revokeNewSession(sub);
-      throw new OAuthFlowError(
-        'oauth_binding_mismatch',
-        'the session is for another DID than the one sign-in started for',
-        {
-          reason: 'subject_mismatch',
-        },
-      );
-    }
-    let identity: ResolvedIdentity;
-    try {
-      identity = await deps.identity.resolveDid(sub, { fresh: true });
-    } catch (error) {
-      if (isIdentityError(error)) {
-        log.log('warn', 'oauth_binding_mismatch', { did: sub, reason: 'identity' });
-        await revokeNewSession(sub);
-        throw new OAuthFlowError('oauth_binding_mismatch', "the DID's identity is not acceptable", {
-          cause: error,
-          reason: 'identity_rejected',
-        });
+        if (sub !== expected.did) {
+          log.log('warn', 'oauth_binding_mismatch', { did: sub, reason: 'subject' });
+          await revokeNewSession(sub, connection);
+          assertLive(connection);
+          throw new OAuthFlowError(
+            'oauth_binding_mismatch',
+            'the session is for another DID than the one sign-in started for',
+            {
+              reason: 'subject_mismatch',
+            },
+          );
+        }
+        let identity: ResolvedIdentity;
+        try {
+          identity = await deps.identity.resolveDid(sub, { fresh: true });
+          assertLive(connection);
+        } catch (error) {
+          if (connection.ended) {
+            throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
+          }
+          if (isIdentityError(error)) {
+            log.log('warn', 'oauth_binding_mismatch', { did: sub, reason: 'identity' });
+            await revokeNewSession(sub, connection);
+            assertLive(connection);
+            throw new OAuthFlowError('oauth_binding_mismatch', "the DID's identity is not acceptable", {
+              cause: error,
+              reason: 'identity_rejected',
+            });
+          }
+          log.log('warn', 'oauth_binding_check_unavailable', { did: sub, error: errorClass(error) });
+          throw new OAuthFlowError('oauth_upstream', 'the identity could not be resolved; the new session is kept', {
+            cause: error,
+            reason: 'identity_unavailable',
+          });
+        }
+        let issuer: string;
+        try {
+          issuer = (await activeClient.oauthResolver.getResourceServerMetadata(identity.pds, { noCache: true })).issuer;
+          assertLive(connection);
+        } catch (error) {
+          if (connection.ended) {
+            throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
+          }
+          log.log('warn', 'oauth_binding_check_unavailable', { did: sub, error: errorClass(error) });
+          throw new OAuthFlowError('oauth_upstream', "the PDS's authorization server could not be resolved", {
+            cause: error,
+            reason: 'identity_unavailable',
+          });
+        }
+        if (issuer !== session.serverMetadata.issuer) {
+          log.log('warn', 'oauth_binding_mismatch', { did: sub, reason: 'issuer' });
+          await revokeNewSession(sub, connection);
+          assertLive(connection);
+          throw new OAuthFlowError('oauth_binding_mismatch', "the DID's PDS names another authorization server", {
+            reason: 'issuer_mismatch',
+          });
+        }
+        log.log('info', 'oauth_signed_in', { did: sub });
+        return {
+          did: sub,
+          handle: identity.handle,
+          startedFrom: expected.handle,
+          session: bindSession(session, connection),
+          connection,
+        };
+      } finally {
+        connection.callbacks--;
+        settlePendingSignOut(connection);
       }
-      log.log('warn', 'oauth_binding_check_unavailable', { did: sub, error: errorClass(error) });
-      throw new OAuthFlowError('oauth_upstream', 'the identity could not be resolved; the new session is kept', {
-        cause: error,
-        reason: 'identity_unavailable',
-      });
-    }
-    let issuer: string;
-    try {
-      issuer = (await client.oauthResolver.getResourceServerMetadata(identity.pds, { noCache: true })).issuer;
-    } catch (error) {
-      log.log('warn', 'oauth_binding_check_unavailable', { did: sub, error: errorClass(error) });
-      throw new OAuthFlowError('oauth_upstream', "the PDS's authorization server could not be resolved", {
-        cause: error,
-        reason: 'identity_unavailable',
-      });
-    }
-    if (issuer !== session.serverMetadata.issuer) {
-      log.log('warn', 'oauth_binding_mismatch', { did: sub, reason: 'issuer' });
-      await revokeNewSession(sub);
-      throw new OAuthFlowError('oauth_binding_mismatch', "the DID's PDS names another authorization server", {
-        reason: 'issuer_mismatch',
-      });
-    }
-    log.log('info', 'oauth_signed_in', { did: sub });
-    if (connection.ended)
-      throw new OAuthFlowError('oauth_binding_mismatch', 'ended authorization flow', { reason: 'state_unknown' });
-    return { did: sub, handle: identity.handle, startedFrom: expected.handle, session, connectionToken: connection };
-  }
-
-  /** A callback of `did` ended: apply the sign-out a revoke() deferred, unless a session exists now. */
-  function settlePendingSignOut(did: string): void {
-    if (inCallback.has(did) || !pendingSignOut.delete(did)) return;
-    if (sessionStore.has(did)) return;
-    markSignedOut(did);
-    log.log('info', 'oauth_revoked', { did, deferred: true });
-  }
-
-  async function revoke(did: string, o: RevokeOptions = {}): Promise<RevokeOutcome> {
-    return withDidLock(did, async () => {
-      // Checked synchronously right before the snapshot (keepalive: the DID may have come into use).
-      if (o.unless?.() === true) return 'skipped';
-      const outcome = await revokeCurrent(did);
-      if (outcome === 'superseded' || sessionStore.has(did)) return 'superseded';
-      if (inCallback.has(did)) {
-        // A sign-in of this DID is in flight: it decides (settlePendingSignOut).
-        pendingSignOut.add(did);
-        return 'revoked';
-      }
-      sessionStore.end(did);
-      markSignedOut(did);
-      log.log('info', 'oauth_revoked', { did });
-      return 'revoked';
     });
   }
 
+  /** A callback ended: apply only the sign-out deferred by this connection. */
+  function settlePendingSignOut(connection: Connection): void {
+    if (connection.ended || connection.callbacks > 0 || !connection.signOutPending) return;
+    connection.signOutPending = false;
+    if (sessionStore.has(connection.did)) return;
+    markSignedOut(connection.did);
+    log.log('info', 'oauth_revoked', { did: connection.did, deferred: true });
+  }
+
+  async function revoke(did: string, o: RevokeOptions = {}, connection?: Connection): Promise<RevokeOutcome> {
+    return withConnection(
+      did,
+      (active) =>
+        withDidLock(did, async () => {
+          if (o.unless?.() === true) return 'skipped';
+          const outcome = await revokeCurrent(did);
+          if (active.ended) return 'superseded';
+          if (outcome === 'superseded' || sessionStore.has(did)) return 'superseded';
+          if (active.callbacks > 0) {
+            active.signOutPending = true;
+            return 'revoked';
+          }
+          sessionStore.end(active);
+          markSignedOut(did);
+          log.log('info', 'oauth_revoked', { did });
+          return 'revoked';
+        }),
+      connection,
+    );
+  }
+
   return {
-    client,
     stateStore,
     sessionStore,
     authorize,
     callback,
-    restore: async (did, refresh = 'auto') => {
-      const connection = sessionStore.current(did);
-      const session = await oauthConnectionFlow.run(connection, () => client.restore(did, refresh));
-      if (!sessionStore.has(did)) throw new OAuthFlowError('oauth_upstream', 'the local connection was removed');
-      return session;
-    },
+    restore: (did, refresh = 'auto') =>
+      withConnection(did, async (connection) => {
+        const session = await clientFor(connection).restore(did, refresh);
+        assertLive(connection);
+        if (!sessionStore.has(did)) throw new OAuthFlowError('oauth_upstream', 'the local connection was removed');
+        return bindSession(session, connection);
+      }),
     revoke,
     disconnectLocal: (did) => sessionStore.disconnect(did),
     revokeDisconnected,
     scheduleDisconnectedRevoke,
+    probeRefresh: async (saved) => {
+      const dpopKey = await JoseKey.fromJWK(saved.dpopJwk);
+      const server = await client.serverFactory.fromIssuer(saved.tokenSet.iss, saved.authMethod, dpopKey);
+      await server.refresh(saved.tokenSet);
+    },
     drainPendingRevocations: async () => {
-      await Promise.all([...pendingRevocations]);
+      if (pendingRevocations.size === 0) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const drained = await Promise.race([
+        Promise.all([...pendingRevocations]).then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), DISCONNECT_REVOCATION_DRAIN_MS);
+        }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      if (!drained) log.log('warn', 'oauth_revocation_drain_timeout', { pending: pendingRevocations.size });
     },
     degraded: () => sessionStore.degraded(),
     flush: () => sessionStore.flush(),
     sweepExpiredStates: (nowMs) => stateStore.sweepExpired(nowMs),
-    currentConnection: (did) => sessionStore.current(did),
-    connectionLive: (token) => !token.ended,
   };
 }

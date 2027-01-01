@@ -5,9 +5,8 @@
 import type { Clock, Random } from '@atmusic/core/deps';
 import { OAUTH_LIVE_BUDGETS, OAUTH_LIVE_CAPTURE_TTL_MS } from '@atmusic/core/oauth-live-budget';
 import { followRkey, newTid } from '@atmusic/core/record-key';
-import type { OAuthSession } from '@atproto/oauth-client-node';
 import { type NodeSavedSession, OAuthResponseError } from '@atproto/oauth-client-node';
-import type { OAuthService } from '../bff/oauth-client';
+import type { BoundOAuthSession, OAuthService } from '../bff/oauth-client';
 
 const XRPC_REQUEST_TIMEOUT_MS = 30_000;
 const NSID = '[a-z][a-z0-9-]*(?:\\.[a-z][a-z0-9-]*)+';
@@ -17,7 +16,6 @@ const SAFE_SCOPE_TOKEN = new RegExp(
 
 type Capture = {
   saved: NodeSavedSession;
-  server: OAuthSession['server'];
   version: number;
   expiresAt: number;
 };
@@ -84,7 +82,7 @@ export function createOAuthLiveObserver(options: {
   }
 
   async function xrpc(
-    session: OAuthSession,
+    session: BoundOAuthSession,
     method: string,
     body?: RecordValue,
     signal?: AbortSignal,
@@ -110,7 +108,7 @@ export function createOAuthLiveObserver(options: {
   }
 
   async function readRecord(
-    session: OAuthSession,
+    session: BoundOAuthSession,
     did: string,
     intent: RecordIntent,
     signal?: AbortSignal,
@@ -149,7 +147,7 @@ export function createOAuthLiveObserver(options: {
   }
 
   async function deleteOwnedRecord(
-    session: OAuthSession,
+    session: BoundOAuthSession,
     did: string,
     intent: RecordIntent,
     signal?: AbortSignal,
@@ -174,7 +172,7 @@ export function createOAuthLiveObserver(options: {
   }
 
   async function restoreOriginalRecord(
-    session: OAuthSession,
+    session: BoundOAuthSession,
     did: string,
     intent: RecordIntent,
     signal?: AbortSignal,
@@ -464,7 +462,6 @@ export function createOAuthLiveObserver(options: {
 
         captures.set(did, {
           saved,
-          server: session.server,
           version: after.version,
           expiresAt: options.nowMs() + OAUTH_LIVE_CAPTURE_TTL_MS,
         });
@@ -521,7 +518,6 @@ export function createOAuthLiveObserver(options: {
           return { status: 'session_binding_mismatch_before_sign_out' };
         captures.set(did, {
           saved: after.session,
-          server: session.server,
           version: after.version,
           expiresAt: capture.expiresAt,
         });
@@ -574,7 +570,7 @@ export function createOAuthLiveObserver(options: {
         };
       }
       try {
-        await capture.server.refresh(capture.saved.tokenSet);
+        await service().probeRefresh(capture.saved);
         return {
           status: 'refresh_still_valid',
           localSessionAbsent: true,

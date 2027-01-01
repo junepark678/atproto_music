@@ -41,11 +41,12 @@
 
 import type { AccountCapability } from '@atmusic/core/api-types';
 import { ApiError } from '@atmusic/core/errors';
-import { requireSession, type SessionGuardCtx, withSessionCookie } from '../bff/guard';
+import { requireSession, type SessionGuardCtx, sessionErrorResponse, withSessionCookie } from '../bff/guard';
 import type { WebSession } from '../bff/sessions';
 import { loadOperation, operationDto } from '../outbox/operations';
 import { errorResponse, toErrorResponse } from './error';
 import { json } from './json';
+import { SessionEnded } from './session-write';
 import { CtxWiringError, need, type RequestCtx, type RouteDef } from './types';
 
 /** What the cookie guard needs of the session store (lookup without writing, then renew). */
@@ -142,6 +143,7 @@ export type CookieHandler = (
   ctx: RequestCtx,
   params: Record<string, string>,
   session: WebSession,
+  sessions: GuardSessions,
 ) => Promise<Response>;
 
 /** Wraps `handler` in the guard (see the header); `unsafe` adds CSRF to a safe method. */
@@ -161,10 +163,11 @@ export function cookieRoute(handler: CookieHandler, options: { unsafe?: boolean 
     if (!guard.ok) return guard.response;
     let response: Response;
     try {
-      response = await handler(req, ctx, params, guard.session);
+      response = await handler(req, ctx, params, guard.session, service.sessions);
     } catch (error) {
-      if (!(error instanceof ApiError)) throw error;
-      response = toErrorResponse(error, ctx.requestId);
+      if (error instanceof SessionEnded) response = sessionErrorResponse('unauthenticated', ctx.requestId);
+      else if (error instanceof ApiError) response = toErrorResponse(error, ctx.requestId);
+      else throw error;
     }
     return withSessionCookie(response, guard.session);
   };

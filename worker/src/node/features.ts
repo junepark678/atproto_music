@@ -650,11 +650,10 @@ export async function productionFeatures(options: ProductionFeatureOptions): Pro
       // The runner also checks this gate before selecting any pending operation.
       if (!config.app.publication || !signInAllowed(config, did)) return null;
       if (!service.sessionStore.has(did)) return null;
-      const connection = service.currentConnection(did);
       try {
         const session = await service.restore(did);
         const { scope } = await session.getTokenInfo();
-        return { ...sessionWriter(session, () => service.sessionStore.has(did), connection), scope };
+        return { ...sessionWriter(session, () => service.sessionStore.has(did)), scope };
       } catch (error) {
         if (error instanceof ReauthRequiredError || REAUTH_ERRORS.has(errorName(error))) return null;
         throw error;

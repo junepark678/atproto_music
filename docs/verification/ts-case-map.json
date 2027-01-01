@@ -1328,7 +1328,27 @@
     {
       "case": "M6.3.3/disconnect_effect",
       "target": "worker/test/node/http/auth.test.ts › disconnect_effect: deletes the grant and cancels pending work before revocation finishes; a reconnect survives the late revoke",
-      "note": "Node disconnect commits locally before its 204, removes pending OAuth state, fences in-flight refreshes and old writers, and drains bounded upstream revocation during graceful shutdown. The same file also asserts a pending authorization cannot sign in after disconnect, a late refresh leaves no grant or held session and is revoked upstream, and an old writer cannot dispatch after reconnect."
+      "also": [
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a refresh already in flight cannot restore the deleted grant",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: authorize keeps the connection captured before its fresh identity check",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late PAR response cannot recreate pending state after reconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: abandoned authorization flows leave no connection map entry",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late identity mismatch from an ended callback cannot revoke the replacement grant",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old callback cannot quiet the new connection session-loss journal",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: shutdown bounds the total background revocation drain to five seconds",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a pending authorization is removed and cannot sign in after disconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a callback from before disconnect is refused after reopening the same database",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old callback held at code exchange cannot replace a reconnected session and its grant is revoked",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a writer captured from the old grant cannot dispatch after reconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late DPoP invalid_token response cannot refresh the replacement grant",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old multi-request delete never dispatches its delete after reconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old held refresh cannot disturb a new grant publishing a scrobble",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an expired old writer held at refresh cannot write after disconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an upstream revocation failure still returns 204 after local deletion",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a held cookie body for $label is fenced after reconnect",
+        "scripts/test/restore.test.ts › disconnect_effect: restore clears pending OAuth states from both readable and accepted-loss copies"
+      ],
+      "note": "Disconnect, reconnect races, body-consuming cookie mutations, bounded shutdown revocation and pending-state restore behavior are exercised against the fake authorization server and local database."
     },
     {
       "case": "M6.3.3/suppression",

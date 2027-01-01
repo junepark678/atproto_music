@@ -129,6 +129,7 @@ import { json } from './json';
 import { BucketSet, type RateRule } from './limits';
 import { routes as oauthDocsRoutes } from './oauth-docs';
 import { invalidField, readJsonBody } from './params';
+import { SessionEnded, withLiveSession } from './session-write';
 import { CtxWiringError, need, type RequestCtx, type RouteDef } from './types';
 
 // ---------------------------------------------------------------------------
@@ -362,12 +363,12 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
 
   let did: string;
   let verifiedHandle: string | null;
-  let connectionToken: ReturnType<typeof auth.oauth.currentConnection>;
+  let connection: import('../bff/oauth-stores').Connection;
   try {
     const result = await auth.oauth.callback(params, { bindingHash: binding === null ? null : hashToken(binding) });
     did = result.did;
     verifiedHandle = result.handle;
-    connectionToken = result.connectionToken;
+    connection = result.connection;
   } catch (error) {
     if (!(error instanceof OAuthFlowError)) {
       log.log('error', 'oauth_callback_failed', { requestId: ctx.requestId, error: errorName(error) });
@@ -390,12 +391,12 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     // The sign-in policy on the session's subject: the new session is revoked and nothing is stored.
     if (!signInAllowed(auth.signIn, did)) {
       log.log('warn', 'oauth_callback_refused', { requestId: ctx.requestId, code: 'signin_not_allowed', did });
-      await auth.oauth.revoke(did);
+      await auth.oauth.revoke(did, {}, connection);
       return authErrorResponse('signin_not_allowed', ctx.requestId, clear);
     }
 
     const { db, clock } = deps;
-    if (!auth.oauth.connectionLive(connectionToken)) {
+    if (connection.ended) {
       return authErrorResponse('oauth_binding_mismatch', ctx.requestId, clear);
     }
     ensureAccount({ db, clock }, { did, verifiedHandle });
@@ -507,7 +508,19 @@ export async function postAuthLogout(req: Request, ctx: RequestCtx): Promise<Res
     return toErrorResponse(error, ctx.requestId);
   }
   const { db, clock, log } = need(ctx, 'deps');
-  const deleted = everywhere ? auth.sessions.logoutAll(session.did) : auth.sessions.logout(session.token) ? 1 : 0;
+  let deleted: number;
+  try {
+    deleted = withLiveSession(
+      auth.sessions,
+      req,
+      session,
+      () => (everywhere ? auth.sessions.logoutAll(session.did) : auth.sessions.logout(session.token) ? 1 : 0),
+      db,
+    );
+  } catch (error) {
+    if (error instanceof SessionEnded) return noContent([clearSessionCookie()]);
+    throw error;
+  }
   const outcome = await auth.oauth.revoke(session.did, {
     unless: () => oauthSessionStillNeeded(db, session.did, clock.nowMs()),
   });

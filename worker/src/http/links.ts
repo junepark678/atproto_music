@@ -74,7 +74,7 @@ import { bindPolicyFetch, createPolicyFetch } from '../node/policy-fetch';
 import { errorResponse, toErrorResponse } from './error';
 import { json } from './json';
 import { readJsonBody } from './params';
-import { SessionEnded, writeInLiveSession } from './session-write';
+import { SessionEnded, withLiveSession } from './session-write';
 import { CtxWiringError, need, type RequestCtx, type RouteDef } from './types';
 
 /** The JSON body cap of the link routes (the contract's x-maxBodyBytes). */
@@ -258,11 +258,16 @@ const lastfmCallback: Handler = async (req, ctx, service, session) => {
     });
     return errorResponse('upstream_error', 502, ctx.requestId);
   }
-  writeInLiveSession(service.db, service.sessions, req, session, () =>
-    saveLink(
-      { db: service.db, clock: ctx.clock, random: service.forwarding.random, box: service.box },
-      { did: session.did, service: 'lastfm', remoteUser: out.value.name, credential: out.value.key },
-    ),
+  withLiveSession(
+    service.sessions,
+    req,
+    session,
+    () =>
+      saveLink(
+        { db: service.db, clock: ctx.clock, random: service.forwarding.random, box: service.box },
+        { did: session.did, service: 'lastfm', remoteUser: out.value.name, credential: out.value.key },
+      ),
+    service.db,
   );
   return new Response(null, { status: 303, headers: { location: LINKS_SETTINGS_PATH, 'cache-control': 'no-store' } });
 };
@@ -280,11 +285,16 @@ const listenbrainzLink: Handler = async (req, ctx, service, session) => {
   if (!out.ok) return errorResponse('upstream_error', 502, ctx.requestId);
   if (!out.value.valid) throw fieldError('token', 'ListenBrainz does not accept this token.');
   const remoteUser = out.value.userName;
-  const saved = writeInLiveSession(service.db, service.sessions, req, session, () =>
-    saveLink(
-      { db: service.db, clock: ctx.clock, random: service.forwarding.random, box: service.box },
-      { did: session.did, service: 'listenbrainz', remoteUser, credential: token },
-    ),
+  const saved = withLiveSession(
+    service.sessions,
+    req,
+    session,
+    () =>
+      saveLink(
+        { db: service.db, clock: ctx.clock, random: service.forwarding.random, box: service.box },
+        { did: session.did, service: 'listenbrainz', remoteUser, credential: token },
+      ),
+    service.db,
   );
   return json(linkDto(saved.link, service.db), 201);
 };
@@ -304,14 +314,20 @@ const patchRoute: Handler = async (req, ctx, service, session, params) => {
     if (typeof value !== 'boolean') throw fieldError(key, 'Expected a boolean.');
     patch[key] = value;
   }
-  const row = patchLink({ db: service.db, clock: ctx.clock }, session.did, params.id as string, patch);
+  const row = withLiveSession(service.sessions, req, session, () =>
+    patchLink({ db: service.db, clock: ctx.clock }, session.did, params.id as string, patch),
+  );
   if (row === null) return errorResponse('not_found', 404, ctx.requestId);
   return json(linkDto(row, service.db));
 };
 
 const deleteRoute: Handler = async (_req, ctx, service, session, params) => {
   const id = params.id as string;
-  if (!deleteLink({ db: service.db, revocations: service.revocations }, session.did, id)) {
+  if (
+    !withLiveSession(service.sessions, _req, session, () =>
+      deleteLink({ db: service.db, revocations: service.revocations }, session.did, id),
+    )
+  ) {
     return errorResponse('not_found', 404, ctx.requestId);
   }
   service.forwarding.pacing.forgetListenbrainz(`link:${id}`);

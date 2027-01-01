@@ -112,6 +112,8 @@ The deploy timer installs each passing `master` tip: it builds outside the sandb
 
 `scripts/admin/restore.ts` is for a lost or corrupt database only, never for rollback: it stops `atmusic.socket` and `atmusic.service`, keeps every non-derived live row, and takes only the rebuildable index from the backup. See [backup.md](backup.md#restore-is-disaster-recovery-only).
 
+Restore clears `oauth_states` in the restored copy, so users restart any pending sign-in. During shutdown, the process waits at most 5 seconds for background OAuth revocations before it continues.
+
 ## Gentoo notes
 
 - Node uses the system SQLite (`dev-db/sqlite` 3.55.0) through `node:sqlite`. After `emerge -u` of `net-libs/nodejs` or `dev-db/sqlite`, restart the service (`systemctl --user restart atmusic`); a running process keeps the old libraries mapped.
