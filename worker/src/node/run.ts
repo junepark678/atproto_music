@@ -113,7 +113,7 @@ export const BUILD_GIT_SHA: string = typeof __ATMUSIC_GIT_SHA__ === 'string' ? _
 export type ExitCode = 0 | 1 | 75 | 78;
 export const EXIT_OK = 0;
 export const EXIT_FAILURE = 1;
-/** EX_TEMPFAIL: another instance holds the database (never restarted, §14.1). */
+/** EX_TEMPFAIL: another instance holds the database (restarted with backoff, §14.1). */
 export const EXIT_DATABASE_LOCKED = 75;
 /** EX_CONFIG: a configuration error (never restarted, §14.1). */
 export const EXIT_CONFIG = 78;
