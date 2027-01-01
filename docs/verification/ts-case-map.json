@@ -1586,14 +1586,6 @@
       "target": "web/tests/settings.spec.ts › disconnect_text: removing access says that public records remain, signs every tab out and leaves the record in the PDS",
       "also": [
         "web/test/routes/settings-access.test.tsx › removes access once however often it is confirmed, drops what the tab kept for the account, and says so once on the feed",
-        "web/test/routes/settings-access.test.tsx › moves the focus to the question, and back to the button on cancel, which sends nothing",
-        "web/test/routes/settings-access.test.tsx › treats a session the server no longer knows as signed out, without claiming that access was removed",
-        "web/test/routes/settings-access.test.tsx › asks once for the token of the session that replaced this one, and never removes the access of another account",
-        "web/test/routes/settings-access.test.tsx › clears this tab where there is no BroadcastChannel to tell it",
-        "web/test/routes/settings-access.test.tsx › is offered to an account that has to sign in again",
-        "web/test/routes/settings-access.test.tsx › stores no change that the server accepted just before access was removed",
-        "web/test/routes/settings-access.test.tsx › stays and claims nothing after %s, and can be retried",
-        "web/test/routes/settings-access.test.tsx › shows signed out and drops the account’s data when another tab removed access in %s",
         "web/test/routes/settings.test.tsx › disconnect confirmation explains the public opt-out and sends the confirmed choice",
         "worker/test/node/outbox/settings.test.ts › disable writes settings/self {indexing:disabled} then notifies; enable writes indexing:enabled at a newer revision"
       ]
