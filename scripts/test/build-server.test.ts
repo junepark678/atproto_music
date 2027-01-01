@@ -542,6 +542,45 @@ describe('build-server and main.mjs', () => {
     expect(existsSync(join(f.dir, 'run', 'atmusic', 'admin.sock'))).toBe(false);
   }, 60_000);
 
+  it('packaged_http serves the embedded root and JSON API errors from an empty working directory, and packaged_shutdown exits cleanly within five seconds on SIGTERM', async () => {
+    const f = await fixture();
+    const emptyCwd = mkdtempSync(join(tmpdir(), 'atmusic-empty-cwd-'));
+    dirs.push(emptyCwd);
+    const env = { ...f.env };
+    const p = startMain(env, ['--init'], emptyCwd, MAIN);
+    await waitFor(() => notes(f).includes('READY=1') || p.child.exitCode !== null, 30_000, 'packaged READY=1');
+    expect(p.child.exitCode, p.output()).toBeNull();
+    expect(notes(f), p.output()).toContain('READY=1');
+
+    const live = await get({ port: portOf(f) }, '/health/live');
+    expect([live.status, JSON.parse(live.body)]).toEqual([200, { status: 'live' }]);
+    const ready = await get({ port: portOf(f) }, '/health/ready');
+    expect([ready.status, JSON.parse(ready.body)]).toEqual([200, { status: 'ready' }]);
+    const root = await get({ port: portOf(f) }, '/');
+    expect(root.status).toBe(200);
+    expect(root.body).toContain('<!doctype html');
+    const missing = await get({ port: portOf(f) }, '/api/v1/no-such-route');
+    expect(missing.status).toBe(404);
+    expect(JSON.parse(missing.body)).toMatchObject({
+      error: { code: 'not_found', message: expect.any(String), requestId: expect.any(String) },
+    });
+
+    const sentAt = Date.now();
+    expect(p.child.kill('SIGTERM')).toBe(true);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const exit = await Promise.race([
+      p.exited,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('packaged process did not exit within five seconds')), 5_000);
+      }),
+    ]).finally(() => {
+      if (timeout !== undefined) clearTimeout(timeout);
+    });
+    expect(exit).toMatchObject({ code: 0, signal: null });
+    expect(exit.atMs - sentAt).toBeLessThan(5_000);
+    expect(notes(f)).toContain('STOPPING=1');
+  }, 60_000);
+
   it('--e2e builds worker/dist/node/e2e.mjs from a given entry and exits 2 when the entry is missing', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'atmusic-e2e-entry-'));
     dirs.push(dir);

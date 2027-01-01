@@ -559,6 +559,10 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
       tracker,
       notifier,
       drainMs,
+      unfinishedWriteOperations: () =>
+        openDb.one<{ count: number }>(
+          "SELECT count(*) AS count FROM operations WHERE state IN ('queued','running','blocked')",
+        )?.count ?? 0,
       timers,
       log,
       exit: (code) => {

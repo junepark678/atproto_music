@@ -276,7 +276,7 @@ describe('shutdown', () => {
     expect(events.indexOf('sqlite.closed')).toBeLessThan(events.indexOf('shutdown.completed'));
   });
 
-  it('a request still running when the injected drain window ends after SIGTERM is aborted, the database is closed and exit(0) is called; the production drain window is 25 s', async () => {
+  it('a request still running when the injected drain window ends after SIGTERM is aborted, reports unfinished durable write operations, closes the database and exits; reopening the same database preserves the queued hint and operation; the production drain window is 25 s', async () => {
     const slow = slowRoute();
     const s = await startServer(slow.route);
     cleanups.push(async () => slow.release.resolve());
@@ -342,7 +342,7 @@ describe('shutdown', () => {
     expect(databaseReleased(s.dbPath)).toBe(true);
     expect(s.jetstream.links[0]?.closes.map((c) => c.code)).toEqual([1000]);
     const expired = s.log.logs.find((l) => l.event === 'shutdown.drain_expired');
-    expect(expired).toMatchObject({ inFlight: 1, drainMs: DRAIN_MS });
+    expect(expired).toMatchObject({ inFlight: 1, unfinishedWriteOperations: 1, drainMs: DRAIN_MS });
     expect(s.log.logs.find((l) => l.event === 'shutdown.completed')?.drained).toBe(false);
 
     // The in-flight HTTP operation was aborted, but independently committed queued work survives close/reopen/recompose.
@@ -395,6 +395,7 @@ describe('shutdown', () => {
       server: bridge,
       tracker,
       notifier: { stopping: async () => {}, flush: async () => {} },
+      unfinishedWriteOperations: () => 0,
       timers: recording,
       log: captureLog().logger,
       exit: (code) => exits.push(code),
