@@ -45,8 +45,8 @@ function cleanupRoot(root: HTMLElement): void {
   }
 }
 afterEach(() => {
-  vi.unstubAllGlobals();
   for (const root of roots.keys()) cleanupRoot(root);
+  vi.unstubAllGlobals();
 });
 
 async function settleRouteImport(): Promise<void> {
