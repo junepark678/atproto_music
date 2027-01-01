@@ -33,6 +33,14 @@ it('queued and published-but-unverified follows are excluded from following feed
     expect(checkResponse('GET', '/api/v1/feed', res)).toBe('valid');
     return (res.body as { items: Array<{ uri: string; cid: string; did: string }> }).items;
   };
+  const publicList = async (ownerDid: string, direction: 'followers' | 'following') => {
+    const res = await w.send('GET', `/api/v1/users/${ownerDid}/${direction}`);
+    expect(res.status).toBe(200);
+    expect(checkResponse('GET', `/api/v1/users/{did}/${direction}`, res)).toBe('valid');
+    return (res.body as { items: Array<{ actor: string; subject: string }> }).items.map((item) =>
+      direction === 'followers' ? item.actor : item.subject,
+    );
+  };
   const global = await feed('global');
   expect(global.map((r) => r.uri)).toEqual([uri]);
   expect(await feed('following')).toEqual([]);
@@ -65,6 +73,8 @@ it('queued and published-but-unverified follows are excluded from following feed
   await w.until(() => w.count('follows', 'actor = ? AND subject = ?', alice.did, bob.did) === 1);
   expect(w.pds.calls.count({ nsid: 'com.atproto.sync.getRecord', status: 200 })).toBeGreaterThan(proofCalls);
   expect(await feed('following')).toEqual(global);
+  expect(await publicList(bob.did, 'followers')).toEqual([alice.did]);
+  expect(await publicList(alice.did, 'following')).toEqual([bob.did]);
   expect((await enqueue('PUT')).id).toBe(queued.id);
   expect(w.count('operations', "kind = 'follow.put'")).toBe(1);
 
@@ -101,4 +111,47 @@ it('queued and published-but-unverified follows are excluded from following feed
   await w.until(() => w.count('follows', 'actor = ? AND subject = ?', alice.did, bob.did) === 0);
   expect(await feed('following')).toEqual([]);
   expect(await feed('global')).toEqual(global);
+}, 60_000);
+
+it('PDS and Jetstream outages keep writes queued, health responsive and feed indexing stale', async () => {
+  const { w, alice } = await startWorld();
+  const owner = await w.signIn(alice);
+  w.jetstream.connections[0]?.close(1011, 'fixture outage');
+  w.db.run(
+    `UPDATE ingest_checkpoint SET connected=0, pending_gap=0, updated_at_ms=?, connected_at_ms=? WHERE stream='jetstream'`,
+    w.clock.nowMs() - 5 * 60_000 - 1,
+    w.clock.nowMs() - 60 * 60_000,
+  );
+  w.db.run(`UPDATE indexing_status SET last_indexed_at=? WHERE scope='global'`, '2026-01-15T11:54:59Z');
+  const pdsCallStart = w.pds.calls.entries.length;
+  w.pds.fail(
+    { did: alice.did },
+    { kind: 'status', status: 503, error: 'UpstreamUnavailable', message: 'offline' },
+    Number.POSITIVE_INFINITY,
+  );
+
+  w.advance(5 * 60_000 + 1);
+  const accepted = await w.send('POST', '/api/v1/scrobbles', {
+    as: owner,
+    body: { artist: 'Björk', track: 'Unison', listenedAt: '2026-01-15T11:58:00Z' },
+    headers: { 'idempotency-key': 'upstream-offline-write' },
+  });
+  expect(accepted.status).toBe(202);
+  const operation = (accepted.body as { operation: { id: string; state: string } }).operation;
+  expect(operation.state).toBe('queued');
+  expect(w.count('operations', 'id = ? AND state = ?', operation.id, 'queued')).toBe(1);
+  await w.pump({ core: false });
+  expect(w.count('operations', 'id = ? AND state = ?', operation.id, 'queued')).toBe(1);
+  expect(w.pds.calls.entries.slice(pdsCallStart).some((c) => c.status === 503)).toBe(true);
+
+  expect((await w.send('GET', '/health/live')).status).toBe(200);
+  expect((await w.send('GET', '/health/ready')).status).toBe(200);
+  const feed = await w.send('GET', '/api/v1/feed?scope=global');
+  expect(feed.status).toBe(200);
+  expect(checkResponse('GET', '/api/v1/feed', feed)).toBe('valid');
+  expect((feed.body as { indexing: { state: string; caughtUp: boolean } }).indexing).toMatchObject({
+    state: 'stale',
+    caughtUp: false,
+  });
+  expect((feed.body as { items: unknown[] }).items).toEqual([]);
 }, 60_000);

@@ -588,7 +588,7 @@
     },
     {
       "case": "M3.3.2/create_in_flight",
-      "target": "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it",
+      "target": "worker/test/node/outbox/delete.test.ts › a still-queued create cancelled at removal sends nothing to the PDS and deletes its listen key and unsent forward rows; a running create gets a delete chained after it",
       "note": "A12 predecessor ordering; the A13 owner overlay remains in the web client, and the current Node server also has a query-time local delete overlay."
     },
     {

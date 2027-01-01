@@ -293,6 +293,32 @@ it('delete uses swapRecord from record_state; InvalidSwap re-fetches and reconci
   );
 });
 
+it('deleting an already absent record succeeds repeatedly and never exposes a public row', async () => {
+  await withHarness(async (h) => {
+    h.seedUser(h.alice);
+    const rkey = '3kalreadyabsent01';
+    const uri = `at://${h.alice}/${SCROBBLE}/${rkey}`;
+    h.kit.pds.Alice.fail(
+      { nsid: DELETE },
+      { kind: 'status', status: 400, error: 'RecordNotFound', message: 'gone' },
+      Number.POSITIVE_INFINITY,
+    );
+    const first = enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
+    await h.runUntilIdle();
+    expect(h.op(first.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+    expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, rkey)).toBeNull();
+    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri)).toBeNull();
+
+    const second = enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
+    expect(second.id).not.toBe(first.id);
+    await h.runUntilIdle();
+    expect(h.op(second.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+    expect(h.writers.sent.filter((s) => s.nsid === DELETE)).toEqual([]);
+    expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, rkey)).toBeNull();
+    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri)).toBeNull();
+  });
+});
+
 it('cancelling an unsent delete intent invalidates the public statistics version', async () => {
   await withHarness(async (h) => {
     h.seedUser(h.alice);
@@ -348,6 +374,7 @@ it('a still-queued create cancelled at removal sends nothing to the PDS and dele
     const running = h.run();
     await paused.reached;
     expect(h.op(again.id)).toMatchObject({ state: 'running', attempts: 1 });
+    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', `at://${h.alice}/${SCROBBLE}/${again.rkey}`)).toBeNull();
     const chained = removeScrobbleCreate(h.m, { did: h.alice, operationId: again.id, origin: 'lastfm', kick });
     if (chained.status !== 'delete_chained') throw new Error(`unexpected ${chained.status}`);
     expect(chained.delete).toMatchObject({ kind: 'scrobble.delete', rkey: again.rkey, state: 'queued' });
@@ -356,6 +383,8 @@ it('a still-queued create cancelled at removal sends nothing to the PDS and dele
     expect(count(h.db, 'forward_outbox')).toBe(2);
     paused.release();
     await running;
+    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', `at://${h.alice}/${SCROBBLE}/${again.rkey}`)).toBeNull();
+    expect(h.op(chained.delete.id).state).toBe('queued');
     await h.runUntilIdle();
     const created = h.op(again.id);
     expect(created.state).toBe('succeeded');

@@ -279,6 +279,34 @@ describe('federation acceptance', () => {
     );
   });
 
+  it('bad signature records its retry reason and due time, then recovers before later rejection cases', async () => {
+    const a = await seedAcceptance('signature-retry-recovery');
+    const put = await inSocket(a, () =>
+      a.kit.externalPut('Alice', SCROBBLE, 'x02', scrobble('Recovery', '2026-01-15T11:59:40Z', 'Björk')),
+    );
+    const uri = uriOf(ALICE, 'x02');
+    const car = await a.kit.repos.Alice.getRecordCar(SCROBBLE, 'x02');
+    const invalid = await corruptSignature(car);
+    a.kit.pds.Alice.fail({ nsid: GET_RECORD }, { kind: 'respond', respond: () => carResponse(invalid) });
+    const failedBefore = await a.inDo((db) => counter(db, 'verify_failed', 'bad_signature'));
+    await a.alarmsUntil((db) => counter(db, 'verify_failed', 'bad_signature') === failedBefore + 1, { max: 10 });
+    const retry = await a.inDo((db) =>
+      db.one<{ attempts: number; due_at: number; last_error: string }>(
+        'SELECT attempts,due_at,last_error FROM hints WHERE uri = ?',
+        uri,
+      ),
+    );
+    expect(retry).toMatchObject({ attempts: 1, last_error: 'verify:bad_signature' });
+    expect(retry!.due_at - a.kit.clock.nowMs()).toBe(1_000);
+    expect(await a.inDo((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri))).toBeNull();
+
+    a.kit.pds.Alice.faults.clear();
+    await a.alarmsUntil((db) => db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri) !== null, { max: 10 });
+    expect(await a.inDo((db) => db.one('SELECT cid FROM scrobbles WHERE uri = ?', uri))).toEqual({
+      cid: put.ops[0]?.cid,
+    });
+  });
+
   it('a valid hint still applies after each rejected case', async () => {
     // TESTING.md "Rejection-matrix tables rule", ADR 0004 §10.4: each case
     // changes one invariant, leaves the projection and checkpoint tables

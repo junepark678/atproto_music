@@ -127,6 +127,39 @@ it('Retry-After 20 raises next delay to 20s', async () => {
   );
 });
 
+it('one create retries 500 at +1s, then 429 Retry-After 20 at +20s, then succeeds', async () => {
+  await withHarness(
+    async (h) => {
+      h.kit.pds.Alice.serverError(CREATE, 500, 1);
+      h.kit.pds.Alice.rateLimit(CREATE, 20, 1);
+      const op = await enqueueOne(h);
+
+      await h.run();
+      expect(h.kit.pds.Alice.calls.filter({ nsid: CREATE }).map((c) => c.status)).toEqual([500]);
+      expect(h.op(op.id)).toMatchObject({ state: 'queued', attempts: 1, last_error: 'upstream_unavailable' });
+      expect(h.op(op.id).due_at).toBe(h.kit.clock.nowMs() + 1_000);
+
+      h.kit.clock.advance(999);
+      expect((await h.run()).attempted).toBe(0);
+      expect(h.kit.pds.Alice.calls.filter({ nsid: CREATE }).map((c) => c.status)).toEqual([500]);
+      h.kit.clock.advance(1);
+      await h.run();
+      expect(h.kit.pds.Alice.calls.filter({ nsid: CREATE }).map((c) => c.status)).toEqual([500, 429]);
+      expect(h.op(op.id)).toMatchObject({ state: 'queued', attempts: 2, last_error: 'upstream_rate_limited' });
+      expect(h.op(op.id).due_at).toBe(h.kit.clock.nowMs() + 20_000);
+
+      h.kit.clock.advance(19_999);
+      expect((await h.run()).attempted).toBe(0);
+      h.kit.clock.advance(1);
+      await h.runUntilIdle();
+      expect(h.kit.pds.Alice.calls.filter({ nsid: CREATE }).map((c) => c.status)).toEqual([500, 429, 200]);
+      expect(h.op(op.id)).toMatchObject({ state: 'succeeded', attempts: 3, last_error: null });
+      expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, op.rkey!)).not.toBeNull();
+    },
+    { random: zeroJitter() },
+  );
+});
+
 it('nonrecoverable PDS error fails the operation after exactly one request', async () => {
   await withHarness(async (h) => {
     h.kit.pds.Alice.fail(
