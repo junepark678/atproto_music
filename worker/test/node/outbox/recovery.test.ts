@@ -10,7 +10,7 @@ import { expect, it } from 'vitest';
 import type { OperationRow } from '../../../src/app/rows';
 import type { HostTimers } from '../../../src/node/alarm';
 import { createServer } from '../../../src/node/http-bridge';
-import { createShutdown } from '../../../src/node/shutdown';
+import { createShutdown, trackRequests } from '../../../src/node/shutdown';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
 import { enqueueFollow } from '../../../src/outbox/follow-ops';
 import { acceptListens } from '../../../src/outbox/ingress';
@@ -206,12 +206,23 @@ async function drainTimeout(point: 'before_send' | 'after_commit'): Promise<void
     void h.run();
     await crash;
 
+    let enteredResolve: () => void = () => {};
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
     const bridge = createServer({
       publicOrigin: 'https://music.example.test',
       listen: { host: '127.0.0.1', port: 0 },
-      handler: async () => new Response('ok'),
+      handler: async () => {
+        enteredResolve();
+        await new Promise<void>(() => {});
+        return new Response('ok');
+      },
     });
     await bridge.start();
+    const tracker = trackRequests(bridge.server);
+    const inFlight = fetch(`http://127.0.0.1:${bridge.address?.port}/pause`);
+    await entered;
     const timerHandle = {};
     const timers: HostTimers = {
       setTimeout(callback) {
@@ -226,7 +237,7 @@ async function drainTimeout(point: 'before_send' | 'after_commit'): Promise<void
     const cleanupSteps: string[] = [];
     const shutdown = createShutdown({
       server: bridge,
-      tracker: { active: () => 1, idle: () => new Promise<void>(() => {}) },
+      tracker,
       notifier: { stopping: async () => {}, flush: async () => {} },
       drainMs: 30_000,
       unfinishedWriteOperations: () =>
@@ -251,6 +262,7 @@ async function drainTimeout(point: 'before_send' | 'after_commit'): Promise<void
     expect(bridge.server.listening).toBe(false);
     expect(exits).toEqual([0]);
     expect(cleanupSteps).toEqual(['timers', 'services']);
+    await expect(inFlight).rejects.toThrow();
 
     h.restart();
     await h.runUntilIdle();
