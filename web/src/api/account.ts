@@ -83,10 +83,10 @@ export const listCredentials = (did: Did) => get<Credentials>('/api/v1/account/c
 export const getAccount = (did: Did) => get<{ shareNowPlaying: boolean }>('/api/v1/account', did);
 export const setShareNowPlaying = (shareNowPlaying: boolean, expectedDid: Did) =>
   mutate<{ shareNowPlaying: boolean }>('/api/v1/account', 'PATCH', expectedDid, { shareNowPlaying });
-/** Removes this server's access to the account. False when the server no longer knew the session. */
-export async function removeServerAccess(expectedDid: Did): Promise<boolean> {
+/** Removes this server's access to the account. Resolves only once the server has confirmed it. */
+export async function removeServerAccess(expectedDid: Did): Promise<void> {
   try {
-    return await sessionClient().removeAccess(expectedDid, (ended) => {
+    await sessionClient().removeAccess(expectedDid, (ended) => {
       forgetAccount(ended.did);
       announceAccessRemoved(ended);
     });

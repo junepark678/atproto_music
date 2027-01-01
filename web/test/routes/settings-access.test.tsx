@@ -3,12 +3,13 @@
 
 import { render } from 'preact';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { createWriteIntent } from '../../src/api/writes';
 import { App } from '../../src/app';
 import { OutboxService } from '../../src/components/outbox-service';
 import { ServicesProvider } from '../../src/components/services';
-import { type Session, sessionClient } from '../../src/session/client';
-import { announceAccessRemoved } from '../../src/session/reauth-channel';
-import { createAppState, setScrobbleDraft, setSession } from '../../src/state/store';
+import { type Session, SessionClient, sessionClient } from '../../src/session/client';
+import { announceAccessRemoved, listenForSessionReady } from '../../src/session/reauth-channel';
+import { createAppState, type ScrobbleDraftValues, setScrobbleDraft, setSession } from '../../src/state/store';
 import { answerFor, watchReturns } from '../cookie-session';
 import { settle } from '../settle';
 import { DID, example, META, manualServices, SESSION } from './support';
@@ -23,8 +24,18 @@ const bob: Session = {
 };
 const OWN_ROWS = `atmusic:server-operations:${DID}`;
 const BOB_ROWS = `atmusic:server-operations:${bob.did}`;
-const INTENT = 'atmusic:write-intent:follow:somebody';
+const INTENT = `atmusic:write-intent:${DID}/follow:somebody`;
+const BOB_INTENT = `atmusic:write-intent:${bob.did}/follow:somebody`;
 const DRAFT = 'atmusic:scrobble-draft';
+const VALUES: ScrobbleDraftValues = {
+  artist: 'Draft Artist',
+  track: 'Draft Track',
+  album: '',
+  listenedAt: '2026-01-15T12:00:00',
+  timeZone: 'UTC',
+  durationSeconds: '',
+  recordingMbid: '',
+};
 const REMOVED = 'This server’s access to your account was removed, and you are signed out.';
 const refusal = (status: number, code: string, headers: Record<string, string> = {}) =>
   Response.json({ error: { code, message: 'refused', requestId: 'r1' } }, { status, headers });
@@ -62,14 +73,15 @@ async function open(session: Session = SESSION) {
     if (pathname === '/api/v1/account') return answerFor(sender.did, Response.json({ shareNowPlaying: true }));
     return answerFor(sender.did, refusal(404, 'not_found'));
   });
-  for (const did of [DID, bob.did])
+  for (const did of [DID, bob.did]) {
+    createWriteIntent(did, 'follow:somebody');
     sessionStorage.setItem(
       `atmusic:server-operations:${did}`,
       JSON.stringify([
         { id: 'op-1', did, kind: 'scrobble_create', uri: 'at://x', state: 'queued', seq: 1, dueAt: 1, attempts: 1 },
       ]),
     );
-  sessionStorage.setItem(INTENT, 'key-1');
+  }
   (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/settings');
   const client = sessionClient();
   client.unauthorized();
@@ -79,15 +91,7 @@ async function open(session: Session = SESSION) {
   );
   watchReturns();
   await client.refresh();
-  setScrobbleDraft(state, {
-    artist: 'Draft Artist',
-    track: 'Draft Track',
-    album: '',
-    listenedAt: '2026-01-15T12:00:00',
-    timeZone: 'UTC',
-    durationSeconds: '',
-    recordingMbid: '',
-  });
+  setScrobbleDraft(state, VALUES);
   const { services, tick } = manualServices();
   const root = document.createElement('div');
   document.body.append(root);
@@ -124,9 +128,20 @@ async function open(session: Session = SESSION) {
   };
 }
 
+const kept = (keys: string[]) => keys.filter((key) => sessionStorage.getItem(key) !== null);
 /** What this tab keeps for the account. */
-const stored = () => [OWN_ROWS, INTENT, DRAFT].filter((key) => sessionStorage.getItem(key) !== null);
 const ALL = [OWN_ROWS, INTENT, DRAFT];
+const stored = () => kept(ALL);
+const BOBS = [BOB_ROWS, BOB_INTENT];
+
+/** What the other tabs are told from now on. */
+function overheard(): unknown[] {
+  const messages: unknown[] = [];
+  const channel = new BroadcastChannel('atmusic-session');
+  channel.addEventListener('message', ({ data }) => messages.push(data));
+  onTestFinished(() => channel.close());
+  return messages;
+}
 
 it('removes access once however often it is confirmed, drops what the tab kept for the account, and says so once on the feed', async () => {
   const h = await open();
@@ -135,12 +150,15 @@ it('removes access once however often it is confirmed, drops what the tab kept f
   const copy = h.confirmation()!.textContent!;
   expect(copy).toContain('your sign-ins on every device');
   expect(copy).toContain('app passwords');
-  expect(copy).toContain('linked Last.fm and ListenBrainz accounts');
-  expect(copy).toContain('Scrobblers that use them stop working');
+  expect(copy).toContain('scrobblers that use them stop working');
+  expect(copy).toContain('this server’s connections to Last.fm and ListenBrainz, but not your accounts there');
+  expect(copy).toContain('import stays stored here and continues if you sign in again');
   expect(copy).toContain('not sent to your repository yet');
   expect(copy).toContain('remain in your repository as public records, and this site keeps showing them');
   expect(copy).toContain('provider may still list this app');
-  expect(copy).toContain('To hide them here as well, cancel, stop indexing and wait');
+  expect(copy).toContain('cancel and stop indexing first, then check that your public profile no longer shows them');
+  expect(copy).toContain('download it first. This only works while indexing is on');
+  expect(copy).not.toContain('did:');
   expect(h.confirmation()!.querySelector('a.export-link')?.getAttribute('href')).toContain(`/users/${DID}/export`);
 
   const answer = Promise.withResolvers<undefined>();
@@ -166,7 +184,7 @@ it('removes access once however often it is confirmed, drops what the tab kept f
   expect(h.root.querySelector('.session-identity')).toBeNull();
   expect(h.text()).not.toMatch(/alice|did:/);
   expect(stored()).toEqual([]);
-  expect(sessionStorage.getItem(BOB_ROWS)).not.toBeNull();
+  expect(kept(BOBS)).toEqual(BOBS);
   h.tick();
   await settle();
   expect(h.server.polls).toBe(polls);
@@ -200,6 +218,7 @@ it.each([
     'Too many requests. Try again in 29 seconds.',
   ],
   ['a 500', async () => refusal(500, 'internal'), 'Something went wrong.'],
+  ['a 200', async () => Response.json({}), 'Something went wrong.'],
   [
     'a lost connection',
     () => Promise.reject(new TypeError('offline')),
@@ -232,20 +251,46 @@ it.each([
   expect(stored()).toEqual([]);
 });
 
-it('treats a session the server no longer knows as signed out, without claiming that access was removed', async () => {
+it('treats a session the server no longer knows as ended and nothing more', async () => {
   const h = await open();
   await h.ask();
+  const messages = overheard();
   h.server.cookie = null;
   h.button('Remove access')!.click();
   await vi.waitFor(() => expect(h.root.querySelector('[data-state="access-unconfirmed"]')).not.toBeNull());
   await settle();
-  expect(h.root.querySelector('[data-state="access-unconfirmed"]')?.textContent).toContain('You are signed out');
+  expect(h.root.querySelector('[data-state="access-unconfirmed"]')?.textContent).toContain(
+    'it is not confirmed that this server’s access was removed',
+  );
   expect(location.pathname).toBe('/settings');
   expect(h.text()).not.toContain(REMOVED);
-  expect(h.text()).not.toContain('Your session has ended');
   expect(h.state.session.value).toBeNull();
-  expect(stored()).toEqual([]);
+  expect(h.state.reauthRequired.value).toBe(true);
+  expect(stored()).toEqual(ALL);
+  expect(h.state.scrobbleDraft.value?.values).toEqual(VALUES);
+  expect(messages).toEqual([]);
   expect(h.server.removals).toHaveLength(1);
+});
+
+it('leaves a newer session of the account alone when the removal is answered with a 401', async () => {
+  const renewed = { ...SESSION, csrfToken: 'renewed' };
+  const h = await open();
+  await h.ask();
+  const messages = overheard();
+  const answer = Promise.withResolvers<Response>();
+  h.server.removal = () => answer.promise;
+  h.button('Remove access')!.click();
+  await vi.waitFor(() => expect(h.server.removals).toHaveLength(1));
+  h.server.cookie = renewed;
+  await sessionClient().refresh();
+  answer.resolve(new Response(null, { status: 401 }));
+  await vi.waitFor(() => expect(h.button('Try again')).toBeDefined());
+  await settle();
+  expect(h.state.session.value).toEqual(renewed);
+  expect(h.text()).not.toContain(REMOVED);
+  expect(stored()).toEqual(ALL);
+  expect(h.state.scrobbleDraft.value?.values).toEqual(VALUES);
+  expect(messages).toEqual([]);
 });
 
 it('asks once for the token of the session that replaced this one, and never removes the access of another account', async () => {
@@ -308,7 +353,48 @@ it.each([
   expect(h.text()).not.toMatch(/alice/);
   expect(h.state.scrobbleDraft.value).toBeNull();
   expect(stored()).toEqual([]);
-  expect(sessionStorage.getItem(BOB_ROWS)).not.toBeNull();
+  expect(kept(BOBS)).toEqual(BOBS);
+});
+
+it('drops only the data of the account whose access another tab removed, while another account is signed in', async () => {
+  const h = await open(bob);
+  await vi.waitFor(() => expect(h.text()).toContain('Signed in as'));
+  announceAccessRemoved(SESSION);
+  await vi.waitFor(() => expect(kept([OWN_ROWS, INTENT])).toEqual([]));
+  await settle();
+  expect(h.text()).toContain('@bob.test');
+  expect(kept([...BOBS, DRAFT])).toEqual([...BOBS, DRAFT]);
+  expect(h.state.scrobbleDraft.value?.values).toEqual(VALUES);
+});
+
+it('drops the draft of an expired session when another tab removed access', async () => {
+  const h = await open();
+  h.server.cookie = null;
+  await sessionClient().refresh();
+  expect(h.state.reauthRequired.value).toBe(true);
+  expect(h.state.scrobbleDraft.value).not.toBeNull();
+  expect(stored()).toEqual(ALL);
+  announceAccessRemoved(SESSION);
+  await vi.waitFor(() => expect(stored()).toEqual([]));
+  expect(h.state.scrobbleDraft.value).toBeNull();
+});
+
+it('drops the stored draft of the account, and no other, in a tab that has known no session', async () => {
+  onTestFinished(() => sessionStorage.clear());
+  onTestFinished(listenForSessionReady(new SessionClient({ fetch: async () => new Response(null, { status: 401 }) })));
+  const draftOf = (session: Session) => {
+    const state = createAppState();
+    setSession(state, session);
+    setScrobbleDraft(state, VALUES);
+  };
+  draftOf(SESSION);
+  announceAccessRemoved(SESSION);
+  await vi.waitFor(() => expect(sessionStorage.getItem(DRAFT)).toBeNull());
+  draftOf(bob);
+  createWriteIntent(DID, 'follow:somebody');
+  announceAccessRemoved(SESSION);
+  await vi.waitFor(() => expect(sessionStorage.getItem(INTENT)).toBeNull());
+  expect(sessionStorage.getItem(DRAFT)).not.toBeNull();
 });
 
 it('stores no change that the server accepted just before access was removed', async () => {

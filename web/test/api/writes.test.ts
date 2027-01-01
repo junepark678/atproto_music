@@ -41,7 +41,7 @@ describe('server writes', () => {
       );
     });
     await signIn(session);
-    const intent = createWriteIntent('same-scrobble-intent');
+    const intent = createWriteIntent(session.did, 'same-scrobble-intent');
     const body = { artist: 'Artist', track: 'Track', listenedAt: '2026-01-15T12:00:00Z' };
     await expect(writes.scrobble(body, intent, session.did)).rejects.toMatchObject({
       status: 429,

@@ -1,6 +1,6 @@
 import { type Did, type Handle, SESSION_DID_HEADER } from '@atmusic/core/api-types';
 import { computed, type ReadonlySignal, signal } from '@preact/signals';
-import { type RefusedError, refused } from '../api/refused';
+import { refused } from '../api/refused';
 import { type Deferred, deferred } from '../deferred';
 
 export interface Session {
@@ -258,24 +258,25 @@ export class SessionClient {
 
   /**
    * Removes this server's access to `did`, and with it every session of that
-   * account. False when the server no longer knew this session, which then only
-   * ends here. `onEnded` is as for `logout`.
+   * account. Any answer but 204 confirms nothing and is thrown, also a 401,
+   * which only ends the session that sent the request. `onEnded` is as for
+   * `logout`.
    */
-  async removeAccess(did: Did, onEnded: (ended: Session) => void = () => undefined): Promise<boolean> {
-    const send = () => this.mutate(CONNECTION, { method: 'DELETE' }, did);
+  async removeAccess(did: Did, onEnded: (ended: Session) => void = () => undefined): Promise<void> {
+    const send = async () => {
+      const response = await this.mutate(CONNECTION, { method: 'DELETE' }, did);
+      return response.status === 204 ? null : refused('Access removal failed', response);
+    };
     let ending = this.#current;
-    let response = await send();
-    let refusal = await refusalOf(response);
+    let refusal = await send();
     if (refusal?.code === 'csrf_failed') {
       // Another session of the same account has replaced this one, so its token is asked for once.
       await this.refresh().catch(() => undefined);
       ending = this.#current;
-      response = await send();
-      refusal = await refusalOf(response);
+      refusal = await send();
     }
     if (refusal !== null) throw refusal;
     if (ending !== null) await this.#ended(ending, onEnded);
-    return response.ok;
   }
 
   async #ended(ending: Session, onEnded: (ended: Session) => void): Promise<void> {
@@ -299,11 +300,6 @@ export class SessionClient {
     for (const listener of this.#listeners) listener(session, reauth, kind);
     this.#trust.value = 'open';
   }
-}
-
-/** Null for an answer after which the session is over: it was ended, or the server no longer knew it. */
-async function refusalOf(response: Response): Promise<RefusedError | null> {
-  return response.ok || response.status === 401 ? null : refused('Access removal failed', response);
 }
 
 function sameSession(a: Session | null, b: Session | null): boolean {

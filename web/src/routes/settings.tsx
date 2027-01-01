@@ -9,9 +9,10 @@
 //   server; turning it back on writes `indexing: "enabled"`. The confirmation
 //   offers the export first and says plainly that the PDS records and the
 //   opt-out record stay public. Nothing here claims an erasure.
-// - Remove this server's access (#106): once confirmed, the server deletes its
-//   private data for the account and every session of it. It hides nothing and
-//   touches no record. The page is left for the feed, which says so once.
+// - Remove this server's access (#106): once confirmed, the server deletes the
+//   account's sessions, credentials and links, and cancels what it never sent.
+//   Import jobs stay. It hides nothing and touches no record. The page is left
+//   for the feed, which says so once.
 
 import type { Did, RecordStatus } from '@atmusic/core/api-types';
 import { collectionsFor } from '@atmusic/core/namespace';
@@ -49,7 +50,7 @@ export default function Settings() {
         <p role="status" data-state={ended}>
           {ended === 'signed-out'
             ? 'You have signed out. This browser no longer holds your server session.'
-            : 'You are signed out: your session had already ended. If you have removed this server’s access before, nothing is left to do. If not, sign in again and remove it.'}
+            : 'Your session has ended, and it is not confirmed that this server’s access was removed. If you have not removed it before, sign in again and do so.'}
         </p>
       ) : null}
       {session === null ? (
@@ -342,7 +343,7 @@ export function IndexingSection({ outbox }: { outbox: OutboxService }) {
       {current === 'connected' && confirming ? (
         <fieldset class="confirm" data-confirm="stop-indexing">
           <legend>Stop indexing your account?</legend>
-          <p>You may want to download your data first:</p>
+          <p>If you want a copy of your data, download it first. This only works while indexing is on:</p>
           <ExportLink href={state.api.exportUrl(outbox.did)} />
           <p>
             This publishes an opt-out record (<code>settings/self</code> with <code>indexing: "disabled"</code>) in your
@@ -400,17 +401,15 @@ function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void
     setSending(true);
     setFailure(null);
     try {
-      const removed = await removeServerAccess(did);
+      await removeServerAccess(did);
       // As for a sign-out: another session may have taken over, with an outbox of its own.
       if (state.session.value !== null) return;
       await services.closeOutbox();
-      if (removed) {
-        state.notice.value = {
-          path: '/feed',
-          text: 'This server’s access to your account was removed, and you are signed out. Your public records were not deleted.',
-        };
-        route('/feed');
-      } else onUnconfirmed();
+      state.notice.value = {
+        path: '/feed',
+        text: 'This server’s access to your account was removed, and you are signed out. Your public records were not deleted.',
+      };
+      route('/feed');
     } catch (error) {
       if (state.session.value === null) onUnconfirmed();
       else setFailure({ error });
@@ -428,25 +427,23 @@ function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void
           <legend ref={headingRef} tabIndex={-1}>
             Remove this server’s access to your account?
           </legend>
-          <p>You may want to download your data first:</p>
+          <p>If you want a copy of your data, download it first. This only works while indexing is on:</p>
           <ExportLink href={state.api.exportUrl(did)} />
           <p>
-            This deletes what the server needs to act for you: your sign-ins on every device, its permission to write to
-            your repository, your app passwords, scrobbling tokens and API keys, and your linked Last.fm and
-            ListenBrainz accounts. Scrobblers that use them stop working.
+            This deletes your sign-ins on every device, this server’s permission to write to your repository, and your
+            app passwords, scrobbling tokens and API keys, so scrobblers that use them stop working. It also deletes
+            this server’s connections to Last.fm and ListenBrainz, but not your accounts there.
           </p>
           <p>
-            Changes that this server has not sent to your repository yet, such as a queued scrobble, are dropped. An
-            unfinished import writes nothing more unless you sign in again.
+            Changes not sent to your repository yet, such as a queued scrobble, are dropped. The rest of an unfinished
+            import stays stored here and continues if you sign in again.
           </p>
           <p>
             Your scrobbles, follows and loves remain in your repository as public records, and this site keeps showing
-            them unless you have stopped indexing. To hide them here as well, cancel, stop indexing and wait until this
-            page says that indexing is turned off. Do that first, because removing access signs you out.
+            them unless you have stopped indexing. To hide them here as well, cancel and stop indexing first, then check
+            that <a href={`/u/${did}`}>your public profile</a> no longer shows them: removing access signs you out.
           </p>
-          <p>
-            Your account provider may still list this app afterwards. If that matters to you, remove it there as well.
-          </p>
+          <p>Your account provider may still list this app afterwards; you can remove it there.</p>
           {failure !== null ? (
             <ErrorState title="It is not confirmed that access was removed." error={failure.error} />
           ) : null}
@@ -469,8 +466,9 @@ function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void
       ) : (
         <>
           <p>
-            Signing in let this server write to your repository. You can take that back and delete the private data it
-            keeps for you. Your public records are not deleted.
+            Signing in let this server write to your repository. You can take that back, which also deletes the
+            sign-ins, passwords, tokens and keys it holds for you and its connections to Last.fm and ListenBrainz. Your
+            public records are not deleted.
           </p>
           <button ref={openRef} type="button" onClick={() => setConfirming(true)}>
             Remove this server’s access…

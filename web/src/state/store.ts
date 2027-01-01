@@ -5,7 +5,7 @@
 // the current PDS session and its verified handle, and the server's meta.
 // Screen-local state stays in the screens; outbox state lives in IndexedDB.
 
-import type { Handle, Meta } from '@atmusic/core/api-types';
+import type { Did, Handle, Meta } from '@atmusic/core/api-types';
 import { computed, type ReadonlySignal, type Signal, signal } from '@preact/signals';
 import { createContext } from 'preact';
 import { useContext } from 'preact/hooks';
@@ -117,6 +117,11 @@ function writeStoredDraft(draft: ScrobbleDraft | null): void {
   } catch {
     // Draft persistence is best-effort; the in-memory form remains usable.
   }
+}
+
+/** Deletes the stored draft if it is this account's. A tab that knows no session has not loaded it. */
+export function forgetStoredDraft(did: Did): void {
+  if (readStoredDraft()?.did === did) writeStoredDraft(null);
 }
 
 export function createAppState(options: { api?: ApiClient } = {}): AppState {

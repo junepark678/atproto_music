@@ -71,8 +71,10 @@ export interface WriteIntent {
   readonly key: string;
 }
 const storageKey = 'atmusic:write-intent:';
-export function createWriteIntent(id: string = crypto.randomUUID()): WriteIntent {
-  const slot = `${storageKey}${id}`;
+/** No DID contains a slash, so no account's prefix is the start of another's. */
+const accountKey = (did: Did) => `${storageKey}${did}/`;
+export function createWriteIntent(did: Did, id: string = crypto.randomUUID()): WriteIntent {
+  const slot = `${accountKey(did)}${id}`;
   const key = sessionStorage.getItem(slot) ?? crypto.randomUUID();
   sessionStorage.setItem(slot, key);
   return { key };
@@ -83,7 +85,7 @@ async function send(
   method: 'POST' | 'PUT' | 'DELETE',
   expectedDid: Did,
   body?: unknown,
-  intent = createWriteIntent(),
+  intent = createWriteIntent(expectedDid),
 ): Promise<Accepted> {
   const headers: Record<string, string> = { 'content-type': 'application/json', 'Idempotency-Key': intent.key };
   const response = await sessionClient().mutate(
@@ -114,9 +116,10 @@ function removeIntent(intent: WriteIntent): void {
 }
 
 /** A key that outlived its action would repeat the answer that action got. */
-export function forgetWriteIntents(): void {
+export function forgetWriteIntents(did: Did): void {
+  const prefix = accountKey(did);
   try {
-    for (const slot of Object.keys(sessionStorage)) if (slot.startsWith(storageKey)) sessionStorage.removeItem(slot);
+    for (const slot of Object.keys(sessionStorage)) if (slot.startsWith(prefix)) sessionStorage.removeItem(slot);
   } catch {
     /* sessionStorage may be unavailable */
   }
@@ -131,7 +134,7 @@ export const writes = {
       'DELETE',
       expectedDid,
       undefined,
-      intent ?? createWriteIntent(`delete:${encodeURIComponent(id)}`),
+      intent ?? createWriteIntent(expectedDid, `delete:${encodeURIComponent(id)}`),
     ),
   follow: (did: string, intent: WriteIntent | undefined, expectedDid: Did) =>
     send(
@@ -139,7 +142,7 @@ export const writes = {
       'PUT',
       expectedDid,
       undefined,
-      intent ?? createWriteIntent(`follow:${did}`),
+      intent ?? createWriteIntent(expectedDid, `follow:${did}`),
     ),
   unfollow: (did: string, intent: WriteIntent | undefined, expectedDid: Did) =>
     send(
@@ -147,7 +150,7 @@ export const writes = {
       'DELETE',
       expectedDid,
       undefined,
-      intent ?? createWriteIntent(`unfollow:${did}`),
+      intent ?? createWriteIntent(expectedDid, `unfollow:${did}`),
     ),
   indexing: (indexing: 'enabled' | 'disabled', intent: WriteIntent | undefined, expectedDid: Did) =>
     send(
@@ -155,7 +158,7 @@ export const writes = {
       'PUT',
       expectedDid,
       { indexing },
-      intent ?? createWriteIntent(`indexing:${indexing}`),
+      intent ?? createWriteIntent(expectedDid, `indexing:${indexing}`),
     ),
 };
 

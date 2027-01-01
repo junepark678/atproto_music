@@ -164,6 +164,7 @@ describe('web/test/routes/settings.test.tsx', () => {
     const copy = root.querySelector('[data-confirm="stop-indexing"]')!.textContent ?? '';
     expect(copy).toContain('remain in your PDS as public records');
     expect(copy).toContain('opt-out record is public too');
+    expect(copy).toContain('download it first. This only works while indexing is on');
     expect(copy).not.toMatch(/erase|delete your public records/i);
     [...root.querySelectorAll('button')].find((button) => button.textContent === 'Stop indexing')!.click();
     await vi.waitFor(() => expect(disconnect).toHaveBeenCalledOnce());

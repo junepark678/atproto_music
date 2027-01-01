@@ -92,7 +92,7 @@ export class OutboxService {
     input: Record<string, unknown>,
   ): Promise<{ ok: true; op: OutboxOperation } | { ok: false; reason: { field: string; message: string } }> {
     const body = JSON.stringify(input);
-    if (this.#pendingScrobble?.body !== body) this.#pendingScrobble = { body, intent: createWriteIntent() };
+    if (this.#pendingScrobble?.body !== body) this.#pendingScrobble = { body, intent: createWriteIntent(this.did) };
     const intent = this.#pendingScrobble.intent;
     const accepted = await writes.scrobble(input, intent, this.did);
     this.#pendingScrobble = null;
