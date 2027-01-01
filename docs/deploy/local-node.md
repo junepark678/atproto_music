@@ -76,8 +76,9 @@ mv -Tf "$rollback_dir/current" "$HOME/.local/lib/atmusic/current"
 rmdir "$rollback_dir"
 systemctl --user restart atmusic
 curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
-systemctl --user start atmusic-deploy.timer
 ```
+
+Leave the timer stopped until `master` has the fix, then run `systemctl --user start atmusic-deploy.timer`. Started earlier, it installs the same bad commit again within five minutes.
 
 ADR 0005 §14.3 defines rollback as a link switch and restart. Never restore a backup to roll back code.
 

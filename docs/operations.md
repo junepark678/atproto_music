@@ -101,7 +101,7 @@ On **compromise**, remove the key at once (steps 5 only): every session bound to
 
 ## Upgrades and rollback
 
-Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. Every green commit on `master` is deployed by `atmusic-deploy.timer`. To roll back, stop the timer, point `~/.local/lib/atmusic/current` back to the retained release, restart `atmusic` and check `/health/ready`. Never restore a backup to roll back code. See [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback).
+Build outside the service with `scripts/install-local.sh` (`npm ci --ignore-scripts`, never inside the sandboxed unit), optionally `atmusic-admin backup`, then `systemctl --user restart atmusic` and check `/health/ready`. A pending migration runs at startup after a pre-migration backup. Every green commit on `master` is deployed by `atmusic-deploy.timer`. To roll back, stop the timer, point `~/.local/lib/atmusic/current` back to the retained release, restart `atmusic`, check `/health/ready`, and start the timer again only when `master` has the fix. Never restore a backup to roll back code. See [deploy/local-node.md](deploy/local-node.md#upgrades-and-rollback).
 
 ## Restore is disaster recovery
 

@@ -37,25 +37,26 @@ Deployment details and the manual fresh-install and upgrade commands are in
 ## Dependency audit findings
 
 The Node candidate workflow runs `npm audit --omit=dev`. A finding blocks that
-candidate gate. Review the advisory, affected production dependency path, reachable code and exploit
-conditions; update the dependency when a fix is available. If no fix is
-available, record the reasoned disposition and affected release evidence for
-review. Do not suppress a finding or treat a local build as a passing audit.
+candidate gate. Update the dependency when a fix exists. If none does, record
+in an issue which production code reaches the affected path, why it is or is
+not exploitable, and when to check again. Never silence the audit to pass.
 
 ## Rollback
 
-Stop `atmusic-deploy.timer` before manual maintenance. Switch `current` back
-to the retained release through a private temporary directory, then restart
-and check `/health/ready`:
+Stop the deploy timer first, or it installs the same bad commit again within
+five minutes. Then point `current` at a retained release and restart:
 
 ```sh
+systemctl --user stop atmusic-deploy.timer
 rollback_dir="$(mktemp -d "$HOME/.local/lib/atmusic/.rollback.XXXXXXXX")"
 ln -s 'releases/<old commit>' "$rollback_dir/current"
 mv -Tf "$rollback_dir/current" "$HOME/.local/lib/atmusic/current"
 rmdir "$rollback_dir"
 systemctl --user restart atmusic
+curl -sS -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
 ```
 
-ADR 0005 §14.3 defines rollback as a release-link switch followed by a
-restart. Never restore a backup to roll back code; database restore is for
-disaster recovery.
+Start the timer again once `master` has the fix. Older releases run on the
+newer database because migrations only add to it (ADR 0005 §14.3). Never
+restore a backup to roll back code: it brings back revoked credentials and
+loses accepted scrobbles.
