@@ -179,6 +179,8 @@ export interface RunOptions {
   signals?: SignalSource;
   /** Default createServer (node/http-bridge.ts). */
   serverFactory?: (options: BridgeOptions) => BridgeServer;
+  /** Test-only migration seam; production main.ts always uses migrate. */
+  runMigration?: typeof migrate;
   onReady?: (server: RunningServer) => void;
 }
 
@@ -406,7 +408,7 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
           });
         }
       }
-      const result = migrate(db);
+      const result = (opts.runMigration ?? migrate)(db);
       log.log('info', 'run.migrated', { from: schema.version, status: result.status, version: result.version });
       if (preMigration !== null) backups.record(preMigration);
     } catch (error) {

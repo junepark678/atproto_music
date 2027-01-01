@@ -27,8 +27,10 @@ import * as http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import * as sqlite from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { SCHEMA_VERSION } from '../../worker/src/do/schema';
 import { E2E_BUNDLE, gitSha, MAIN_BUNDLE, MAIN_METAFILE, main, NO_COMMIT_SHA, removeE2e } from '../build-server.ts';
 import { packageCandidate } from '../package-node-release';
 
@@ -528,6 +530,9 @@ describe('build-server and main.mjs', () => {
     expect(notes(f), p.output()).toContain('READY=1');
     const ready = await get({ port: portOf(f) }, '/health/ready');
     expect([ready.status, JSON.parse(ready.body)]).toEqual([200, { status: 'ready' }]);
+    const meta = await get({ port: portOf(f) }, '/api/v1/meta');
+    expect(meta.status).toBe(200);
+    expect(JSON.parse(meta.body)).toMatchObject({ name: 'atproto_music', version: expect.any(String) });
     expect(statSync(f.dbPath).mode & 0o777).toBe(0o600);
     expect(statSync(join(f.dir, 'run', 'atmusic', 'admin.sock')).isSocket()).toBe(true);
 
@@ -540,6 +545,14 @@ describe('build-server and main.mjs', () => {
     expect(p.output()).toContain('"event":"shutdown.completed"');
     // The admin socket is removed on the way out.
     expect(existsSync(join(f.dir, 'run', 'atmusic', 'admin.sock'))).toBe(false);
+    const db = new sqlite.DatabaseSync(f.dbPath, { readOnly: true });
+    try {
+      expect(db.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+    } finally {
+      db.close();
+    }
   }, 60_000);
 
   it('--e2e builds worker/dist/node/e2e.mjs from a given entry and exits 2 when the entry is missing', async () => {
