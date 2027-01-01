@@ -172,8 +172,11 @@ export interface ReadinessReport {
 export interface ComposedApp {
   /** The bridge handler (node/http-bridge.ts). */
   readonly handler: BridgeHandler;
-  /** Fairness key for unauthenticated bridge writes; authenticated sessions bypass the per-client cap. */
-  readonly anonymousWriteKey: (request: Request, peer: string | undefined) => string | null;
+  /**
+   * Whom a pending write counts against: the signed-in account on /api/v1/, else
+   * the client IP. The protocol routes accept no cookie, so none counts there.
+   */
+  readonly writeClient: (request: Request, peer: string | undefined) => string;
   readonly core: IndexCore;
   readonly app: AppServices;
   readonly routes: RouteTable;
@@ -462,10 +465,12 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
       peer: info.peer ?? UNKNOWN_PEER,
     });
     const lookupSession = features.find((feature) => feature.lookupSession)?.lookupSession;
-    const anonymousWriteKey = (request: Request, peer: string | undefined): string | null =>
-      lookupSession?.(request.headers.get('cookie'))
-        ? null
-        : rateKeyOf(resolveClientIp(clientIpPolicy, peer, request.headers));
+    const writeClient = (request: Request, peer: string | undefined): string => {
+      const session = new URL(request.url).pathname.startsWith('/api/v1/')
+        ? lookupSession?.(request.headers.get('cookie'))
+        : null;
+      return session?.did ?? rateKeyOf(resolveClientIp(clientIpPolicy, peer, request.headers));
+    };
     const dispatcher = createDispatcher({
       routes,
       assets,
@@ -487,7 +492,7 @@ export async function compose(config: NodeConfig, secrets: Secrets, options: Com
 
     return {
       handler: (request, info) => dispatcher(request, info),
-      anonymousWriteKey,
+      writeClient,
       core: index,
       app,
       routes,

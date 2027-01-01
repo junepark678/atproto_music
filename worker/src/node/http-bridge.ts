@@ -83,7 +83,7 @@ export const DEFAULT_LISTEN = '127.2.0.1:8888';
 /** The first inherited socket of systemd socket activation (sd_listen_fds). */
 export const SD_LISTEN_FDS_START = 3;
 export const MAX_PENDING_WRITES = 1_024;
-export const MAX_PENDING_ANONYMOUS_WRITES_PER_CLIENT = 128;
+export const MAX_PENDING_WRITES_PER_CLIENT = 128;
 
 /** Body caps of ADR 0005 §3.6, in bytes. */
 export const BODY_CAPS = {
@@ -325,8 +325,8 @@ export interface BridgeOptions {
   caps?: (pathname: string, method: string) => BodyPolicy;
   /** Request ids of the bridge's own error answers; cryptoRandom in production. */
   random?: Random;
-  /** Returns a client key for unauthenticated writes, or null for an authenticated write. */
-  anonymousWriteKey?: (request: Request, peer: string | undefined) => string | null;
+  /** Whom a pending write counts against (MAX_PENDING_WRITES_PER_CLIENT); without it only the total is limited. */
+  writeClient?: (request: Request, peer: string | undefined) => string;
 }
 
 export interface BridgeServer {
@@ -341,23 +341,23 @@ export interface BridgeServer {
 
 class WriteAdmission {
   #pending = 0;
-  #anonymousByClient = new Map<string, number>();
+  #byClient = new Map<string, number>();
 
-  acquire(anonymousClient: string | null): (() => void) | null {
+  acquire(client: string | null): (() => void) | null {
     if (this.#pending >= MAX_PENDING_WRITES) return null;
-    const anonymousPending = anonymousClient === null ? 0 : (this.#anonymousByClient.get(anonymousClient) ?? 0);
-    if (anonymousPending >= MAX_PENDING_ANONYMOUS_WRITES_PER_CLIENT) return null;
+    const clientPending = client === null ? 0 : (this.#byClient.get(client) ?? 0);
+    if (clientPending >= MAX_PENDING_WRITES_PER_CLIENT) return null;
     this.#pending++;
-    if (anonymousClient !== null) this.#anonymousByClient.set(anonymousClient, anonymousPending + 1);
+    if (client !== null) this.#byClient.set(client, clientPending + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.#pending--;
-      if (anonymousClient !== null) {
-        const remaining = (this.#anonymousByClient.get(anonymousClient) ?? 1) - 1;
-        if (remaining === 0) this.#anonymousByClient.delete(anonymousClient);
-        else this.#anonymousByClient.set(anonymousClient, remaining);
+      if (client !== null) {
+        const remaining = (this.#byClient.get(client) ?? 1) - 1;
+        if (remaining === 0) this.#byClient.delete(client);
+        else this.#byClient.set(client, remaining);
       }
     };
   }
@@ -383,7 +383,7 @@ function overloadedResponse(url: URL, headers: Headers, requestId: string): Resp
     return withLbCors(lbError(503, LB_UNAVAILABLE_MESSAGE, { 'retry-after': '1', 'x-request-id': requestId }));
   }
   return errorResponse('service_busy', 503, requestId, undefined, {
-    headers: { 'retry-after': '1' },
+    headers: { 'retry-after': '1', 'x-request-id': requestId },
   });
 }
 
@@ -549,8 +549,7 @@ export function createServer(options: BridgeOptions): BridgeServer {
       return;
     }
     if (isWriteRequest(url.pathname, method)) {
-      const anonymousClient = options.anonymousWriteKey?.(request, req.socket.remoteAddress) ?? null;
-      const release = admission.acquire(anonymousClient);
+      const release = admission.acquire(options.writeClient?.(request, req.socket.remoteAddress) ?? null);
       setRelease(release);
       if (release === null) {
         await answer(overloadedResponse(url, headers, newRequestId(random)));

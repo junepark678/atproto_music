@@ -295,7 +295,7 @@ export async function startApp(options: StartAppOptions = {}): Promise<TestApp> 
       publicOrigin: config.publicOrigin,
       listen: config.listen,
       handler,
-      anonymousWriteKey: composed.anonymousWriteKey,
+      writeClient: composed.writeClient,
       random,
     });
     const address = await bridge.start();

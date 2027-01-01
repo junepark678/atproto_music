@@ -272,6 +272,26 @@ describe('POST /api/v1/scrobbles', () => {
     expect(w.count('operations', 'did = ?', ALICE)).toBe(61);
   });
 
+  it('a pending write counts against the signed-in account on /api/v1/ only; protocol routes and invalid cookies count against the client IP', async () => {
+    const w = await world();
+    const alice = w.signIn(ALICE, 'alice.test');
+    const clientOf = (path: string, cookie?: string) =>
+      w.app.composed.writeClient(
+        new Request(`https://music.example.test${path}`, {
+          method: 'POST',
+          ...(cookie ? { headers: { cookie } } : {}),
+        }),
+        '192.0.2.7',
+      );
+    expect(clientOf('/api/v1/scrobbles', alice.cookie)).toBe(ALICE);
+    expect(clientOf('/api/v1/scrobbles', w.signIn(ALICE, 'alice.test').cookie)).toBe(ALICE);
+    expect(clientOf('/api/v1/notify')).toBe('192.0.2.7');
+    expect(clientOf('/api/v1/scrobbles', '__Host-atmusic_session=made-up')).toBe('192.0.2.7');
+    for (const path of ['/2.0', '/2.0/', '/1/submit-listens']) {
+      expect(clientOf(path, alice.cookie), path).toBe('192.0.2.7');
+    }
+  });
+
   it('100 concurrent writes from 10 sessions yield one durable operation and idempotency key per response', async () => {
     const w = await world();
     const clients = Array.from({ length: 10 }, (_, i) =>

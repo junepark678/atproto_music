@@ -52,7 +52,7 @@ async function start(
   extra: {
     caps?: (p: string, m: string) => BodyPolicy;
     host?: string;
-    anonymousWriteKey?: (request: Request, peer: string | undefined) => string | null;
+    writeClient?: (request: Request, peer: string | undefined) => string;
   } = {},
 ) {
   const bridge = createServer({
@@ -60,7 +60,7 @@ async function start(
     listen: { host: extra.host ?? '127.0.0.1', port: 0 },
     handler,
     caps: extra.caps,
-    anonymousWriteKey: extra.anonymousWriteKey,
+    writeClient: extra.writeClient,
     random: seededRandom(11),
   });
   servers.push(bridge);
@@ -500,7 +500,7 @@ describe('HTTP bridge', () => {
         active--;
         return Response.json({ written: true });
       },
-      { anonymousWriteKey: (request) => (request.headers.get('cookie') === 'session=real' ? null : 'client-a') },
+      { writeClient: (request) => request.headers.get('cookie') ?? 'client-a' },
     );
     const slow = Array.from({ length: 1_024 }, () => rawClient(port));
     await Promise.all(
@@ -522,10 +522,11 @@ describe('HTTP bridge', () => {
     for (const client of slow) client.socket.destroy();
     releaseSlow();
     await Promise.all(slow.map((client) => client.ended));
+    // Eight clients with 128 pending writes each fill the process-wide limit.
     const requests = Array.from({ length: 1_024 }, () => rawClient(port));
-    for (const client of requests) {
+    for (const [i, client] of requests.entries()) {
       await client.write(
-        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nCookie: session=real\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nCookie: session=${i % 8}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
       );
     }
     await expect.poll(() => active).toBe(1_024);
@@ -541,6 +542,7 @@ describe('HTTP bridge', () => {
     expect(api.status).toBe(503);
     expect(api.headers['retry-after']).toBe('1');
     expect(JSON.parse(api.body).error.code).toBe('service_busy');
+    expect(api.headers['x-request-id']).toBe(JSON.parse(api.body).error.requestId);
     const notify = await denied('/api/v1/notify');
     expect(notify.status).toBe(503);
     expect(JSON.parse(notify.body).error.code).toBe('service_busy');
