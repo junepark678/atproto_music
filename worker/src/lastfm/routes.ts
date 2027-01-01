@@ -77,7 +77,14 @@ import { need, type RequestCtx, type RouteDef } from '../http/types';
 import { rateKeyOf } from '../node/client-ip';
 import { type LfmDocument, lastfmResponse } from './encode';
 import { LastfmError, POST_REQUIRED_MESSAGE } from './errors';
-import { type LastfmFormat, type LastfmParams, negotiateFormat, readLastfmParams, wantsRawXml } from './params';
+import {
+  formatWithoutBody,
+  type LastfmFormat,
+  type LastfmParams,
+  negotiateFormat,
+  readLastfmParams,
+  wantsRawXml,
+} from './params';
 import { readChartMethods } from './read-charts';
 import { readEntityMethods } from './read-entity';
 import { readUserMethods } from './read-user';
@@ -258,20 +265,6 @@ function isPostOnly(name: string): boolean {
   return POST_ONLY_METHODS.some((m) => m.toLowerCase() === name.toLowerCase());
 }
 
-/** The format of a request whose parameters could not be parsed: the query's `format`, then Accept. */
-function fallbackFormat(request: Request): LastfmFormat {
-  let format: string | null = null;
-  try {
-    format = new URL(request.url).searchParams.get('format');
-  } catch {
-    format = null;
-  }
-  const f = format?.trim().toLowerCase();
-  if (f === 'json') return 'json';
-  if (f === 'xml') return 'xml';
-  return request.headers.get('accept')?.toLowerCase().includes('application/json') === true ? 'json' : 'xml';
-}
-
 function withCors(response: Response, cors: boolean): Response {
   if (!cors) return response;
   const out = new Response(response.body, response);
@@ -318,7 +311,7 @@ export function createLastfmHandler<T extends DelegatedTable = DelegatedTable>(
 
   return async (request, ctx) => {
     const deps = need(ctx, 'deps');
-    let format = fallbackFormat(request);
+    let format = formatWithoutBody(new URL(request.url), request.headers);
     let entry: Entry | null = null;
     // The delegated runner reads the request itself: keep an untouched copy.
     let copy: Request | null = delegated === undefined ? null : request.clone();

@@ -562,6 +562,10 @@ describe('HTTP bridge', () => {
       message: 'There was a temporary error processing your request',
     });
     expect(lastfmJson.headers['access-control-allow-origin']).toBe('*');
+    // The query's format wins over Accept, in any case, as on the route.
+    const asked = await denied('/2.0/?format=xml', 'Accept: application/json\r\n');
+    expect(asked.body).toContain('<error code="16">');
+    expect(JSON.parse((await denied('/2.0/?format=JSON')).body)).toMatchObject({ error: 16 });
 
     const listenbrainz = await denied('/1/submit-listens');
     expect(listenbrainz.status).toBe(503);

@@ -70,6 +70,7 @@ import { errorResponse, toErrorResponse } from '../http/error';
 import { newRequestId } from '../http/request-id';
 import { lastfmResponse } from '../lastfm/encode';
 import { LastfmError } from '../lastfm/errors';
+import { formatWithoutBody } from '../lastfm/params';
 import { LB_UNAVAILABLE_MESSAGE, lbError, withLbCors } from '../listenbrainz/errors';
 import { formatIp, parseIp } from './client-ip';
 
@@ -169,10 +170,7 @@ export function listenBrainzTooLarge(status: 400 | 413, message: string): BodyPo
 
 /** A Last.fm-shaped error 6 with HTTP 413, JSON or XML as §7.1 picks from the query and Accept. */
 export function lastfmTooLarge({ requestId, url, headers }: TooLargeContext): Response {
-  const json =
-    url.searchParams.get('format') === 'json' ||
-    (headers.get('accept') ?? '').toLowerCase().includes('application/json');
-  if (json) {
+  if (formatWithoutBody(url, headers) === 'json') {
     return new Response(JSON.stringify({ error: 6, message: LASTFM_BODY_TOO_LARGE }), {
       status: 413,
       headers: withHeaders(noStore('application/json; charset=utf-8', requestId), LASTFM_TOO_LARGE_CORS_HEADERS),
@@ -375,12 +373,7 @@ function isWriteRequest(pathname: string, method: string): boolean {
 function overloadedResponse(url: URL, headers: Headers, requestId: string): Response {
   const pathname = url.pathname;
   if (pathname.startsWith('/2.0')) {
-    const format =
-      url.searchParams.get('format') === 'json' ||
-      (headers.get('accept') ?? '').toLowerCase().includes('application/json')
-        ? 'json'
-        : 'xml';
-    const response = lastfmResponse(new LastfmError(16), format);
+    const response = lastfmResponse(new LastfmError(16), formatWithoutBody(url, headers));
     response.headers.set('retry-after', '1');
     response.headers.set('x-request-id', requestId);
     response.headers.set('access-control-allow-origin', '*');
