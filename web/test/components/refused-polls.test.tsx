@@ -326,6 +326,7 @@ async function open(
   });
   const state = createAppState();
   await signIn(SESSION, state);
+  watchReturns();
   now = startClock();
   const root = document.createElement('div');
   const draw = (content: ComponentChildren) =>
@@ -459,5 +460,116 @@ it('counts a screen that joined a read which is then refused', async () => {
   slow.resolve(rateLimited(1));
   await pass(4);
   expect(h.sent[operationPath]).toEqual([0, 2, 4]);
+  await h.unmount();
+});
+
+/** An open outbox whose first read is refused for `seconds`, and whose second is answered by the test. */
+async function refusedOutbox(seconds: number) {
+  const retry = Promise.withResolvers<Response>();
+  const service = openOutbox();
+  const list = vi.spyOn(service, 'list');
+  const h = await open(
+    () => <Outbox outbox={service} />,
+    (path, nth) => {
+      if (path !== operationPath) return Response.json({ uri: row.uri, state: 'indexed' });
+      if (nth === 1) return rateLimited(seconds);
+      return nth === 2 ? retry.promise : Response.json(operation('queued'));
+    },
+  );
+  return {
+    ...h,
+    list,
+    reads: () => h.sent[operationPath],
+    answer: (state: string) => retry.resolve(Response.json(operation(state))),
+  };
+}
+
+it('counts the rhythm of the outbox from the start of a slow retry, after a return during the wait', async () => {
+  const h = await refusedOutbox(29);
+  await pass(10);
+  show(false);
+  await pass(5);
+  show(true);
+  await pass(15);
+  h.answer('queued');
+  await pass(4);
+  expect(h.reads()).toEqual([0, 29, 31, 33]);
+  await h.unmount();
+});
+
+it('counts the rhythm of the outbox from the read on return, when the wait ended in a hidden tab', async () => {
+  const h = await refusedOutbox(29);
+  await pass(10);
+  show(false);
+  await pass(30);
+  expect(h.reads()).toEqual([0]);
+  show(true);
+  await pass(1);
+  h.answer('queued');
+  await pass(4);
+  expect(h.reads()).toEqual([0, 40, 42, 44]);
+  await h.unmount();
+});
+
+it('reads the outbox once more after a retry that was out on the return, and counts from there', async () => {
+  const h = await refusedOutbox(29);
+  await pass(10);
+  show(false);
+  await pass(5);
+  show(true);
+  await pass(14.5);
+  show(false);
+  await pass(1);
+  show(true);
+  await pass(1.5);
+  h.answer('queued');
+  await pass(5);
+  expect(h.reads()).toEqual([0, 29, 32, 34, 36]);
+  await h.unmount();
+});
+
+it('stops the rhythm of the outbox when the retry leaves no live row', async () => {
+  const h = await refusedOutbox(29);
+  await pass(10);
+  show(false);
+  await pass(5);
+  show(true);
+  await pass(15);
+  h.answer('succeeded');
+  await pass(0);
+  expect(h.root.textContent).toBe('indexed');
+  expect(vi.getTimerCount()).toBe(0);
+  await pass(10);
+  expect(h.reads()).toEqual([0, 29]);
+  await h.unmount();
+});
+
+it('shows the local rows once per answer, however often the outbox ticks during the wait', async () => {
+  const h = await refusedOutbox(60);
+  await pass(60);
+  h.answer('queued');
+  await pass(0);
+  expect(h.reads()).toEqual([0, 60]);
+  expect(h.list).toHaveBeenCalledTimes(2);
+  await h.unmount();
+});
+
+it('keeps one continuation while a request hangs, also across returns', async () => {
+  const h = await refusedOutbox(1);
+  await pass(1);
+  expect(h.reads()).toEqual([0, 1]);
+  const before = h.list.mock.calls.length;
+  await pass(60);
+  for (let times = 0; times < 5; times++) {
+    show(false);
+    await pass(1);
+    show(true);
+    await pass(1);
+  }
+  expect(h.list.mock.calls.length).toBe(before);
+  h.answer('queued');
+  await pass(0);
+  expect(h.list.mock.calls.length - before).toBeLessThanOrEqual(2);
+  expect(h.reads()).toEqual([0, 1, 71]);
   await h.unmount();
 });
