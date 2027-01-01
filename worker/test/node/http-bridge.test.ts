@@ -53,6 +53,7 @@ async function start(
     caps?: (p: string, m: string) => BodyPolicy;
     host?: string;
     writeClient?: (request: Request, peer: string | undefined) => string;
+    onWriteClientError?: (request: Request, requestId: string, error: unknown) => void;
   } = {},
 ) {
   const bridge = createServer({
@@ -61,6 +62,7 @@ async function start(
     handler,
     caps: extra.caps,
     writeClient: extra.writeClient,
+    onWriteClientError: extra.onWriteClientError,
     random: seededRandom(11),
   });
   servers.push(bridge);
@@ -602,6 +604,113 @@ describe('HTTP bridge', () => {
     }
     expect(failures).toHaveLength(1_024);
     expect((await denied('/api/v1/write')).status).toBe(200);
+  });
+
+  it('holds pipelined write slots until response finish, then admits another write', async () => {
+    let handled = 0;
+    let finishFirst!: () => void;
+    const heldBody = new Uint8Array(8 * 1024 * 1024);
+    const { port, authority } = await start(
+      async () => {
+        handled++;
+        if (handled !== 1) return new Response(null, { status: 204 });
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              finishFirst = () => controller.close();
+              controller.enqueue(heldBody);
+            },
+          }),
+        );
+      },
+      { writeClient: () => 'single-client' },
+    );
+    const client = rawClient(port);
+    client.socket.pause();
+    const pipeline = Array.from(
+      { length: 128 },
+      () => `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n`,
+    ).join('');
+    await client.write(pipeline);
+    await expect.poll(() => handled).toBe(128);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await client.write(
+      `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+    );
+
+    finishFirst!();
+    client.socket.resume();
+    const text = await client.ended;
+    const statuses = text.match(/HTTP\/1\.1 \d{3}[^\r\n]*/g) ?? [];
+    expect(statuses).toHaveLength(129);
+    expect(statuses.at(-1)).toMatch(/ 503 /);
+    expect(handled).toBe(128);
+
+    const accepted = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/write HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(accepted.status).toBe(204);
+    expect(handled).toBe(129);
+  });
+
+  it('answers writeClient failures with a logged internal error and acquires no slot', async () => {
+    let calls = 0;
+    let active = 0;
+    let releaseHandlers!: () => void;
+    const handlersReleased = new Promise<void>((resolve) => {
+      releaseHandlers = resolve;
+    });
+    const logged: { request: Request; requestId: string; error: unknown }[] = [];
+    const { port, authority } = await start(
+      async () => {
+        active++;
+        await handlersReleased;
+        active--;
+        return Response.json({ accepted: true });
+      },
+      {
+        writeClient: () => {
+          if (calls++ === 0) throw new Error('private admission failure');
+          return 'client-a';
+        },
+        onWriteClientError: (request, requestId, error) => logged.push({ request, requestId, error }),
+      },
+    );
+    const failed = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(failed.status).toBe(500);
+    expect(JSON.parse(failed.body)).toMatchObject({ error: { code: 'internal_error' } });
+    expect(failed.headers['x-request-id']).toBe(JSON.parse(failed.body).error.requestId);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]?.requestId).toBe(failed.headers['x-request-id']);
+    expect(logged[0]?.error).toBeInstanceOf(Error);
+
+    const held = Array.from({ length: 128 }, () => rawClient(port));
+    await Promise.all(
+      held.map((client) =>
+        client.write(
+          `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        ),
+      ),
+    );
+    await expect.poll(() => active).toBe(128);
+    const refused = parseResponse(
+      await exchange(
+        port,
+        `POST /api/v1/hold HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    expect(refused.status).toBe(503);
+    releaseHandlers();
+    await Promise.all(held.map((client) => client.ended));
+    expect(active).toBe(0);
   });
 
   it('HEAD returns headers and no body; the server has keepAliveTimeout 100000 and headersTimeout 60000', async () => {

@@ -327,6 +327,8 @@ export interface BridgeOptions {
   random?: Random;
   /** Whom a pending write counts against (MAX_PENDING_WRITES_PER_CLIENT); without it only the total is limited. */
   writeClient?: (request: Request, peer: string | undefined) => string;
+  /** Logs an admission-key failure using the composed route's safe request fields. */
+  onWriteClientError?: (request: Request, requestId: string, error: unknown) => void;
 }
 
 export interface BridgeServer {
@@ -440,13 +442,31 @@ export function createServer(options: BridgeOptions): BridgeServer {
   });
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const release: { current: (() => void) | null } = { current: null };
+    let release: (() => void) | null = null;
+    let handlerSettled = false;
+    let responseSettled = false;
+    const releaseWhenSettled = (): void => {
+      if (!handlerSettled || !responseSettled) return;
+      release?.();
+      release = null;
+      res.off('finish', onResponseSettled);
+      res.off('close', onResponseSettled);
+    };
+    const onResponseSettled = (): void => {
+      responseSettled = true;
+      releaseWhenSettled();
+    };
     try {
       await handleRequest(req, res, (value) => {
-        release.current = value;
+        release = value;
+        if (value === null) return;
+        res.once('finish', onResponseSettled);
+        res.once('close', onResponseSettled);
+        if (res.writableFinished || res.destroyed) onResponseSettled();
       });
     } finally {
-      release.current?.();
+      handlerSettled = true;
+      releaseWhenSettled();
     }
   }
 
@@ -459,6 +479,7 @@ export function createServer(options: BridgeOptions): BridgeServer {
     const controller = new AbortController();
     inFlight.add(controller);
     let answered = false;
+    let answerPromise: Promise<void> | null = null;
     res.on('close', () => {
       inFlight.delete(controller);
       // The admission slot remains occupied until the handler and response writer settle.
@@ -470,10 +491,12 @@ export function createServer(options: BridgeOptions): BridgeServer {
     const answer = async (response: Response): Promise<void> => {
       if (answered) {
         await response.body?.cancel().catch(() => undefined);
+        await answerPromise;
         return;
       }
       answered = true;
-      await writeResponse(req, res, method, response);
+      answerPromise = writeResponse(req, res, method, response);
+      await answerPromise;
     };
     const bridgeError = (code: Parameters<typeof errorResponse>[0], status: number): Response => {
       const requestId = newRequestId(random);
@@ -537,7 +560,11 @@ export function createServer(options: BridgeOptions): BridgeServer {
     if (hasBody) {
       init.body = bodyStream(req, policy.limit, counter, () => {
         if (!controller.signal.aborted) controller.abort(new BodyTooLargeError(`body exceeds ${policy.limit} bytes`));
-        void answer(tooLarge());
+        try {
+          void answer(tooLarge()).catch(() => res.destroy());
+        } catch {
+          res.destroy();
+        }
       });
       init.duplex = 'half';
     }
@@ -549,7 +576,22 @@ export function createServer(options: BridgeOptions): BridgeServer {
       return;
     }
     if (isWriteRequest(url.pathname, method)) {
-      const release = admission.acquire(options.writeClient?.(request, req.socket.remoteAddress) ?? null);
+      let client: string | null;
+      try {
+        client = options.writeClient?.(request, req.socket.remoteAddress) ?? null;
+      } catch (error) {
+        const requestId = newRequestId(random);
+        try {
+          options.onWriteClientError?.(request, requestId, error);
+        } catch {
+          // A broken log sink never changes the controlled error answer.
+        }
+        const response = errorResponse('internal_error', undefined, requestId);
+        response.headers.set('x-request-id', requestId);
+        await answer(response);
+        return;
+      }
+      const release = admission.acquire(client);
       setRelease(release);
       if (release === null) {
         await answer(overloadedResponse(url, headers, newRequestId(random)));

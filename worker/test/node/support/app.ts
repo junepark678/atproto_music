@@ -296,6 +296,7 @@ export async function startApp(options: StartAppOptions = {}): Promise<TestApp> 
       listen: config.listen,
       handler,
       writeClient: composed.writeClient,
+      onWriteClientError: composed.onWriteClientError,
       random,
     });
     const address = await bridge.start();

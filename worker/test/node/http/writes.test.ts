@@ -225,6 +225,62 @@ function linkLastfm(db: Db, did: string): void {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/v1/scrobbles', () => {
+  it('charges mutation limits only after the real session and CSRF guard passes', async () => {
+    const w = await world();
+    const alice = w.signIn(ALICE, 'alice.test');
+    const first = await w.send('POST', '/api/v1/scrobbles', { as: alice, key: 'guard-first', body: LISTEN });
+    expect(first.status).toBe(202);
+
+    for (let i = 0; i < 59; i++) {
+      const refused = await w.send('POST', '/api/v1/scrobbles', {
+        as: alice,
+        csrf: false,
+        key: `guard-no-csrf-${i}`,
+        raw: '{',
+      });
+      expect([refused.status, errorCode(refused)], `CSRF refusal ${i}`).toEqual([403, 'csrf_failed']);
+    }
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(1);
+    const next = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'guard-after-refusals',
+      body: { ...LISTEN, track: 'After refused requests' },
+    });
+    expect(next.status).toBe(202);
+
+    for (let i = 0; i < 58; i++) {
+      const accepted = await w.send('POST', '/api/v1/scrobbles', {
+        as: alice,
+        key: `guard-valid-${i}`,
+        body: { ...LISTEN, track: `Valid ${i}` },
+      });
+      expect(accepted.status, `valid mutation ${i}`).toBe(202);
+    }
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
+    const oldLastSeen = T0 - 25 * 60 * 60_000;
+    w.app.db.run('UPDATE web_sessions SET last_seen_ms = ? WHERE did = ?', oldLastSeen, ALICE);
+
+    const csrfRefused = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      csrf: false,
+      key: 'guard-still-checks-csrf',
+      raw: '{',
+    });
+    expect([csrfRefused.status, errorCode(csrfRefused)]).toEqual([403, 'csrf_failed']);
+    const limited = await w.send('POST', '/api/v1/scrobbles', {
+      as: alice,
+      key: 'guard-limited-before-body',
+      raw: '{',
+    });
+    expect([limited.status, errorCode(limited)]).toEqual([429, 'rate_limited']);
+    expect(limited.headers.get('retry-after')).toBe('60');
+    expect(limited.headers.get('set-cookie')).toBeNull();
+    expect(
+      w.app.db.one<{ last_seen_ms: number }>('SELECT last_seen_ms FROM web_sessions WHERE did = ?', ALICE),
+    ).toEqual({ last_seen_ms: oldLastSeen });
+    expect(w.count('operations', 'did = ?', ALICE)).toBe(60);
+  });
+
   it('M6.2.1/rate_boundary: composed sessions share mutation budgets and signed reads bypass anonymous IP limits', async () => {
     const w = await world();
     const alice = w.signIn(ALICE, 'alice.test');

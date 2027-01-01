@@ -83,17 +83,38 @@ async function setup() {
 }
 
 describe('application fixed-window limits', () => {
-  it('keeps the map bounded and expires idle IPs at the HTTP boundary', async () => {
+  it('keeps a recently used exhausted IP limited after 10,000 other keys arrive and expires idle IPs at the HTTP boundary', async () => {
     const { clock, send } = await setup();
     for (let i = 0; i < 120; i++) expect((await send('/api/v1/meta', 'GET', undefined, '192.0.2.10')).status).toBe(200);
-    for (let i = 1; i <= 10_000; i++) {
+    const exhausted = await send('/api/v1/meta', 'GET', undefined, '192.0.2.10');
+    expect([exhausted.status, exhausted.headers.get('retry-after')]).toEqual([429, '60']);
+    for (let i = 1; i <= 9_999; i++) {
       const response = await send('/api/v1/meta', 'GET', undefined, `2001:db8:${i.toString(16)}::1`);
       expect(response.status, `distinct key ${i}`).toBe(200);
     }
-    expect((await send('/api/v1/meta', 'GET', undefined, '192.0.2.10')).status).toBe(200);
+    expect((await send('/api/v1/meta', 'GET', undefined, '192.0.2.10')).status).toBe(429);
+    expect((await send('/api/v1/meta', 'GET', undefined, '2001:db8:ffff::1')).status).toBe(200);
+    const stillExhausted = await send('/api/v1/meta', 'GET', undefined, '192.0.2.10');
+    expect([stillExhausted.status, stillExhausted.headers.get('retry-after')]).toEqual([429, '60']);
     clock.advance(60_000);
     expect((await send('/api/v1/meta', 'GET', undefined, '2001:db8:ffff::1')).status).toBe(200);
   }, 120_000);
+
+  it('public reads answer 429 with the remaining Retry-After and admit exactly at the next minute', async () => {
+    const { clock, send, calls } = await setup();
+    for (let i = 0; i < 120; i++) expect((await send('/api/v1/meta')).status).toBe(200);
+    const atStart = await send('/api/v1/meta');
+    expect([atStart.status, atStart.headers.get('retry-after')]).toEqual([429, '60']);
+    clock.advance(30_000);
+    const halfway = await send('/api/v1/meta');
+    expect([halfway.status, halfway.headers.get('retry-after')]).toEqual([429, '30']);
+    clock.advance(29_999);
+    const beforeBoundary = await send('/api/v1/meta');
+    expect([beforeBoundary.status, beforeBoundary.headers.get('retry-after')]).toEqual([429, '1']);
+    clock.advance(1);
+    expect((await send('/api/v1/meta')).status).toBe(200);
+    expect(calls).toHaveLength(121);
+  });
 
   it('expires old LRU entries while preserving a recently touched key', () => {
     const clock = fixedClock();

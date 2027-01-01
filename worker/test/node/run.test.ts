@@ -183,6 +183,20 @@ function refusingServerFactory(targets: ListenTarget[]): (options: BridgeOptions
 }
 
 describe('run()', () => {
+  it('passes write admission callbacks to the production bridge', async () => {
+    const f = fixture();
+    const received: BridgeOptions[] = [];
+    const started = start(f.env, ['--init'], {
+      serverFactory: (options) => {
+        received.push(options);
+        return refusingServerFactory([])(options);
+      },
+    });
+    expect(await started.result).toBe(1);
+    expect(received[0]?.writeClient).toBeTypeOf('function');
+    expect(received[0]?.onWriteClientError).toBeTypeOf('function');
+  });
+
   it('migrations finish before listen: the port accepts no connection until the database is migrated', async () => {
     const port = await freePort();
     const f = fixture({ env: { ATMUSIC_LISTEN: `127.0.0.1:${port}` } });

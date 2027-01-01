@@ -601,6 +601,7 @@ export async function run(opts: RunOptions): Promise<ExitCode> {
     listen: target,
     handler: composed.handler,
     writeClient: composed.writeClient,
+    onWriteClientError: composed.onWriteClientError,
     random,
   });
   const tracker = trackRequests(server.server);

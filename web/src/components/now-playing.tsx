@@ -61,11 +61,17 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
     let active = true;
     let requestSequence = 0;
     let retryAt = 0;
+    let retryTimer: number | undefined;
     let ticker: number | undefined;
     setSnapshot(null);
     setError(false);
     const refresh = async () => {
       if (Date.now() < retryAt) return;
+      retryAt = 0;
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
       const sequence = ++requestSequence;
       try {
         const response = await api.nowPlaying(did);
@@ -86,6 +92,11 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
         if (active && sequence === requestSequence) {
           if (cause instanceof ApiError && (cause.status === 429 || cause.status === 503)) {
             retryAt = Date.now() + Math.max(1, cause.retryAfterSeconds ?? 60) * 1000;
+            if (retryTimer !== undefined) clearTimeout(retryTimer);
+            retryTimer = window.setTimeout(() => {
+              retryTimer = undefined;
+              if (document.visibilityState === 'visible') void refresh();
+            }, retryAt - Date.now());
           }
           reevaluate();
           setError(true);
@@ -120,6 +131,7 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(interval);
       if (ticker !== undefined) clearInterval(ticker);
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
       active = false;
     };
   }, [api, did, owner, reevaluate]);
@@ -263,8 +275,15 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
   useEffect(() => {
     let active = true;
     let requestSequence = 0;
+    let retryAt = 0;
+    let retryTimer: number | undefined;
     const refresh = () => {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible' || Date.now() < retryAt) return;
+      retryAt = 0;
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
       const sequence = ++requestSequence;
       void api.nowPlayingFeed().then(
         (result) => {
@@ -280,8 +299,16 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
             setPollVersion((version) => version + 1);
           }
         },
-        () => {
+        (cause: unknown) => {
           if (active && sequence === requestSequence) {
+            if (cause instanceof ApiError && (cause.status === 429 || cause.status === 503)) {
+              retryAt = Date.now() + Math.max(1, cause.retryAfterSeconds ?? 60) * 1000;
+              if (retryTimer !== undefined) clearTimeout(retryTimer);
+              retryTimer = window.setTimeout(() => {
+                retryTimer = undefined;
+                if (document.visibilityState === 'visible') refresh();
+              }, retryAt - Date.now());
+            }
             reevaluate();
             setPollVersion((version) => version + 1);
           }
@@ -303,6 +330,7 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
       requestSequence += 1;
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(timer);
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
   }, [api, viewer, reevaluate]);
   const items =

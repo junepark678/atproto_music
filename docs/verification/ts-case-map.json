@@ -1238,13 +1238,21 @@
       "also": [
         "worker/test/http/limits.test.ts › bucket refills exactly with injected clock; 61st request in a minute is limited",
         "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start {handle} returns an authorizeUrl at the fake AS; a malformed handle is 422 fields.handle; the 11th request in a minute from one IP is 429",
-        "worker/test/node/http/writes.test.ts › a listen over the daily listen cap is 429 rate_limited with Retry-After until the oldest live listen leaves the 24 h window, writes nothing and leaves the Idempotency-Key unbound"
+        "worker/test/node/http/writes.test.ts › a listen over the daily listen cap is 429 rate_limited with Retry-After until the oldest live listen leaves the 24 h window, writes nothing and leaves the Idempotency-Key unbound",
+        "worker/test/node/http/writes.test.ts › charges mutation limits only after the real session and CSRF guard passes",
+        "worker/test/node/rate-limits.test.ts › public reads answer 429 with the remaining Retry-After and admit exactly at the next minute",
+        "worker/test/node/http-bridge.test.ts › holds pipelined write slots until response finish, then admits another write",
+        "worker/test/node/http-bridge.test.ts › answers writeClient failures with a logged internal error and acquires no slot",
+        "worker/test/node/compose.test.ts › composed admission caps a client at 128 pending writes and admits writes after responses finish",
+        "worker/test/node/run.test.ts › passes write admission callbacks to the production bridge",
+        "web/test/components/now-playing.test.tsx › waits for a 429 Retry-After on now-playing polls, including across hide and show",
+        "web/test/components/now-playing.test.tsx › waits for a 429 Retry-After before refreshing the listening feed after hide and show"
       ],
       "note": "Node dispatch applies fixed one-minute per-DID mutation and per-trusted-IP public-read counters once before handlers, using the composition clock."
     },
     {
       "case": "M6.2.1/bounded_state",
-      "target": "worker/test/node/rate-limits.test.ts › keeps the map bounded and expires idle IPs at the HTTP boundary",
+      "target": "worker/test/node/rate-limits.test.ts › keeps a recently used exhausted IP limited after 10,000 other keys arrive and expires idle IPs at the HTTP boundary",
       "also": [
         "worker/test/http/limits.test.ts › 10,001 distinct IP keys keep BucketSet at its cap and expired buckets are evicted",
         "worker/test/node/limits-node.test.ts › a per-IP BucketSet with onFull evict-lru and 10,000 live keys admits a new key by evicting the least recently used one; the default refuse mode still answers retryAfter for a new key",

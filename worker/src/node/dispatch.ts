@@ -40,7 +40,7 @@
 // `(unlisted)`.
 
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
-import type { WebSessions } from '../bff/sessions';
+import type { WebSession, WebSessions } from '../bff/sessions';
 import type { Logger } from '../do/contracts';
 import { errorResponse, rateLimitedResponse } from '../http/error';
 import { FixedWindowSet } from '../http/limits';
@@ -105,6 +105,8 @@ export interface DispatcherOptions {
   rateNow?: () => number;
   /** Read-only session lookup used to distinguish signed-in reads and mutations. */
   lookupSession?: Pick<WebSessions, 'lookupCookieHeader'>['lookupCookieHeader'];
+  /** Validates a mutation session and CSRF/Origin without renewing it. */
+  checkMutationSession?: (request: Request, requestId: string) => WebSession | null;
 }
 
 export type Dispatcher = (request: Request, info: DispatchInfo) => Promise<Response>;
@@ -242,9 +244,12 @@ export function createDispatcher(options: DispatcherOptions): Dispatcher {
     let response: Response;
     try {
       const ctx = options.context(handlerRequest, info, requestId);
-      const session =
-        isPublicRead || isApplicationMutation
-          ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
+      const session = isPublicRead
+        ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
+        : isApplicationMutation
+          ? options.checkMutationSession === undefined
+            ? (options.lookupSession?.(handlerRequest.headers.get('cookie')) ?? null)
+            : options.checkMutationSession(handlerRequest, requestId)
           : null;
       const decision =
         isPublicRead && session === null
