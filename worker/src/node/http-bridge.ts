@@ -71,7 +71,7 @@ import { newRequestId } from '../http/request-id';
 import { lastfmResponse } from '../lastfm/encode';
 import { LastfmError } from '../lastfm/errors';
 import { formatWithoutBody } from '../lastfm/params';
-import { LB_UNAVAILABLE_MESSAGE, lbError, withLbCors } from '../listenbrainz/errors';
+import { LB_INTERNAL_ERROR_MESSAGE, LB_UNAVAILABLE_MESSAGE, lbError, withLbCors } from '../listenbrainz/errors';
 import { formatIp, parseIp } from './client-ip';
 
 export const KEEP_ALIVE_TIMEOUT_MS = 100_000;
@@ -389,6 +389,21 @@ function overloadedResponse(url: URL, headers: Headers, requestId: string): Resp
   });
 }
 
+function internalFailureResponse(url: URL, headers: Headers, requestId: string): Response {
+  if (url.pathname.startsWith('/2.0')) {
+    const response = lastfmResponse(new LastfmError(8), formatWithoutBody(url, headers));
+    response.headers.set('x-request-id', requestId);
+    response.headers.set('access-control-allow-origin', '*');
+    return response;
+  }
+  if (url.pathname.startsWith('/1/')) {
+    return lbError(500, LB_INTERNAL_ERROR_MESSAGE, { 'x-request-id': requestId });
+  }
+  const response = errorResponse('internal_error', undefined, requestId);
+  response.headers.set('x-request-id', requestId);
+  return response;
+}
+
 class BodyTooLargeError extends Error {
   override readonly name = 'BodyTooLargeError';
 }
@@ -457,13 +472,21 @@ export function createServer(options: BridgeOptions): BridgeServer {
       releaseWhenSettled();
     };
     try {
-      await handleRequest(req, res, (value) => {
-        release = value;
-        if (value === null) return;
-        res.once('finish', onResponseSettled);
-        res.once('close', onResponseSettled);
-        if (res.writableFinished || res.destroyed) onResponseSettled();
-      });
+      await handleRequest(
+        req,
+        res,
+        (value) => {
+          release = value;
+          if (value === null) return;
+          res.once('finish', onResponseSettled);
+          res.once('close', onResponseSettled);
+          if (res.writableFinished || res.destroyed) onResponseSettled();
+        },
+        () => {
+          handlerSettled = true;
+          releaseWhenSettled();
+        },
+      );
     } finally {
       handlerSettled = true;
       releaseWhenSettled();
@@ -474,6 +497,7 @@ export function createServer(options: BridgeOptions): BridgeServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     setRelease: (release: (() => void) | null) => void,
+    markHandlerSettled: () => void,
   ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
     const controller = new AbortController();
@@ -490,7 +514,7 @@ export function createServer(options: BridgeOptions): BridgeServer {
 
     const answer = async (response: Response): Promise<void> => {
       if (answered) {
-        await response.body?.cancel().catch(() => undefined);
+        cancelWithoutWaiting(response.body === null ? null : () => response.body!.cancel());
         await answerPromise;
         return;
       }
@@ -586,8 +610,7 @@ export function createServer(options: BridgeOptions): BridgeServer {
         } catch {
           // A broken log sink never changes the controlled error answer.
         }
-        const response = errorResponse('internal_error', undefined, requestId);
-        response.headers.set('x-request-id', requestId);
+        const response = internalFailureResponse(url, headers, requestId);
         await answer(response);
         return;
       }
@@ -598,7 +621,9 @@ export function createServer(options: BridgeOptions): BridgeServer {
         return;
       }
     }
-    let response: Response;
+    let response: Response | undefined;
+    let handlerError: unknown;
+    let handlerFailed = false;
     try {
       response = await options.handler(request, {
         peer: req.socket.remoteAddress,
@@ -607,8 +632,12 @@ export function createServer(options: BridgeOptions): BridgeServer {
         bodyBytesRead: () => counter.bytes,
       });
     } catch (error) {
-      response = toErrorResponse(error, newRequestId(random));
+      handlerFailed = true;
+      handlerError = error;
+    } finally {
+      markHandlerSettled();
     }
+    if (handlerFailed) response = toErrorResponse(handlerError, newRequestId(random));
     if (!(response instanceof Response))
       response = toErrorResponse(new TypeError('handler result'), newRequestId(random));
     await answer(response);
@@ -736,14 +765,24 @@ function bodyStream(
 
 const NO_BODY_STATUS = new Set([101, 204, 205, 304]);
 
+function cancelWithoutWaiting(cancel: (() => Promise<unknown>) | null): void {
+  if (cancel === null) return;
+  try {
+    void cancel().catch(() => undefined);
+  } catch {
+    // Cancellation must not hold up the HTTP response or its admission slot.
+  }
+}
+
 async function writeResponse(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   method: string,
   response: Response,
 ): Promise<void> {
+  const body = response.body;
   if (res.destroyed || res.headersSent) {
-    await response.body?.cancel().catch(() => undefined);
+    cancelWithoutWaiting(body === null ? null : () => body.cancel());
     return;
   }
   res.statusCode = response.status;
@@ -757,9 +796,8 @@ async function writeResponse(
   // Unread request bytes must never be parsed as the next request.
   if (!req.complete) res.setHeader('connection', 'close');
 
-  const body = response.body;
   if (body === null || method === 'HEAD' || NO_BODY_STATUS.has(response.status)) {
-    await body?.cancel().catch(() => undefined);
+    cancelWithoutWaiting(body === null ? null : () => body.cancel());
     res.end();
     return;
   }
@@ -769,14 +807,14 @@ async function writeResponse(
     for (;;) {
       const next = await Promise.race([reader.read(), closed]);
       if (next === 'closed') {
-        await reader.cancel().catch(() => undefined);
+        cancelWithoutWaiting(() => reader.cancel());
         return;
       }
       if (next.done) break;
       if (!res.write(next.value)) {
         const drained = await Promise.race([once(res, 'drain').then(() => 'drained' as const), closed]);
         if (drained === 'closed') {
-          await reader.cancel().catch(() => undefined);
+          cancelWithoutWaiting(() => reader.cancel());
           return;
         }
       }
@@ -785,7 +823,7 @@ async function writeResponse(
   } catch {
     // The handler's body stream failed mid-response: the status is already
     // sent, so the only honest signal left is an aborted connection.
-    await reader.cancel().catch(() => undefined);
+    cancelWithoutWaiting(() => reader.cancel());
     res.destroy();
   }
 }
