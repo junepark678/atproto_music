@@ -1272,7 +1272,7 @@
       "also": [
         "scripts/test/node-recovery.test.ts › packaged_restore: online backup, SIGKILL and restore preserve sent work, revocations and checkpoint"
       ],
-      "note": "The restore unit test proves encrypted session opening; the built guarded child process adds the online-backup, process-kill and actual restore-CLI path."
+      "note": "The restore unit test proves encrypted session opening; the built guarded child process adds the online-backup, process-kill and restore entry point with injected systemd control."
     },
     {
       "case": "M6.3.1/wrong_key",
@@ -1344,7 +1344,7 @@
         "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database",
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume"
       ],
-      "note": "The guarded e2e.mjs child runs against deterministic OAuth/PDS fixtures; the journey takes an online backup through the child’s admin socket, SIGKILLs it, invokes scripts/admin/restore.ts with controlled systemd, then restarts the child and verifies exact remote, restored-index, operation, revocation and checkpoint outcomes. A fixture commit for the post-backup create is replayed after restore, and Alice’s public history, global feed and stats are compared with her PDS records."
+      "note": "The guarded e2e.mjs child runs against deterministic OAuth/PDS fixtures; the journey takes an online backup through the child’s admin socket, SIGKILLs it, invokes the restore entry point with injected systemd control, then restarts the child and checks the exact backup checkpoint and projection before replay. It then replays a fixture commit for the post-backup create and compares Alice’s public history, global feed and stats with her PDS records."
     },
     {
       "case": "M6.4.2/unrun_gate",

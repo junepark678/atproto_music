@@ -20,7 +20,7 @@ import {
 } from 'node:fs';
 import * as http from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import * as sqlite from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { type FixtureTransport, routerTransport } from '@atmusic/atproto/test-support/router-transport';
@@ -538,9 +538,11 @@ describe('backups', () => {
     const fakeBin = join(restoreRoot, 'bin');
     mkdirSync(fakeBin, { recursive: true, mode: 0o700 });
     const fakeSystemctl = join(fakeBin, 'systemctl');
+    const systemctlCallsFile = join(restoreRoot, 'systemctl-calls');
+    writeFileSync(systemctlCallsFile, '');
     writeFileSync(
       fakeSystemctl,
-      '#!/usr/bin/env node\nconst [verb, ...units] = process.argv.slice(3);\nif (verb === "is-active") { process.stdout.write(units.map(() => "inactive").join("\\n") + "\\n"); process.exit(3); }\nif (verb === "stop" || verb === "start") process.exit(0);\nprocess.exit(1);\n',
+      `#!${process.execPath}\nconst fs = require('node:fs'); const args = process.argv.slice(2); fs.appendFileSync(${JSON.stringify(systemctlCallsFile)}, args.slice(1).join(' ') + '\\n'); if (args[1] === 'is-active') { process.stdout.write(args.slice(2).map(() => 'inactive').join('\\n') + '\\n'); process.exit(3); } if (args[1] === 'stop' || args[1] === 'start') process.exit(0); process.exit(1);\n`,
       { mode: 0o700 },
     );
     chmodSync(fakeSystemctl, 0o700);
@@ -550,8 +552,8 @@ describe('backups', () => {
     const restore = spawnSync(
       process.execPath,
       [
-        resolve('node_modules/tsx/dist/cli.mjs'),
-        'scripts/admin/restore.ts',
+        join(process.cwd(), 'node_modules/tsx/dist/cli.mjs'),
+        join(process.cwd(), 'scripts/admin/restore.ts'),
         '--db',
         restoredPath,
         '--state-dir',
@@ -563,13 +565,18 @@ describe('backups', () => {
         path,
       ],
       {
-        cwd: resolve('.'),
+        cwd: process.cwd(),
         encoding: 'utf8',
-        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ''}`, HOME: join(restoreRoot, 'home') },
+        env: { ...testEnv(restoreRoot), PATH: fakeBin, HOME: join(restoreRoot, 'home') },
         timeout: 30_000,
       },
     );
     expect(restore.status, `${restore.stdout}\n${restore.stderr}`).toBe(0);
+    expect(readFileSync(systemctlCallsFile, 'utf8').trim().split('\n')).toEqual([
+      'stop atmusic.socket atmusic.service',
+      'is-active atmusic.socket atmusic.service',
+      'start atmusic.socket atmusic.service',
+    ]);
     expect(await integrityCheckInWorker(restoredPath)).toEqual(['ok']);
     const restoredRows = readCopy<{ rkey: string }>(restoredPath, 'SELECT rkey FROM scrobbles ORDER BY rkey');
     const [restoredVersion] = readCopy<{ stats_version: number }>(restoredPath, 'SELECT stats_version FROM users');

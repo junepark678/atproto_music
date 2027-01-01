@@ -1031,10 +1031,18 @@ it('five_retries: five identical POSTs around an unacknowledged create and resta
     expect(initial).toMatchObject({ state: 'queued', attempts: 0 });
     const rkey = initial?.rkey;
     expect(typeof rkey).toBe('string');
+    expect(queued.operations).toHaveLength(1);
+    expect(queued.operations?.map((row) => row.idempotency_key)).toEqual(['five-retries-crash']);
+    expect(queued.listen_keys).toHaveLength(1);
+    expect(queued.scrobbles).toHaveLength(0);
 
     const beforeSend = await post();
     expect(beforeSend.status).toBe(202);
     expect(beforeSend.body.operation.id).toBe(id);
+    const afterBeforeSend = await w.inspect();
+    expect(afterBeforeSend.operations).toHaveLength(1);
+    expect(afterBeforeSend.operations?.map((row) => row.idempotency_key)).toEqual(['five-retries-crash']);
+    expect(afterBeforeSend.listen_keys).toHaveLength(1);
 
     const heldCreate = w.pause('com.atproto.repo.createRecord');
     const pumping = w.pump().catch(() => {});
@@ -1043,13 +1051,20 @@ it('five_retries: five identical POSTs around an unacknowledged create and resta
     expect(await w.repo.list(SCROBBLE)).toHaveLength(1);
     const during = await w.inspect();
     expect(during.operations?.filter((row) => row.id === id)).toMatchObject([{ state: 'running', attempts: 1, rkey }]);
+    expect(during.operations).toHaveLength(1);
+    expect(during.operations?.map((row) => row.idempotency_key)).toEqual(['five-retries-crash']);
+    expect(during.listen_keys).toHaveLength(1);
 
     const whileUnacknowledged = await Promise.all([post(), post()]);
     for (const response of whileUnacknowledged) {
       expect(response.status).toBe(202);
       expect(response.body.operation.id).toBe(id);
     }
-    expect((await w.inspect()).operations?.filter((row) => row.id === id)).toHaveLength(1);
+    const unacknowledged = await w.inspect();
+    expect(unacknowledged.operations?.filter((row) => row.id === id)).toHaveLength(1);
+    expect(unacknowledged.operations).toHaveLength(1);
+    expect(unacknowledged.operations?.map((row) => row.idempotency_key)).toEqual(['five-retries-crash']);
+    expect(unacknowledged.listen_keys).toHaveLength(1);
     expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
     await pumping;
 
@@ -1063,10 +1078,14 @@ it('five_retries: five identical POSTs around an unacknowledged create and resta
     expect(settled.operations?.filter((row) => row.id === id)).toMatchObject([
       { state: 'succeeded', rkey, attempts: 2 },
     ]);
+    expect(settled.operations).toHaveLength(1);
+    expect(settled.operations?.map((row) => row.idempotency_key)).toEqual(['five-retries-crash']);
+    expect(settled.listen_keys).toHaveLength(1);
     const remote = await w.repo.list(SCROBBLE);
     expect(remote).toHaveLength(1);
     expect(remote.map((row) => row.rkey)).toEqual([rkey]);
-    expect(settled.scrobbles?.filter((row) => row.rkey === rkey)).toHaveLength(1);
+    expect(settled.scrobbles).toHaveLength(1);
+    expect(settled.scrobbles?.map((row) => row.rkey)).toEqual([rkey]);
     const [history, feed, stats] = await Promise.all([
       w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`),
       w.send('GET', '/api/v1/feed?scope=global'),
@@ -1135,10 +1154,15 @@ it('durable_delete: a previously absent record and a delete still awaiting PDS a
 
     const retryHold = w.pauseBefore('com.atproto.repo.deleteRecord');
     await w.start();
+    let winningPump: Promise<unknown> | undefined;
     const retry = (async () => {
       for (let attempt = 0; attempt < 10; attempt++) {
-        const result = await Promise.race([retryHold.reached, w.pump().then(() => null)]);
-        if (result !== null) return result;
+        const pumpCycle = w.pump().then(() => null);
+        const result = await Promise.race([retryHold.reached, pumpCycle]);
+        if (result !== null) {
+          winningPump = pumpCycle;
+          return result;
+        }
       }
       throw new Error(`delete retry was not sent after restart\n${JSON.stringify(await w.inspect())}`);
     })();
@@ -1170,7 +1194,7 @@ it('durable_delete: a previously absent record and a delete still awaiting PDS a
     };
     await readPublic();
     retryHold.release(true);
-    await retry;
+    await Promise.all([retry, winningPump]);
     const done = await w.until(
       (snapshot) =>
         snapshot.operations?.some((row) => row.id === pendingDelete && row.state === 'succeeded') === true &&
@@ -1509,6 +1533,8 @@ it('packaged_follow_feed_recovery: second-PDS create, update and delete persist 
     expect(queued.status).toBe(202);
     const queuedId = queued.body.operation.id as string;
     const pdsBeforeDisconnect = await w.repo.list(SCROBBLE);
+    const repoHeadBeforeDisconnect = w.repo.head;
+    const followsBeforeDisconnect = await w.repo.list(FOLLOW);
     const disconnected = await w.send('DELETE', '/api/v1/account/connection');
     expect(disconnected.status).toBe(204);
     expect((await w.send('GET', '/api/v1/auth/session')).status).toBe(401);
@@ -1517,6 +1543,8 @@ it('packaged_follow_feed_recovery: second-PDS create, update and delete persist 
     expect(afterDisconnect.operations?.find((row) => row.id === queuedId)?.state).toBe('cancelled');
     expect(afterDisconnect.accounts?.find((row) => row.did === ALICE)?.oauth_status).toBe('signed_out');
     expect(afterDisconnect.oauth_sessions?.some((row) => row.did === ALICE)).toBe(false);
+    expect(w.repo.head).toEqual(repoHeadBeforeDisconnect);
+    expect(await w.repo.list(FOLLOW)).toEqual(followsBeforeDisconnect);
     expect(await w.repo.list(SCROBBLE)).toEqual(pdsBeforeDisconnect);
     expect(await w.stop('SIGTERM')).toEqual({ code: 0, signal: null });
   } finally {
@@ -1567,9 +1595,13 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
       );
       return id;
     };
+    w.pds.serverError('com.atproto.repo.createRecord', 503);
     const firstId = await submit('Before Backup', 'restore-before-backup');
-    const checkpointBeforeBackup = (await w.inspect()).ingest_checkpoint?.[0]?.cursor;
+    const backupState = await w.inspect();
+    const checkpointBeforeBackup = backupState.ingest_checkpoint?.[0]?.cursor;
     if (typeof checkpointBeforeBackup !== 'number') throw new Error('missing Jetstream cursor before backup');
+    expect(backupState.scrobbles?.some((row) => row.did === ALICE && row.track === 'Before Backup')).toBe(true);
+    expect(backupState.scrobbles?.some((row) => row.did === ALICE && row.track === 'After Backup')).toBe(false);
     const backupCode = await adminMain(['--socket', w.adminSocket(), 'backup'], {
       env: { ATMUSIC_ADMIN_SOCKET: w.adminSocket() },
       out: (value) => adminOutput.push(value),
@@ -1585,6 +1617,11 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
     expect((await w.send('POST', '/api/v1/auth/logout')).status).toBe(204);
     await w.signIn();
     const secondId = await submit('After Backup', 'restore-after-backup');
+    const beforeKill = await w.inspect();
+    const pdsWritesBeforeKill = w.pds.calls
+      .filter({ nsid: 'com.atproto.repo.createRecord' })
+      .map(({ status, did }) => ({ status, did }));
+    expect(pdsWritesBeforeKill.map(({ status }) => status)).toEqual([503, 401, 200, 200]);
     const remoteBeforeRestore = await w.repo.list(SCROBBLE);
     expect(remoteBeforeRestore).toHaveLength(2);
     expect(remoteBeforeRestore.map((row) => (row.value as { track: string }).track)).toEqual([
@@ -1592,6 +1629,11 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
       'After Backup',
     ]);
     expect((await w.inspect()).operations?.find((row) => row.id === secondId)?.state).toBe('succeeded');
+    const receiptsBeforeKill = beforeKill.operations
+      ?.filter((row) => row.id === firstId || row.id === secondId)
+      .map(({ id, state, attempts, rkey, result_cid }) => ({ id, state, attempts, rkey, result_cid }))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    expect(receiptsBeforeKill).toHaveLength(2);
     expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
 
     const env = testEnv(w.dir);
@@ -1629,6 +1671,23 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
     ]);
 
     await w.start();
+    const restoredBeforeReplay = await w.inspect();
+    expect(restoredBeforeReplay.ingest_checkpoint?.[0]?.cursor).toBe(checkpointBeforeBackup);
+    expect(restoredBeforeReplay.scrobbles?.some((row) => row.did === ALICE && row.track === 'Before Backup')).toBe(
+      true,
+    );
+    expect(restoredBeforeReplay.scrobbles?.some((row) => row.did === ALICE && row.track === 'After Backup')).toBe(
+      false,
+    );
+    const pdsWritesAfterRestore = w.pds.calls
+      .filter({ nsid: 'com.atproto.repo.createRecord' })
+      .map(({ status, did }) => ({ status, did }));
+    expect(pdsWritesAfterRestore).toEqual(pdsWritesBeforeKill);
+    const receiptsAfterRestore = restoredBeforeReplay.operations
+      ?.filter((row) => row.id === firstId || row.id === secondId)
+      .map(({ id, state, attempts, rkey, result_cid }) => ({ id, state, attempts, rkey, result_cid }))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    expect(receiptsAfterRestore).toEqual(receiptsBeforeKill);
     expect((await w.send('GET', '/api/v1/auth/session')).status).toBe(200);
     expect((await w.sendAs('GET', '/api/v1/auth/session', revokedSession)).status).toBe(401);
     expect(await w.repo.list(SCROBBLE)).toEqual(remoteBeforeRestore);
@@ -1660,6 +1719,9 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
       box.openText('oauth-session', Buffer.from(oauth?.ciphertext_hex as string, 'hex'), ALICE),
     );
     expect(tokenSet.tokenSet.sub).toBe(ALICE);
+    const liveAsSession = w.as.sessions(ALICE).at(-1);
+    expect(liveAsSession).toBeDefined();
+    expect(tokenSet.tokenSet.refresh_token).toBe(liveAsSession?.refreshToken);
     expect(restored.scrobbles?.find((row) => row.uri === external.body.uri)).toMatchObject({
       did: BOB,
       track: 'Retained Index Row',
