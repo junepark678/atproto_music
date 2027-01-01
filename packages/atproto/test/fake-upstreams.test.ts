@@ -280,7 +280,7 @@ it('fake AS rotates DPoP nonces, refreshes, answers invalid_grant for a revoked 
   expect(as.revocations.every((r) => r.atMs === clock.nowMs())).toBe(true);
 });
 
-it('fake OAuth fault controls have deterministic HTTP wire outcomes for nonce, timeout, issuer and refresh rotation', async () => {
+it('fake OAuth fault controls have deterministic HTTP wire outcomes for nonce, timeout and issuer', async () => {
   const w = await world();
   const { as, app, client } = w;
 

@@ -286,6 +286,7 @@ describe('secrets in logs and bodies', () => {
       2,
     );
     expect(w.log.logs.some((line) => line.event === 'oauth_signed_in')).toBe(true);
+    expect(w.log.lines.filter((line) => line.includes('Hunter'))).toEqual([]);
     expect(w.log.lines.flatMap((line) => leaks(secrets, line).map((label) => `${label}: ${line}`))).toEqual([]);
   }, 120_000);
 
