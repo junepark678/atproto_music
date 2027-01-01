@@ -23,6 +23,7 @@ import { useSessionHandle } from '../components/session-identity';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt, StaleNotice } from '../components/state-views';
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
 import { type OutboxOperation, overlayScrobbles } from '../outbox/overlay';
+import { sessionClient } from '../session/client';
 import { useAppState } from '../state/store';
 
 const SCOPES: readonly { id: FeedScope; label: string }[] = [
@@ -142,9 +143,11 @@ function FeedList({ scope, viewer, outbox, ops }: FeedListProps) {
     return <ErrorState title="The feed could not be loaded." error={paged.error} onRetry={paged.retry} />;
   }
 
+  // Until the session is confirmed, a public list has the rows that a signed-out visitor gets.
+  const showHidden = sessionClient().lock.value !== 'open';
   const items: ListItem[] =
     session !== null && ops !== null
-      ? overlayScrobbles(paged.items, ops, session.did, { includePending: false }).items.map((item) =>
+      ? overlayScrobbles(paged.items, ops, session.did, { includePending: false, showHidden }).items.map((item) =>
           item.local === undefined ? item : { ...item, local: withDueAt(item.local, ops) },
         )
       : paged.items.map((scrobble) => ({ scrobble }));

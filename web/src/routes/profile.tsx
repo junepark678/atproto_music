@@ -31,6 +31,7 @@ import { StatsPanel } from '../components/stats-panel';
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
 import type { OutboxOperation } from '../outbox/overlay';
 import { overlayScrobbles } from '../outbox/overlay';
+import { sessionClient } from '../session/client';
 import { useAppState } from '../state/store';
 
 type ProfileLoad =
@@ -331,7 +332,9 @@ function History({ did, outbox, ops }: { did: Did; outbox: OutboxService | null;
   if (paged.phase === 'error') {
     return <ErrorState title="The history could not be loaded." error={paged.error} onRetry={paged.retry} />;
   }
-  const overlay = outbox !== null && ops !== null ? overlayScrobbles(paged.items, ops, did) : null;
+  // Until the session is confirmed, a public list has the rows that a signed-out visitor gets.
+  const showHidden = sessionClient().lock.value !== 'open';
+  const overlay = outbox !== null && ops !== null ? overlayScrobbles(paged.items, ops, did, { showHidden }) : null;
   const items: ListItem[] =
     overlay !== null && ops !== null
       ? overlay.items.map((item) => (item.local === undefined ? item : { ...item, local: withDueAt(item.local, ops) }))
