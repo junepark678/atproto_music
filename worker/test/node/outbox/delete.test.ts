@@ -7,11 +7,14 @@ import { trackKey } from '@atmusic/core/music-key';
 import { fromMs, toStorage } from '@atmusic/core/timestamp';
 import { expect, it } from 'vitest';
 import type { Db } from '../../../src/do/db';
+import { visibleScrobblesFrom } from '../../../src/do/read/visibility';
+import { applyRecordProof } from '../../../src/do/write/apply-record';
 import { projectionListenKey } from '../../../src/forward/projection';
 import { enqueueScrobbleDelete, removeScrobbleCreate } from '../../../src/outbox/delete-ops';
 import { acceptListens } from '../../../src/outbox/ingress';
 import { cancelUnsent, predecessorRows } from '../../../src/outbox/operations';
 import { isListenTombstoned } from '../../../src/sync/tombstones';
+import { proofAt } from '../../write/support';
 import {
   CREATE,
   DELETE,
@@ -19,6 +22,7 @@ import {
   type Harness,
   HEAD,
   listenInput,
+  PREFIX,
   remoteRecord,
   SCROBBLE,
   T0,
@@ -43,6 +47,19 @@ function indexRecordState(h: Harness, rkey: string, cid: string): string {
     toStorage(fromMs(T0)),
   );
   return uri;
+}
+
+/** Ingestion proves Alice's record on her PDS and projects it. */
+async function indexFromPds(h: Harness, rkey: string): Promise<void> {
+  const proof = await proofAt(h.kit.repos.Alice, SCROBBLE, rkey);
+  const now = fromMs(h.kit.clock.nowMs());
+  const applied = h.db.tx(() => applyRecordProof(h.db, proof, { prefix: PREFIX, receiptNs: now, nowNs: now }));
+  expect(applied.outcome).toBe('applied');
+}
+
+/** The scrobbles every public reader sees. */
+function publicUris(h: Harness): string[] {
+  return h.db.all<{ uri: string }>(`SELECT s.uri FROM ${visibleScrobblesFrom()} ORDER BY s.uri`).map((r) => r.uri);
 }
 
 function scrobble(listenedAt: string, track = 'Hyperballad') {
@@ -298,24 +315,28 @@ it('deleting an already absent record succeeds repeatedly and never exposes a pu
     h.seedUser(h.alice);
     const rkey = '3kalreadyabsent01';
     const uri = `at://${h.alice}/${SCROBBLE}/${rkey}`;
+    await h.kit.createRecord('Alice', SCROBBLE, rkey, scrobble('2026-01-15T10:00:00Z'));
+    await indexFromPds(h, rkey);
+    expect(publicUris(h)).toEqual([uri]);
+
+    // Another client deletes it. The index still holds the record, so our delete is sent and refused.
+    await h.kit.deleteRecord('Alice', SCROBBLE, rkey);
     h.kit.pds.Alice.fail(
       { nsid: DELETE },
       { kind: 'status', status: 400, error: 'RecordNotFound', message: 'gone' },
       Number.POSITIVE_INFINITY,
     );
-    const first = enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
-    await h.runUntilIdle();
-    expect(h.op(first.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
-    expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, rkey)).toBeNull();
-    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri)).toBeNull();
-
-    const second = enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
-    expect(second.id).not.toBe(first.id);
-    await h.runUntilIdle();
-    expect(h.op(second.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
-    expect(h.writers.sent.filter((s) => s.nsid === DELETE)).toEqual([]);
-    expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, rkey)).toBeNull();
-    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', uri)).toBeNull();
+    const ids: string[] = [];
+    for (const refused of [[400], [400, 400]]) {
+      const del = enqueueScrobbleDelete(h.m, { did: h.alice, uri, origin: 'web' });
+      ids.push(del.id);
+      await h.runUntilIdle();
+      expect(h.op(del.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+      expect(h.writers.sent.filter((s) => s.nsid === DELETE).map((s) => s.status)).toEqual(refused);
+      expect(await remoteRecord(h.kit, 'Alice', SCROBBLE, rkey)).toBeNull();
+      expect(publicUris(h)).toEqual([]);
+    }
+    expect(new Set(ids).size).toBe(2);
   });
 });
 
@@ -336,6 +357,7 @@ it('cancelling an unsent delete intent invalidates the public statistics version
 
 it('a still-queued create cancelled at removal sends nothing to the PDS and deletes its listen key and unsent forward rows; a running create gets a delete chained after it', async () => {
   await withHarness(async (h) => {
+    h.seedUser(h.alice);
     h.account(h.alice);
     h.link(h.alice, 'lastfm');
     h.link(h.alice, 'listenbrainz');
@@ -374,16 +396,23 @@ it('a still-queued create cancelled at removal sends nothing to the PDS and dele
     const running = h.run();
     await paused.reached;
     expect(h.op(again.id)).toMatchObject({ state: 'running', attempts: 1 });
-    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', `at://${h.alice}/${SCROBBLE}/${again.rkey}`)).toBeNull();
     const chained = removeScrobbleCreate(h.m, { did: h.alice, operationId: again.id, origin: 'lastfm', kick });
     if (chained.status !== 'delete_chained') throw new Error(`unexpected ${chained.status}`);
     expect(chained.delete).toMatchObject({ kind: 'scrobble.delete', rkey: again.rkey, state: 'queued' });
     expect(predecessorRows(h.db, chained.delete.id).map((p) => p.id)).toEqual([again.id]);
     // The running create keeps its listen key and forward rows (the listen did happen).
     expect(count(h.db, 'forward_outbox')).toBe(2);
+    // The create is on the PDS and ingestion proves it before its acknowledgement: projected, never public.
+    const hidden = () => {
+      expect(count(h.db, 'scrobbles', 'uri = ?', `at://${h.alice}/${SCROBBLE}/${again.rkey}`)).toBe(1);
+      expect(publicUris(h)).toEqual([]);
+      expect(count(h.db, 'linked_pull_tombstones', 'identity_key = ?', `pending-single:${again.id}`)).toBe(1);
+    };
+    await indexFromPds(h, again.rkey!);
+    hidden();
     paused.release();
     await running;
-    expect(h.db.one('SELECT uri FROM scrobbles WHERE uri = ?', `at://${h.alice}/${SCROBBLE}/${again.rkey}`)).toBeNull();
+    hidden();
     expect(h.op(chained.delete.id).state).toBe('queued');
     await h.runUntilIdle();
     const created = h.op(again.id);

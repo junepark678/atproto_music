@@ -128,7 +128,11 @@ it('a PDS that times out on every attempt ends the operation as failed after exa
           attempts: attempt,
           last_error: 'transport_timeout',
         });
-        if (attempt < MAX_ATTEMPTS) h.kit.clock.advance(row.due_at - h.kit.clock.nowMs());
+        if (attempt < MAX_ATTEMPTS) {
+          const delay = Math.min(1_000 * 2 ** (attempt - 1), 300_000);
+          expect(row.due_at - h.kit.clock.nowMs()).toBe(delay);
+          h.kit.clock.advance(delay);
+        }
       }
       h.kit.clock.advance(3_600_000);
       expect(await h.run()).toMatchObject({ attempted: 0, nextDueMs: null });

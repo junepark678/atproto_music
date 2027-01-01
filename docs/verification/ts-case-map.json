@@ -548,8 +548,9 @@
     },
     {
       "case": "M3.2.2/permanent_error",
-      "target": "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
+      "target": "worker/test/node/outbox/retry.test.ts › nonrecoverable PDS error fails the operation after exactly one request",
       "also": [
+        "worker/test/node/outbox/recovery.test.ts › an ambiguous create whose existing record has the same digest succeeds; a different digest is terminal remote_record_conflict and the record is never overwritten",
         "packages/core/test/write-policy.test.ts › classify maps 429/5xx/network to transient and RecordAlreadyExists to ambiguous_create"
       ]
     },

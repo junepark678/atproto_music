@@ -162,9 +162,14 @@ it('upstream_offline: with the PDS and Jetstream down, a write stays queued with
   });
   expect(accepted.status).toBe(202);
   const { id } = (accepted.body as { operation: { id: string } }).operation;
+  const sent = () => [w.pds.calls.entries.length - pdsCalls, w.jetstream.calls.entries.length - jetstreamCalls];
   const rounds = 12;
   for (let i = 0; i < rounds; i++) {
     await w.pump();
+    // Running again before any delay has passed sends nothing to either upstream.
+    const before = sent();
+    await w.pump();
+    expect(sent()).toEqual(before);
     w.advance(30_000);
   }
 
@@ -172,13 +177,13 @@ it('upstream_offline: with the PDS and Jetstream down, a write stays queued with
   expect(w.count('operations', 'id = ? AND state = ?', id, 'queued')).toBe(1);
   const writes = w.pds.calls.entries.slice(pdsCalls);
   expect(writes.map((c) => c.nsid)).toEqual(writes.map(() => 'com.atproto.repo.createRecord'));
-  for (const sent of [writes.length, w.jetstream.calls.entries.length - jetstreamCalls]) {
-    expect(sent).toBeGreaterThan(1);
-    expect(sent).toBeLessThan(rounds);
+  for (const requests of sent()) {
+    expect(requests).toBeGreaterThan(1);
+    expect(requests).toBeLessThan(rounds);
   }
 
-  expect((await w.send('GET', '/health/live')).body).toEqual({ status: 'live' });
-  expect((await w.send('GET', '/health/ready')).body).toEqual({ status: 'ready' });
+  expect(await w.send('GET', '/health/live')).toMatchObject({ status: 200, body: { status: 'live' } });
+  expect(await w.send('GET', '/health/ready')).toMatchObject({ status: 200, body: { status: 'ready' } });
   const feed = await w.send('GET', '/api/v1/feed?scope=global');
   expect(feed.status).toBe(200);
   expect(checkResponse('GET', '/api/v1/feed', feed)).toBe('valid');
