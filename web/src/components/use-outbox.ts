@@ -90,7 +90,12 @@ export function useOutboxOps(
       if (!active || mine !== generation) return;
       setOps(rows);
       if (document.hidden || !liveRef.current(rows)) pause();
-      else stopTicker ??= services.ticker.every(OUTBOX_REFRESH_MS, () => refresh());
+      else
+        stopTicker ??= services.ticker.every(OUTBOX_REFRESH_MS, () => {
+          // showLocal starts it again once the refresh has ended, however long the server made it wait.
+          pause();
+          refresh();
+        });
     };
     // A failed refresh keeps the last locally available rows.
     const refresh = (returned = false) =>
@@ -105,8 +110,9 @@ export function useOutboxOps(
     catchUp.current = () => refresh(true);
     const unsubscribe = outbox.subscribe(() => void showLocal().catch(() => undefined));
     document.addEventListener('visibilitychange', onVisibilityChange);
-    if (document.hidden) void showLocal().catch(() => undefined);
-    else refresh();
+    // No refresh ends soon in these two cases, and the local rows are there.
+    if (document.hidden || outbox.paused) void showLocal().catch(() => undefined);
+    if (!document.hidden) refresh();
     return () => {
       active = false;
       unsubscribe();
