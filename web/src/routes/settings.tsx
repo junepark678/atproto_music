@@ -24,6 +24,7 @@ import { ErrorState, LoadingState, SignInPrompt } from '../components/state-view
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
 import type { OutboxOperation } from '../outbox/overlay';
 import { useAppState } from '../state/store';
+import { detectedTimeZone, setTimeZonePreference, supportedTimeZones, timeZonePreference } from '../state/time-zone';
 
 export const EXPORT_FILENAME = 'music-export.json';
 
@@ -47,6 +48,35 @@ export default function Settings() {
       ) : (
         <SignedInSettings did={session.did} onSignedOut={() => setSignedOut(true)} />
       )}
+      <TimeZoneSection />
+    </section>
+  );
+}
+
+export function TimeZoneSection() {
+  return (
+    <section aria-labelledby="time-zone-title">
+      <h2 id="time-zone-title">Time zone</h2>
+      <div class="field">
+        <label for="time-zone">Display time zone</label>
+        <select
+          id="time-zone"
+          aria-describedby="time-zone-hint"
+          value={timeZonePreference.value}
+          onChange={(event) => setTimeZonePreference(event.currentTarget.value)}
+        >
+          <option value="auto">Automatic (browser: {detectedTimeZone()})</option>
+          {supportedTimeZones().map((zone) => (
+            <option value={zone} key={zone}>
+              {zone}
+            </option>
+          ))}
+        </select>
+        <span class="field-hint" id="time-zone-hint">
+          Times across the app are shown in this zone. Saved in this browser only.
+        </span>
+      </div>
+      <p role="status">Example: {formatLocalTimeMs(Date.now(), { zone: true })}</p>
     </section>
   );
 }
