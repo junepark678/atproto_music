@@ -228,6 +228,8 @@ async function world(o: WorldOptions = {}) {
     as,
     pds,
     plc,
+    doh,
+    key: keys.alice,
     revocations,
     secrets,
     state,
@@ -587,6 +589,47 @@ describe('the auth routes', () => {
     expect(reauth.status).toBe(200);
     expect(contract('GET', '/api/v1/auth/session', reauth)).toBe('valid');
     expect((reauth.body as { status: string }).status).toBe('reauth_required');
+  });
+
+  it('a renamed account that signs in again has its new handle in the session at once, without a resolver read per session request', async () => {
+    const w = await world();
+    const alice = await w.addUser(ALICE, 'alice');
+    await w.signIn(alice);
+    const stored = () => w.db.one<{ handle: string | null }>('SELECT handle FROM users WHERE did = ?', ALICE)?.handle;
+    const sessionHandle = async (token: string) => {
+      const r = await read(await w.sessionGet(token));
+      expect(contract('GET', '/api/v1/auth/session', r)).toBe('valid');
+      return (r.body as { handle: string | null }).handle;
+    };
+    const rename = (handle: string): User => {
+      w.plc.register(ALICE, { signingKey: w.key, pds: w.pds.origin, handle });
+      w.doh.setTxt(`_atproto.${handle}`, [`did=${ALICE}`]);
+      w.as.addAccount(ALICE, { handle });
+      return { ...alice, handle };
+    };
+
+    // What the daily identity sweep left behind before the rename.
+    w.db.run("UPDATE users SET handle = 'alice.test' WHERE did = ?", ALICE);
+    const renamed = await w.signIn(rename('renamed.test'));
+    w.advance(10 * 60_000); // the identity cache has expired
+    const before = w.calls.entries.length;
+    expect(await sessionHandle(renamed)).toBe('renamed.test');
+    expect(w.calls.entries.length).toBe(before);
+    expect(stored()).toBe('renamed.test');
+
+    // The handle lookup of the callback fails: the former handle is not shown either.
+    const third = rename('third.test');
+    const { authorizeUrl, binding } = await w.begin(third.handle);
+    const back = await w.browse(authorizeUrl);
+    w.state.intercept = (req) =>
+      new URL(req.url).hostname === 'cloudflare-dns.com' && req.method === 'GET'
+        ? Promise.reject(new DOMException('The operation timed out.', 'TimeoutError'))
+        : null;
+    const answer = await read(await w.callback(back, binding));
+    expect(answer.status).toBe(303);
+    expect(await sessionHandle(cookieValue(answer.cookies, SESSION_COOKIE) as string)).toBeNull();
+    w.state.intercept = null;
+    expect(stored()).toBeNull();
   });
 
   it('GET /api/v1/auth/session renews after 24 hours and enforces a separate untouched cookie at its renewed expiry', async () => {

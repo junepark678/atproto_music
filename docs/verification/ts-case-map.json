@@ -1411,6 +1411,7 @@
       "target": "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack",
       "also": [
         "web/test/routes/signin.test.tsx › shows the handle of the session while the new account has no profile yet",
+        "worker/test/node/http/auth.test.ts › a renamed account that signs in again has its new handle in the session at once, without a resolver read per session request",
         "web/test/routes/shell.test.tsx › shows server session identity and the re-sign-in notice without browser OAuth state",
         "worker/test/node/journey/web-journey.test.ts › sign-in through the fake AS, POST /api/v1/scrobbles, operation succeeded, record indexed and visible in /api/v1/users/{did}/scrobbles"
       ]

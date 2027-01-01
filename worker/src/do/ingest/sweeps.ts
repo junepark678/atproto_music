@@ -75,7 +75,7 @@ import { isHandle, normalizeHandle } from '@atmusic/core/syntax';
 import type { ModuleDeps } from '../contracts';
 import type { Db } from '../db';
 import { schedule } from '../timers';
-import { isSuppressed, loadUser } from '../write/account-state';
+import { isSuppressed, loadUser, storeVerifiedHandle } from '../write/account-state';
 import { incrementCounter } from '../write/keys';
 import {
   checkStatus,
@@ -108,7 +108,6 @@ export const HANDLE_RECHECK_INTERVAL_MS = DAY_MS;
 export const HANDLE_RECHECK_COST = 4;
 export const PDS_MIGRATION_REASON = 'pds_migration';
 
-export const HANDLE_CONFLICT_COUNTER = 'handle_conflict';
 export const HANDLE_CLEARED_COUNTER = 'handle_cleared';
 export const IDENTITY_SWEEP_FAILED_COUNTER = 'identity_sweep_failed';
 export const PDS_CHANGED_COUNTER = 'pds_changed';
@@ -487,20 +486,9 @@ export async function checkIdentity(
       return { outcome: 'cleared', pdsChanged };
     }
 
-    // A verified handle names one account: clear an older holder first (unique index).
-    const holder = db.one<{ did: string }>('SELECT did FROM users WHERE handle = ? AND did != ?', verdict.handle, did);
-    if (holder !== null) {
-      db.run('UPDATE users SET handle = NULL WHERE did = ?', holder.did);
-      incrementCounter(db, HANDLE_CONFLICT_COUNTER, '');
-    }
-    db.run(
-      'UPDATE users SET pds = ?, handle = ?, handle_checked_at_ms = ? WHERE did = ?',
-      storePds,
-      verdict.handle,
-      now,
-      did,
-    );
-    return { outcome: 'verified', handle: verdict.handle, pdsChanged, cleared: holder?.did ?? null };
+    const cleared = storeVerifiedHandle(db, did, verdict.handle);
+    db.run('UPDATE users SET pds = ?, handle_checked_at_ms = ? WHERE did = ?', storePds, now, did);
+    return { outcome: 'verified', handle: verdict.handle, pdsChanged, cleared };
   });
 }
 

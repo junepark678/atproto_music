@@ -53,7 +53,9 @@
 //      snapshot (imports wait for its indexing_state, §11.2). A `busy` answer
 //      (the queue_full condition) is not an error: the import timer or the
 //      outbox's first write admits the DID later. An admitted DID's snapshot
-//      timer is armed at once (`IndexRpc.ensureRunning`).
+//      timer is armed at once (`IndexRpc.ensureRunning`). The handle of the
+//      binding check replaces `users.handle`, so a renamed account is not
+//      shown under its former handle until the next identity sweep.
 //   4. A web session (`__Host-atmusic_session`, bff/sessions.ts) and 303 to
 //      `/`. (The contract's closed AuthStartInput carries no `returnTo`, so
 //      the redirect is always `/`.)
@@ -61,8 +63,9 @@
 // **auth/session** (cookie; no CSRF on GET): `{did, handle, username,
 // csrfToken, status, expiresAt}`, `Cache-Control: no-store`, plus the
 // renewal Set-Cookie when the session was renewed. `handle` is the verified
-// handle the index holds (`users.handle`), else the identity module's cached
-// verified handle, else null; `status` is `active` while the account's OAuth
+// handle the index holds (`users.handle`, which every sign-in and the daily
+// identity sweep refresh), else the identity module's cached verified handle,
+// else null; `status` is `active` while the account's OAuth
 // session is usable and `reauth_required` otherwise.
 //
 // **auth/logout** (cookie plus CSRF): deletes this web session, or every web
@@ -103,7 +106,7 @@
 // `options.oauth`.
 
 import type { DeadlineTimer } from '@atmusic/atproto/net/safe-fetch';
-import { isDisallowedHandleTld, isHandle } from '@atmusic/core/syntax';
+import { isDisallowedHandleTld, isHandle, normalizeHandle } from '@atmusic/core/syntax';
 import { fromMs, toDto } from '@atmusic/core/timestamp';
 import type { Revocations } from '../app/revocations';
 import { clientMetadataFor } from '../bff/client-metadata';
@@ -119,6 +122,7 @@ import { hashToken, newOAuthBindingToken } from '../crypto/tokens';
 import type { Logger } from '../do/contracts';
 import type { Db } from '../do/db';
 import { admit } from '../do/ingest/admission';
+import { storeVerifiedHandle } from '../do/write/account-state';
 import { rateKeyOf } from '../node/client-ip';
 import type { Feature, FeatureContext } from '../node/compose';
 import { createPolicyFetch } from '../node/policy-fetch';
@@ -396,10 +400,12 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
 
   let did: string;
   let verifiedHandle: string | null;
+  let startedFrom: string | null;
   try {
     const result = await auth.oauth.callback(params, { bindingHash: binding === null ? null : hashToken(binding) });
     did = result.did;
     verifiedHandle = result.handle;
+    startedFrom = result.startedFrom;
   } catch (error) {
     if (!(error instanceof OAuthFlowError)) {
       log.log('error', 'oauth_callback_failed', { requestId: ctx.requestId, error: errorName(error) });
@@ -429,6 +435,7 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     ensureAccount({ db, clock }, { did, verifiedHandle });
     const admitted = admit(db, did, 'notify', clock.nowMs());
     if (admitted.status === 'busy') log.log('info', 'signin_admission_deferred', { did, reason: admitted.reason });
+    recordSignInHandle(db, did, verifiedHandle, startedFrom);
     if (admitted.status === 'admitted') await armSnapshot(ctx, log);
     const issued = auth.sessions.create(did);
     log.log('info', 'signed_in', { requestId: ctx.requestId, did, admission: admitted.status });
@@ -437,6 +444,18 @@ export async function getOAuthCallback(req: Request, ctx: RequestCtx): Promise<R
     // No session cookie; the login-binding cookie is still cleared.
     log.log('error', 'oauth_callback_failed', { requestId: ctx.requestId, did, error: errorName(error) });
     return withCookies(toErrorResponse(error, ctx.requestId), clear);
+  }
+}
+
+/**
+ * Bring `users.handle` up to date with the sign-in. Without a verified handle
+ * (also a failed lookup), a stored one stays only if the sign-in started from
+ * it: auth/start verified that one, so any other is a former handle.
+ */
+function recordSignInHandle(db: Db, did: string, verified: string | null, startedFrom: string | null): void {
+  if (verified !== null && isHandle(verified)) storeVerifiedHandle(db, did, normalizeHandle(verified));
+  else if (startedFrom !== null) {
+    db.run('UPDATE users SET handle = NULL WHERE did = ? AND handle != ?', did, startedFrom);
   }
 }
 

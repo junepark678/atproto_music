@@ -89,15 +89,31 @@ describe('web/test/routes/signin.test.tsx', () => {
 
   it('shows the handle of the session while the new account has no profile yet', async ({ signal }) => {
     let reads = 0;
+    let status = 404;
     const { root, state, cleanup } = mountOwned(ownTest(signal), '/feed', async (input) => {
       if (!new URL(String(input), 'https://music.test').pathname.endsWith('/profile')) return undefined;
       reads++;
-      return Response.json({ error: { code: 'not_found', message: 'missing', requestId: 'r1' } }, { status: 404 });
+      const code = status === 404 ? 'not_found' : 'not_ready';
+      return Response.json({ error: { code, message: 'missing', requestId: 'r1' } }, { status });
     });
     setSession(state, { ...SESSION, handle: 'alice.test' });
     await vi.waitFor(() => expect(reads).toBe(1));
     await new Promise((done) => setTimeout(done, 20));
-    expect(root.querySelector('.session-identity .handle')?.textContent).toBe('@alice.test');
+    const shell = () => root.querySelector('.session-identity')?.textContent;
+    expect(shell()).toContain('@alice.test');
+
+    // Renamed and signed in again while the profile cannot be read.
+    status = 503;
+    setSession(state, { ...SESSION, handle: 'renamed.test', csrfToken: 'csrf-renamed' });
+    await vi.waitFor(() => expect(reads).toBe(2));
+    await new Promise((done) => setTimeout(done, 20));
+    expect(shell()).toContain('@renamed.test');
+    expect(shell()).not.toContain('alice.test');
+    setSession(state, { ...SESSION, handle: null, csrfToken: 'csrf-unverified' });
+    await vi.waitFor(() => expect(reads).toBe(3));
+    await new Promise((done) => setTimeout(done, 20));
+    expect(shell()).toContain('your account');
+    expect(root.textContent).not.toContain('did:');
     cleanup();
   });
 

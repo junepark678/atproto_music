@@ -853,6 +853,7 @@
      "worker/test/node/http/auth.test.ts › POST /api/v1/auth/start with a foreign or duplicate Origin is 403 csrf_failed and stores no state; a valid start sets __Host-atmusic_oauth with HttpOnly, Secure, SameSite=Lax, Path=/ and Max-Age=600",
      "worker/test/node/http/auth.test.ts › a callback URL replayed from another cookie jar, or sent without __Host-atmusic_oauth, is 403 oauth_binding_mismatch, stores no session and sets no session cookie",
      "worker/test/node/http/auth.test.ts › stale state, AS denial, wrong issuer and wrong subject fail at the callback boundary without adding sessions or writes",
+     "worker/test/node/http/auth.test.ts › a renamed account that signs in again has its new handle in the session at once, without a resolver read per session request",
      "worker/test/node/http/auth.test.ts › a refused callback sends a page load to /signin with a short code and every other client the JSON refusal, with the same cookies and stored rows",
      "worker/test/node/http/auth.test.ts › under the allowlist policy a DID outside ATMUSIC_SIGNIN_DIDS is 403 signin_not_allowed at start and at the callback, its OAuth session is revoked and nothing is stored",
      "worker/test/node/http/auth.test.ts › a first sign-in of a DID with zero records admits it for indexing and its snapshot sets indexing_state current",

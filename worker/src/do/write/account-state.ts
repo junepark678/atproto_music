@@ -19,6 +19,10 @@ import { toMs } from '@atmusic/core/timestamp';
 import type { AccountStatus, UserRow } from '../contracts';
 import type { Db } from '../db';
 import { noteIndexed } from '../status';
+import { incrementCounter } from './keys';
+
+/** A verified handle moved from another account to the one it verifies for now. */
+const HANDLE_CONFLICT_COUNTER = 'handle_conflict';
 
 export function loadUser(db: Db, did: string): UserRow | null {
   return db.one<UserRow>('SELECT * FROM users WHERE did = ?', did);
@@ -26,6 +30,24 @@ export function loadUser(db: Db, did: string): UserRow | null {
 
 export function isSuppressed(db: Db, did: string): boolean {
   return db.one<{ did: string }>('SELECT did FROM suppression WHERE did = ?', did) !== null;
+}
+
+/**
+ * Store the verified `handle` (lowercase) of a known `did`. A handle names at
+ * most one account (unique index `users_verified_handle`), the one it verifies
+ * for now, so an older holder is cleared first; returns that holder's DID.
+ */
+export function storeVerifiedHandle(db: Db, did: string, handle: string): string | null {
+  return db.tx(() => {
+    if (loadUser(db, did) === null) return null;
+    const holder = db.one<{ did: string }>('SELECT did FROM users WHERE handle = ? AND did != ?', handle, did);
+    if (holder !== null) {
+      db.run('UPDATE users SET handle = NULL WHERE did = ?', holder.did);
+      incrementCounter(db, HANDLE_CONFLICT_COUNTER, '');
+    }
+    db.run('UPDATE users SET handle = ? WHERE did = ?', handle, did);
+    return holder?.did ?? null;
+  });
 }
 
 /** Reserve the next global generation (strictly greater than every earlier one). */
