@@ -721,6 +721,7 @@ describe('the confidential OAuth client', () => {
       const before = w.as.sessions(alice.did)[0]!.accessToken;
       w.advance(3_600_000 + 60_000); // past the access token's expiry and the library's leeway
       const mark = w.as.calls.entries.length;
+      const tokenMark = w.asRequests('/oauth/token').length;
       const sessions = await Promise.all(Array.from({ length: 10 }, () => svc.restore(alice.did)));
       const asSession = w.as.sessions(alice.did)[0]!;
       expect(sessions).toHaveLength(10);
@@ -728,10 +729,30 @@ describe('the confidential OAuth client', () => {
       expect(w.tokenSuccesses(mark)).toBe(1);
       expect(asSession.accessToken).not.toBe(before);
       expect(w.storedSession(alice.did)?.tokenSet.access_token).toBe(asSession.accessToken);
+      expect(w.as.introspect(before)).toMatchObject({ active: false, reason: 'rotated' });
+      expect(w.as.introspect(asSession.accessToken)).toMatchObject({ active: true, sub: alice.did });
       // Each restored handle must work with the rotated token; the PDS no longer accepts the old access token.
+      const pdsAuthorizations: Array<string | null> = [];
+      w.oauthObserver = (req) => {
+        if (new URL(req.url).pathname.endsWith('/com.atproto.repo.createRecord')) {
+          pdsAuthorizations.push(req.headers.get('authorization'));
+        }
+      };
       const writes = await Promise.all(sessions.map((session, i) => w.writeScrobble(session, i + 1)));
       expect(writes.map((response) => response.status)).toEqual(Array(10).fill(200));
+      expect(pdsAuthorizations).toHaveLength(20);
+      expect(pdsAuthorizations).toEqual(Array(20).fill(`DPoP ${asSession.accessToken}`));
       expect(w.as.sessions(alice.did)[0]!.refreshCount).toBe(1);
+      // Restores and writes together: one refresh, asked twice because the first proof carried a stale nonce.
+      const refreshes = w.asRequests('/oauth/token').slice(tokenMark);
+      expect(refreshes.map((r) => r.status)).toEqual([400, 200]);
+      const [challenged, answered] = refreshes.map((r) => ({
+        refreshToken: form(r.body).get('refresh_token'),
+        nonce: decodeJwt(r.headers.get('dpop') ?? '')?.payload.nonce,
+      }));
+      expect(challenged!.refreshToken).toBe(answered!.refreshToken);
+      expect(answered!.nonce).toBeTypeOf('string');
+      expect(challenged!.nonce).not.toBe(answered!.nonce);
       expect(w.as.revocations).toEqual([]);
     });
   });
