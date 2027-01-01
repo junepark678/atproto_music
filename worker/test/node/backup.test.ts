@@ -4,6 +4,7 @@
 // pre-migration backup at startup, backups under load, the free-space floor
 // and the revocation journal's truncation.
 
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
@@ -19,7 +20,7 @@ import {
 } from 'node:fs';
 import * as http from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import * as sqlite from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { type FixtureTransport, routerTransport } from '@atmusic/atproto/test-support/router-transport';
@@ -384,19 +385,37 @@ describe('backups', () => {
   it('while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check', async () => {
     const app = await startApp();
     const db: SqliteDb = app.db;
-    db.run('CREATE TABLE load_rows (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)');
-    db.run('CREATE TABLE load_total (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), n INTEGER NOT NULL)');
-    db.run('INSERT INTO load_total (singleton, n) VALUES (1, 0)');
+    const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa';
+    const padding = 'x'.repeat(3_800);
+    const insertListen = (index: number) => {
+      const rkey = `write${String(index).padStart(4, '0')}`;
+      const track = `Snapshot Track ${index}${index <= 2_500 ? ` ${padding}` : ''}`;
+      db.run(
+        `INSERT INTO scrobbles (uri, cid, did, rkey, revision, artist, track, album, listened_at, created_at,
+          indexed_at, artist_key, track_key) VALUES (?, ?, ?, ?, '3l', 'Snapshot Artist', ?, NULL,
+          '2026-01-15T11:00:00.000000000Z', '2026-01-15T11:00:00Z', '2026-01-15T11:00:00Z', 'snapshot artist', ?)`,
+        `at://${did}/com.example.atmusic.scrobble/${rkey}`,
+        `bafyrestore${index}`,
+        did,
+        rkey,
+        track,
+        track.toLowerCase(),
+      );
+    };
+    db.run(
+      "INSERT INTO users (did, joined_at, active, account_status, indexing_state) VALUES (?, '2026-01-15T10:00:00Z', 1, 'active', 'current')",
+      did,
+    );
     // About 2,500 pages: at a rate of 20 pages per step, well over 100 steps
     // (a lower rate than production's 100 keeps the fixture small).
     db.tx(() => {
-      for (let i = 0; i < 2_500; i++) db.run('INSERT INTO load_rows (payload) VALUES (randomblob(3900))');
-      db.run('UPDATE load_total SET n = 2500');
+      for (let i = 1; i <= 2_500; i++) insertListen(i);
+      db.run('UPDATE users SET stats_version = 2500 WHERE did = ?', did);
     });
     const write = () =>
       db.tx(() => {
-        db.run('INSERT INTO load_rows (payload) VALUES (randomblob(16))');
-        db.run('UPDATE load_total SET n = n + 1');
+        insertListen(writes + 2_501);
+        db.run('UPDATE users SET stats_version = stats_version + 1 WHERE did = ?', did);
       });
 
     const notes: string[] = [];
@@ -460,15 +479,65 @@ describe('backups', () => {
     expect(watchdogDuring).toBeGreaterThan(0);
     expect(watchdog.report().sent).toBeGreaterThan(0);
     // The live database has every write.
-    expect(db.one<{ n: number }>('SELECT n FROM load_total')?.n).toBe(3_500);
-    expect(db.one<{ n: number }>('SELECT count(*) AS n FROM load_rows')?.n).toBe(3_500);
-    // The copy is one consistent commit: its counter equals its row count.
+    expect(db.one<{ stats_version: number }>('SELECT stats_version FROM users WHERE did = ?', did)?.stats_version).toBe(
+      3_500,
+    );
+    expect(db.one<{ n: number }>('SELECT count(*) AS n FROM scrobbles WHERE did = ?', did)?.n).toBe(3_500);
+    // The copy is one consistent commit: its projection version equals its row count.
     const path = outcome.status === 'ok' ? outcome.path : '';
-    const [total] = readCopy<{ n: number }>(path, 'SELECT n FROM load_total');
-    const [rows] = readCopy<{ n: number }>(path, 'SELECT count(*) AS n FROM load_rows');
-    expect(total?.n).toBe(rows?.n);
-    expect(total?.n).toBeGreaterThanOrEqual(2_500);
+    const [version] = readCopy<{ stats_version: number }>(path, 'SELECT stats_version FROM users');
+    const [rows] = readCopy<{ n: number }>(path, 'SELECT count(*) AS n FROM scrobbles');
+    expect(version?.stats_version).toBe(rows?.n);
+    expect(version?.stats_version).toBeGreaterThanOrEqual(2_500);
     expect(await integrityCheckInWorker(path)).toEqual(['ok']);
+
+    const restoreRoot = join(app.dir, 'restore');
+    const restoreState = join(restoreRoot, 'state');
+    mkdirSync(restoreState, { recursive: true, mode: 0o700 });
+    const fakeBin = join(restoreRoot, 'bin');
+    mkdirSync(fakeBin, { recursive: true, mode: 0o700 });
+    const fakeSystemctl = join(fakeBin, 'systemctl');
+    writeFileSync(
+      fakeSystemctl,
+      '#!/usr/bin/env node\nconst [verb, ...units] = process.argv.slice(3);\nif (verb === "is-active") { process.stdout.write(units.map(() => "inactive").join("\\n") + "\\n"); process.exit(3); }\nif (verb === "stop" || verb === "start") process.exit(0);\nprocess.exit(1);\n',
+      { mode: 0o700 },
+    );
+    chmodSync(fakeSystemctl, 0o700);
+    const secretsPath = join(restoreRoot, 'secrets.json');
+    writeFileSync(secretsPath, JSON.stringify(testSecretsDocument()), { mode: 0o600 });
+    const restoredPath = join(restoreState, 'atmusic.db');
+    const restore = spawnSync(
+      process.execPath,
+      [
+        resolve('node_modules/tsx/dist/cli.mjs'),
+        'scripts/admin/restore.ts',
+        '--db',
+        restoredPath,
+        '--state-dir',
+        restoreState,
+        '--secrets',
+        secretsPath,
+        '--accept-loss',
+        '--no-ready-check',
+        path,
+      ],
+      {
+        cwd: resolve('.'),
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ''}`, HOME: join(restoreRoot, 'home') },
+        timeout: 30_000,
+      },
+    );
+    expect(restore.status, `${restore.stdout}\n${restore.stderr}`).toBe(0);
+    expect(await integrityCheckInWorker(restoredPath)).toEqual(['ok']);
+    const restoredRows = readCopy<{ rkey: string }>(restoredPath, 'SELECT rkey FROM scrobbles ORDER BY rkey');
+    const [restoredVersion] = readCopy<{ stats_version: number }>(restoredPath, 'SELECT stats_version FROM users');
+    expect(restoredRows.length).toBe(restoredVersion?.stats_version);
+    expect(restoredRows.map((row) => row.rkey)).toEqual(
+      Array.from({ length: restoredRows.length }, (_, index) => `write${String(index + 1).padStart(4, '0')}`),
+    );
+    expect(restoredRows.length).toBeGreaterThanOrEqual(2_500);
+    expect(restoredRows.length).toBeLessThanOrEqual(3_500);
   }, 60_000);
 
   it('with free space below the database size plus ATMUSIC_MIN_FREE_BYTES the backup writes no file, records a failed backup_runs row with error low_disk, and adminStatus reports it', async () => {

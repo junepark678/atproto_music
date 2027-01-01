@@ -6,11 +6,15 @@
 // process would.
 
 import { canonicalDigest } from '@atmusic/core/canonical';
+import { fromMs } from '@atmusic/core/timestamp';
 import { expect, it } from 'vitest';
 import type { OperationRow } from '../../../src/app/rows';
+import { followCounts, followers, following } from '../../../src/do/read/follows';
+import { applyRecordProof } from '../../../src/do/write/apply-record';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
 import { enqueueFollow } from '../../../src/outbox/follow-ops';
 import { acceptListens } from '../../../src/outbox/ingress';
+import { proofAt } from '../../write/support';
 import {
   CREATE,
   DELETE,
@@ -19,6 +23,7 @@ import {
   type Harness,
   HEAD,
   listenInput,
+  PREFIX,
   PUT,
   remoteRecord,
   remoteRecords,
@@ -188,8 +193,10 @@ it('crash before send: operation resumes with same rkey', async () => {
   });
 });
 
-it('crash after follow createRecord before local ack reconciles to one record at the deterministic rkey', async () => {
+it('crash after follow createRecord before local ack reconciles one indexed Alice to Bob edge, both counts and both public lists', async () => {
   await withHarness(async (h) => {
+    h.seedUser(h.alice);
+    h.seedUser(h.bob);
     const r = await enqueueFollow(h.m, { did: h.alice, subject: h.bob, origin: 'web' });
     if (!r.ok) throw new Error(JSON.stringify(r.reason));
     const crashed = h.writers.crashOn(CREATE, 'after_commit');
@@ -200,5 +207,26 @@ it('crash after follow createRecord before local ack reconciles to one record at
     const records = await remoteRecords(h.kit, 'Alice', FOLLOW);
     expect(records.map((x) => x.rkey)).toEqual([r.operation.rkey]);
     expect(h.op(r.operation.id)).toMatchObject({ state: 'succeeded', result_cid: records[0]!.cid });
+    if (typeof r.operation.rkey !== 'string') throw new Error('follow operation has no allocated rkey');
+    const proof = await proofAt(h.kit.repos.Alice, FOLLOW, r.operation.rkey);
+    const nowNs = fromMs(h.kit.clock.nowMs());
+    expect(h.db.tx(() => applyRecordProof(h.db, proof, { prefix: PREFIX, nowNs, receiptNs: nowNs }))).toMatchObject({
+      outcome: 'applied',
+    });
+    expect(h.db.all('SELECT uri, actor, subject FROM follows')).toEqual([
+      { uri: `at://${h.alice}/${FOLLOW}/${r.operation.rkey}`, actor: h.alice, subject: h.bob },
+    ]);
+    expect(followCounts(h.db, h.alice)).toEqual({ followerCount: 0, followingCount: 1 });
+    expect(followCounts(h.db, h.bob)).toEqual({ followerCount: 1, followingCount: 0 });
+    const aliceFollowing = following(h.m, { did: h.alice, limit: 10 });
+    const bobFollowers = followers(h.m, { did: h.bob, limit: 10 });
+    expect(aliceFollowing.rows.map(({ actor, subject }) => ({ actor, subject }))).toEqual([
+      { actor: h.alice, subject: h.bob },
+    ]);
+    expect(bobFollowers.rows.map(({ actor, subject }) => ({ actor, subject }))).toEqual([
+      { actor: h.alice, subject: h.bob },
+    ]);
+    expect(aliceFollowing.hasMore).toBe(false);
+    expect(bobFollowers.hasMore).toBe(false);
   });
 });

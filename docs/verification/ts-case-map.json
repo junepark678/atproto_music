@@ -561,7 +561,10 @@
     },
     {
       "case": "M3.2.3/five_retries",
-      "target": "worker/test/node/http/writes.test.ts › five identical POSTs with one Idempotency-Key, two of them after the operation succeeded, return one operation and the fake PDS holds one record"
+      "target": "worker/test/node/http/writes.test.ts › five identical POSTs with one Idempotency-Key, two of them after the operation succeeded, return one operation and the fake PDS holds one record",
+      "also": [
+        "scripts/test/node-recovery.test.ts › five_retries: five identical POSTs around an unacknowledged create and restart keep one operation, rkey, PDS record and listen"
+      ]
     },
     {
       "case": "M3.3.1/wrong_owner",
@@ -985,7 +988,7 @@
     },
     {
       "case": "M5.3.1/restart_follow",
-      "target": "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome",
+      "target": "worker/test/node/outbox/recovery.test.ts › crash after follow createRecord before local ack reconciles one indexed Alice to Bob edge, both counts and both public lists",
       "also": [
         "packages/core/test/record-key.test.ts › followRkey equals follow_rkeys.json"
       ]
@@ -1082,8 +1085,9 @@
     },
     {
       "case": "M5.4.3/durable_delete",
-      "target": "worker/test/write/apply-record.test.ts › older revision proof after newer delete is noop (no resurrection)",
+      "target": "scripts/test/node-recovery.test.ts › durable_delete: a previously absent record and a delete still awaiting PDS acknowledgement stay hidden across restart",
       "also": [
+        "worker/test/write/apply-record.test.ts › older revision proof after newer delete is noop (no resurrection)",
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume",
         "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome"
       ]
@@ -1227,7 +1231,8 @@
     },
     {
       "case": "M6.3.1/backup_during_write",
-      "target": "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check"
+      "target": "worker/test/node/backup.test.ts › while a rate-limited backup runs, 1,000 committed writes and an HTTP request are served and WATCHDOG=1 is still sent, and the copy is a consistent snapshot that passes integrity_check",
+      "note": "The test restores that same copy through the real restore CLI into a fresh state directory, then checks integrity and the consistent prefix by comparing scrobbles with users.stats_version."
     },
     {
       "case": "M6.3.1/restore_state",
@@ -1239,7 +1244,10 @@
     },
     {
       "case": "M6.3.1/wrong_key",
-      "target": "scripts/test/restore.test.ts › restoring with secrets that lack the backup's encryption key id starts the server, marks undecryptable sessions reauth_required and prints no ciphertext or key material"
+      "target": "scripts/test/restore.test.ts › restoring with secrets that lack the backup's encryption key id starts the server, marks undecryptable sessions reauth_required and prints no ciphertext or key material",
+      "also": [
+        "scripts/test/restore.test.ts › wrong_key_bytes: an existing encryption key id with different bytes fails decryption without altering sealed data, and the right key restores it afterward"
+      ]
     },
     {
       "case": "M6.3.2/export_owner",
@@ -1304,7 +1312,7 @@
         "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database",
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume"
       ],
-      "note": "The guarded e2e.mjs child runs against deterministic OAuth/PDS fixtures; the journey takes an online backup through the child’s admin socket, SIGKILLs it, invokes scripts/admin/restore.ts with controlled systemd, then restarts the child and verifies exact remote, restored-index, operation, revocation and checkpoint outcomes."
+      "note": "The guarded e2e.mjs child runs against deterministic OAuth/PDS fixtures; the journey takes an online backup through the child’s admin socket, SIGKILLs it, invokes scripts/admin/restore.ts with controlled systemd, then restarts the child and verifies exact remote, restored-index, operation, revocation and checkpoint outcomes. A fixture commit for the post-backup create is replayed after restore, and Alice’s public history, global feed and stats are compared with her PDS records."
     },
     {
       "case": "M6.4.2/unrun_gate",

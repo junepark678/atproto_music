@@ -147,6 +147,12 @@ async function world() {
     query?: Record<string, string>;
     reached: (request: Wire) => void;
   } | null = null;
+  let pausedBefore: {
+    nsid: string;
+    reached: (request: Wire) => void;
+    gate: Promise<boolean>;
+    release: (dispatch: boolean) => void;
+  } | null = null;
   const command = <T = unknown>(action: string, extra: Record<string, unknown> = {}): Promise<T> => {
     if (action === 'events' && Array.isArray(extra.commits))
       jetstreamCommits.push(...(extra.commits as CommitResult[]));
@@ -202,6 +208,13 @@ async function world() {
       if (m.type === 'request') {
         const child = proc;
         void (async () => {
+          const requestUrl = new URL(m.url);
+          if (pausedBefore && requestUrl.pathname === `/xrpc/${pausedBefore.nsid}`) {
+            const hold = pausedBefore;
+            pausedBefore = null;
+            hold.reached(m);
+            if (!(await hold.gate)) return;
+          }
           const response = await router(
             new Request(m.url, {
               method: m.method,
@@ -347,6 +360,18 @@ async function world() {
       return new Promise<Wire>((reached) => {
         paused = { nsid, ...match, reached };
       });
+    },
+    pauseBefore(nsid: string) {
+      let reached!: (request: Wire) => void;
+      let release!: (dispatch: boolean) => void;
+      const reachedRequest = new Promise<Wire>((resolve) => {
+        reached = resolve;
+      });
+      const gate = new Promise<boolean>((resolve) => {
+        release = resolve;
+      });
+      pausedBefore = { nsid, reached, gate, release };
+      return { reached: reachedRequest, release };
     },
     async stop(signal: 'SIGKILL' | 'SIGTERM') {
       proc.kill(signal);
@@ -987,6 +1012,183 @@ async function cursorFaultJourney() {
   }
 }
 
+it('five_retries: five identical POSTs around an unacknowledged create and restart keep one operation, rkey, PDS record and listen', async () => {
+  const w = await world();
+  try {
+    await w.start();
+    await w.signIn();
+    const input = {
+      artist: 'Crash Retry Artist',
+      track: 'One Durable Listen',
+      listenedAt: new Date(NOW - 60_000).toISOString(),
+    };
+    const post = async () => w.send('POST', '/api/v1/scrobbles', input, 'five-retries-crash');
+    const first = await post();
+    expect(first.status).toBe(202);
+    const id = first.body.operation.id as string;
+    const queued = await w.inspect();
+    const initial = queued.operations?.find((row) => row.id === id);
+    expect(initial).toMatchObject({ state: 'queued', attempts: 0 });
+    const rkey = initial?.rkey;
+    expect(typeof rkey).toBe('string');
+
+    const beforeSend = await post();
+    expect(beforeSend.status).toBe(202);
+    expect(beforeSend.body.operation.id).toBe(id);
+
+    const heldCreate = w.pause('com.atproto.repo.createRecord');
+    const pumping = w.pump().catch(() => {});
+    const createRequest = await heldCreate;
+    expect(new URL(createRequest.url).pathname).toBe('/xrpc/com.atproto.repo.createRecord');
+    expect(await w.repo.list(SCROBBLE)).toHaveLength(1);
+    const during = await w.inspect();
+    expect(during.operations?.filter((row) => row.id === id)).toMatchObject([{ state: 'running', attempts: 1, rkey }]);
+
+    const whileUnacknowledged = await Promise.all([post(), post()]);
+    for (const response of whileUnacknowledged) {
+      expect(response.status).toBe(202);
+      expect(response.body.operation.id).toBe(id);
+    }
+    expect((await w.inspect()).operations?.filter((row) => row.id === id)).toHaveLength(1);
+    expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
+    await pumping;
+
+    await w.start();
+    const afterRestart = await post();
+    expect(afterRestart.status).toBe(202);
+    expect(afterRestart.body.operation.id).toBe(id);
+    const settled = await w.until(
+      (snapshot) => snapshot.operations?.some((row) => row.id === id && row.state === 'succeeded') === true,
+    );
+    expect(settled.operations?.filter((row) => row.id === id)).toMatchObject([
+      { state: 'succeeded', rkey, attempts: 2 },
+    ]);
+    const remote = await w.repo.list(SCROBBLE);
+    expect(remote).toHaveLength(1);
+    expect(remote.map((row) => row.rkey)).toEqual([rkey]);
+    expect(settled.scrobbles?.filter((row) => row.rkey === rkey)).toHaveLength(1);
+    const [history, feed, stats] = await Promise.all([
+      w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`),
+      w.send('GET', '/api/v1/feed?scope=global'),
+      w.send('GET', `/api/v1/users/${ALICE}/stats`),
+    ]);
+    const uri = `at://${ALICE}/${SCROBBLE}/${rkey}`;
+    expect(history.body.items.map((row: { uri: string }) => row.uri)).toEqual([uri]);
+    expect(feed.body.items.map((row: { uri: string }) => row.uri)).toEqual([uri]);
+    expect(stats.body.totalScrobbles).toBe(1);
+    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.createRecord', status: 200 })).toBe(1);
+    expect(await w.stop('SIGTERM')).toEqual({ code: 0, signal: null });
+  } finally {
+    await w.close();
+  }
+}, 120_000);
+
+it('durable_delete: a previously absent record and a delete still awaiting PDS acknowledgement stay hidden across restart', async () => {
+  const w = await world();
+  try {
+    await w.start();
+    await w.signIn();
+    const write = async (track: string, key: string) => {
+      const response = await w.send(
+        'POST',
+        '/api/v1/scrobbles',
+        { artist: 'Delete Recovery Artist', track, listenedAt: new Date(NOW - 60_000).toISOString() },
+        key,
+      );
+      expect(response.status).toBe(202);
+      const id = response.body.operation.id as string;
+      const indexed = await w.until(
+        (snapshot) =>
+          snapshot.operations?.some((row) => row.id === id && row.state === 'succeeded') === true &&
+          snapshot.scrobbles?.some((row) => row.track === track) === true,
+      );
+      const row = indexed.scrobbles?.find((item) => item.track === track);
+      if (!row) throw new Error(`missing indexed ${track} record`);
+      return { id, uri: row.uri as string };
+    };
+    const remove = async (uri: string) => {
+      const response = await w.send('DELETE', `/api/v1/scrobbles/${encodeURIComponent(uri)}`);
+      expect(response.status).toBe(202);
+      return response.body.operation.id as string;
+    };
+    const older = await write('Older Deleted Listen', 'delete-recovery-older');
+    const olderDelete = await remove(older.uri);
+    await w.until(
+      (snapshot) =>
+        snapshot.operations?.some((row) => row.id === olderDelete && row.state === 'succeeded') === true &&
+        snapshot.scrobbles?.every((row) => row.uri !== older.uri) === true &&
+        snapshot.record_state?.some((row) => row.uri === older.uri && row.state === 'absent') === true,
+    );
+    const pending = await write('Delete Still Running', 'delete-recovery-pending');
+    const pendingDelete = await remove(pending.uri);
+    const successfulDeletesBeforeHold = w.pds.calls.count({ nsid: 'com.atproto.repo.deleteRecord', status: 200 });
+    const initialHold = w.pauseBefore('com.atproto.repo.deleteRecord');
+    void w.pump().catch(() => {});
+    await initialHold.reached;
+    expect((await w.inspect()).operations?.find((row) => row.id === pendingDelete)).toMatchObject({
+      state: 'running',
+      attempts: 1,
+    });
+    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.deleteRecord', status: 200 })).toBe(successfulDeletesBeforeHold);
+    expect(await w.stop('SIGKILL')).toEqual({ code: null, signal: 'SIGKILL' });
+    initialHold.release(false);
+
+    const retryHold = w.pauseBefore('com.atproto.repo.deleteRecord');
+    await w.start();
+    const retry = (async () => {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const result = await Promise.race([retryHold.reached.then((request) => request), w.pump().then(() => null)]);
+        if (result !== null) return result;
+      }
+      throw new Error(`delete retry was not sent after restart\n${JSON.stringify(await w.inspect())}`);
+    })();
+    await retry;
+    const inProgress = await w.inspect();
+    expect(inProgress.operations?.find((row) => row.id === pendingDelete)).toMatchObject({
+      state: 'running',
+      attempts: 2,
+    });
+    expect(inProgress.record_state?.find((row) => row.uri === older.uri)).toMatchObject({ state: 'absent' });
+    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.deleteRecord', status: 200 })).toBe(successfulDeletesBeforeHold);
+    const readPublic = async () => {
+      const [history, feed, olderRecord, pendingRecord, stats] = await Promise.all([
+        w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`),
+        w.send('GET', '/api/v1/feed?scope=global'),
+        w.send('GET', `/api/v1/scrobbles/${encodeURIComponent(older.uri)}`),
+        w.send('GET', `/api/v1/scrobbles/${encodeURIComponent(pending.uri)}`),
+        w.send('GET', `/api/v1/users/${ALICE}/stats`),
+      ]);
+      expect(history.status).toBe(200);
+      expect(feed.status).toBe(200);
+      expect(history.body.items.map((item: { uri: string }) => item.uri)).not.toContain(older.uri);
+      expect(history.body.items.map((item: { uri: string }) => item.uri)).not.toContain(pending.uri);
+      expect(feed.body.items.map((item: { uri: string }) => item.uri)).not.toContain(older.uri);
+      expect(feed.body.items.map((item: { uri: string }) => item.uri)).not.toContain(pending.uri);
+      expect(olderRecord.status).toBe(404);
+      expect(pendingRecord.status).toBe(404);
+      expect(stats.body.totalScrobbles).toBe(0);
+    };
+    await readPublic();
+    retryHold.release(true);
+    await retry;
+    const done = await w.until(
+      (snapshot) =>
+        snapshot.operations?.some((row) => row.id === pendingDelete && row.state === 'succeeded') === true &&
+        snapshot.scrobbles?.every((row) => row.uri !== pending.uri) === true &&
+        snapshot.record_state?.some((row) => row.uri === pending.uri && row.state === 'absent') === true,
+    );
+    expect(done.scrobbles?.some((row) => row.uri === older.uri || row.uri === pending.uri)).toBe(false);
+    await readPublic();
+    expect(await w.repo.list(SCROBBLE)).toEqual([]);
+    expect(w.pds.calls.count({ nsid: 'com.atproto.repo.deleteRecord', status: 200 })).toBe(
+      successfulDeletesBeforeHold + 1,
+    );
+    expect(await w.stop('SIGTERM')).toEqual({ code: 0, signal: null });
+  } finally {
+    await w.close();
+  }
+}, 120_000);
+
 it('packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database', async () => {
   await cursorFaultJourney();
   const w = await world();
@@ -1359,11 +1561,16 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
       );
       expect(response.status).toBe(202);
       const id = response.body.operation.id as string;
-      await w.until((s) => s.operations?.some((row) => row.id === id && row.state === 'succeeded') === true);
+      await w.until(
+        (s) =>
+          s.operations?.some((row) => row.id === id && row.state === 'succeeded') === true &&
+          s.scrobbles?.some((row) => row.track === track) === true,
+      );
       return id;
     };
     const firstId = await submit('Before Backup', 'restore-before-backup');
     const checkpointBeforeBackup = (await w.inspect()).ingest_checkpoint?.[0]?.cursor;
+    if (typeof checkpointBeforeBackup !== 'number') throw new Error('missing Jetstream cursor before backup');
     const backupCode = await adminMain(['--socket', w.adminSocket(), 'backup'], {
       env: { ATMUSIC_ADMIN_SOCKET: w.adminSocket() },
       out: (value) => adminOutput.push(value),
@@ -1426,6 +1633,24 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
     expect((await w.send('GET', '/api/v1/auth/session')).status).toBe(200);
     expect((await w.sendAs('GET', '/api/v1/auth/session', revokedSession)).status).toBe(401);
     expect(await w.repo.list(SCROBBLE)).toEqual(remoteBeforeRestore);
+    const afterBackupRecord = remoteBeforeRestore.find(
+      (record) => (record.value as { track: string }).track === 'After Backup',
+    );
+    if (!afterBackupRecord) throw new Error('missing post-backup PDS record');
+    const afterBackupCommit = w.commits.find((commit) =>
+      commit.ops.some((operation) => operation.action === 'create' && operation.rkey === afterBackupRecord.rkey),
+    );
+    if (!afterBackupCommit) throw new Error('missing post-backup PDS commit for After Backup');
+    const replayedAfterBackup = await w.command<JetstreamEvent[]>('events', { commits: [afterBackupCommit] });
+    expect(replayedAfterBackup).toHaveLength(1);
+    const [afterBackupEvent] = replayedAfterBackup;
+    if (afterBackupEvent?.kind !== 'commit') throw new Error('expected the post-backup create event');
+    const afterRestoreIndex = await w.until(
+      (snapshot) =>
+        ['Before Backup', 'After Backup'].every((track) =>
+          snapshot.scrobbles?.some((row) => row.did === ALICE && row.track === track),
+        ) && snapshot.users?.some((row) => row.did === ALICE && row.indexing_state === 'current') === true,
+    );
     const restored = await w.inspect();
     expect(restored.operations?.find((row) => row.id === firstId)?.state).toBe('succeeded');
     expect(restored.operations?.find((row) => row.id === secondId)?.state).toBe('succeeded');
@@ -1436,11 +1661,49 @@ it('packaged_restore: online backup, SIGKILL and restore preserve sent work, rev
       box.openText('oauth-session', Buffer.from(oauth?.ciphertext_hex as string, 'hex'), ALICE),
     );
     expect(tokenSet.tokenSet.sub).toBe(ALICE);
-    expect(restored.scrobbles).toMatchObject([{ uri: external.body.uri, did: BOB, track: 'Retained Index Row' }]);
+    expect(restored.scrobbles?.find((row) => row.uri === external.body.uri)).toMatchObject({
+      did: BOB,
+      track: 'Retained Index Row',
+    });
+    const alicePds = await w.repo.list(SCROBBLE);
+    const expectedAlice = alicePds
+      .map((record) => ({
+        uri: `at://${ALICE}/${SCROBBLE}/${record.rkey}`,
+        cid: record.cid,
+        track: (record.value as { track: string }).track,
+      }))
+      .sort((a, b) => (a.uri < b.uri ? 1 : a.uri > b.uri ? -1 : 0));
+    const [aliceHistory, globalFeed, aliceStats] = await Promise.all([
+      w.send('GET', `/api/v1/users/${ALICE}/scrobbles?limit=10`),
+      w.send('GET', '/api/v1/feed?scope=global'),
+      w.send('GET', `/api/v1/users/${ALICE}/stats`),
+    ]);
+    expect(aliceHistory.status).toBe(200);
+    expect(
+      aliceHistory.body.items.map(({ uri, cid, track }: { uri: string; cid: string; track: string }) => ({
+        uri,
+        cid,
+        track,
+      })),
+    ).toEqual(expectedAlice);
+    expect(globalFeed.status).toBe(200);
+    expect(
+      globalFeed.body.items
+        .filter((row: { did: string }) => row.did === ALICE)
+        .map(({ uri, cid, track }: { uri: string; cid: string; track: string }) => ({ uri, cid, track })),
+    ).toEqual(expectedAlice);
+    expect(aliceStats.status).toBe(200);
+    expect(aliceStats.body.totalScrobbles).toBe(alicePds.length);
+    expect(aliceStats.body.totalScrobbles).toBe(2);
+    expect(
+      afterRestoreIndex.scrobbles
+        ?.filter((row) => row.did === ALICE)
+        .map((row) => row.track)
+        .sort(),
+    ).toEqual(['After Backup', 'Before Backup']);
     expect((await w.send('GET', `/api/v1/users/${BOB}/scrobbles?limit=10`)).body.items).toHaveLength(1);
-    expect((await w.send('GET', '/api/v1/feed?scope=global')).body.items).toHaveLength(1);
-    expect((await w.send('GET', `/api/v1/users/${BOB}/stats`)).body.totalScrobbles).toBe(1);
-    expect(restored.ingest_checkpoint?.[0]?.cursor).toBe(checkpointBeforeBackup);
+    expect(restored.ingest_checkpoint?.[0]?.cursor).toBe(afterBackupEvent.seq);
+    expect(restored.ingest_checkpoint?.[0]?.cursor).toBeGreaterThan(checkpointBeforeBackup);
     expect(w.pds.calls.count({ nsid: 'com.atproto.repo.createRecord', status: 200 })).toBe(2);
     expect(w.as.revocations).toHaveLength(1);
     expect(restoreOutput.join('')).toContain('atmusic restore:');
