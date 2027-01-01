@@ -191,71 +191,80 @@ it('crash before send: operation resumes with same rkey', async () => {
   });
 });
 
-it.each(['before_send', 'after_commit'] as const)(
-  'SIGTERM drain expiry with a create paused %s closes the listener and restart completes one durable PDS write',
-  async (point) => {
-    await withHarness(async (h) => {
-      const admitted = await acceptListens(h.m, {
-        did: h.alice,
-        origin: 'lastfm',
-        listens: [{ input: listenInput(0) }],
-        receiptMs: h.kit.clock.nowMs(),
-      });
-      const result = admitted.results[0];
-      if (result?.status !== 'accepted' || result.operationId === null) throw new Error('listen was not accepted');
-      const operation = h.op(result.operationId);
-      const crash = h.writers.crashOn(CREATE, point);
-      void h.run();
-      await crash;
-
-      const bridge = createServer({
-        publicOrigin: 'https://music.example.test',
-        listen: { host: '127.0.0.1', port: 0 },
-        handler: async () => new Response('ok'),
-      });
-      await bridge.start();
-      const timerHandle = {};
-      const timers: HostTimers = {
-        setTimeout(callback) {
-          queueMicrotask(callback);
-          return timerHandle;
-        },
-        clearTimeout() {},
-        setInterval: () => timerHandle,
-        clearInterval() {},
-      };
-      const exits: number[] = [];
-      const shutdown = createShutdown({
-        server: bridge,
-        tracker: { active: () => 1, idle: () => new Promise<void>(() => {}) },
-        notifier: { stopping: async () => {}, flush: async () => {} },
-        drainMs: 30_000,
-        unfinishedWriteOperations: () =>
-          h.db.one<{ count: number }>(
-            "SELECT count(*) AS count FROM operations WHERE state IN ('queued','running','blocked')",
-          )?.count ?? 0,
-        timers,
-        log: h.log,
-        exit: (code) => exits.push(code),
-        closeJetstream: () => {},
-        stopTimers: async () => {},
-        closeServices: async () => {},
-        closeDb: () => {},
-      });
-      await shutdown.shutdown();
-      const expiry = h.log.entries.find((entry) => entry.event === 'shutdown.drain_expired');
-      expect(expiry?.fields).toMatchObject({ inFlight: 1, unfinishedWriteOperations: 1, drainMs: 30_000 });
-      expect(bridge.server.listening).toBe(false);
-      expect(exits).toEqual([0]);
-
-      h.restart();
-      await h.runUntilIdle();
-      expect(h.op(operation.id).state).toBe('succeeded');
-      expect((await remoteRecords(h.kit, 'Alice', SCROBBLE)).map((record) => record.rkey)).toEqual([operation.rkey]);
-      expect(committed(h, CREATE)).toBe(1);
+async function drainTimeout(point: 'before_send' | 'after_commit'): Promise<void> {
+  await withHarness(async (h) => {
+    const admitted = await acceptListens(h.m, {
+      did: h.alice,
+      origin: 'lastfm',
+      listens: [{ input: listenInput(0) }],
+      receiptMs: h.kit.clock.nowMs(),
     });
-  },
-);
+    const result = admitted.results[0];
+    if (result?.status !== 'accepted' || result.operationId === null) throw new Error('listen was not accepted');
+    const operation = h.op(result.operationId);
+    const crash = h.writers.crashOn(CREATE, point);
+    void h.run();
+    await crash;
+
+    const bridge = createServer({
+      publicOrigin: 'https://music.example.test',
+      listen: { host: '127.0.0.1', port: 0 },
+      handler: async () => new Response('ok'),
+    });
+    await bridge.start();
+    const timerHandle = {};
+    const timers: HostTimers = {
+      setTimeout(callback) {
+        queueMicrotask(callback);
+        return timerHandle;
+      },
+      clearTimeout() {},
+      setInterval: () => timerHandle,
+      clearInterval() {},
+    };
+    const exits: number[] = [];
+    const cleanupSteps: string[] = [];
+    const shutdown = createShutdown({
+      server: bridge,
+      tracker: { active: () => 1, idle: () => new Promise<void>(() => {}) },
+      notifier: { stopping: async () => {}, flush: async () => {} },
+      drainMs: 30_000,
+      unfinishedWriteOperations: () =>
+        h.db.one<{ count: number }>(
+          "SELECT count(*) AS count FROM operations WHERE state IN ('queued','running','blocked')",
+        )?.count ?? 0,
+      timers,
+      log: h.log,
+      exit: (code) => exits.push(code),
+      closeJetstream: () => {},
+      stopTimers: async () => {
+        cleanupSteps.push('timers');
+      },
+      closeServices: async () => {
+        cleanupSteps.push('services');
+      },
+      closeDb: () => h.db.close(),
+    });
+    await shutdown.shutdown();
+    const expiry = h.log.entries.find((entry) => entry.event === 'shutdown.drain_expired');
+    expect(expiry?.fields).toMatchObject({ inFlight: 1, unfinishedWriteOperations: 1, drainMs: 30_000 });
+    expect(bridge.server.listening).toBe(false);
+    expect(exits).toEqual([0]);
+    expect(cleanupSteps).toEqual(['timers', 'services']);
+
+    h.restart();
+    await h.runUntilIdle();
+    expect(h.op(operation.id).state).toBe('succeeded');
+    expect((await remoteRecords(h.kit, 'Alice', SCROBBLE)).map((record) => record.rkey)).toEqual([operation.rkey]);
+    expect(committed(h, CREATE)).toBe(1);
+  });
+}
+
+it('drain_timeout_before_send closes the listener and restart completes one durable PDS write', () =>
+  drainTimeout('before_send'));
+
+it('drain_timeout_after_remote_commit closes the listener and restart completes one durable PDS write', () =>
+  drainTimeout('after_commit'));
 
 it('crash after follow createRecord before local ack reconciles to one record at the deterministic rkey', async () => {
   await withHarness(async (h) => {
