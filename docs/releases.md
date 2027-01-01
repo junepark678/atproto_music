@@ -46,9 +46,11 @@ not exploitable, and when to check again. Never silence the audit to pass.
 Use this procedure during an incident. It disables and stops the timer, waits
 for any in-progress deployment to release the same lock used by
 `scripts/deploy-master.sh`, and leaves the timer disabled until the fix is on
-`master`. Each command stops on its first failure.
+`master`. The parentheses run the steps in a subshell, so the first failure
+stops them without closing your terminal.
 
 ```sh
+(
 set -eu
 systemctl --user disable --now atmusic-deploy.timer
 flock "$XDG_RUNTIME_DIR/atmusic-deploy.lock" -c true
@@ -70,6 +72,7 @@ test "$(readlink -f "/proc/$pid/cwd")" = "$release"
 test "$(node "$release/worker/dist/node/main.mjs" --version)" = "$old_sha"
 curl --fail --silent --show-error --noproxy '*' --max-time 5 --retry 10 --retry-delay 2 --retry-all-errors --retry-max-time 30 \
   -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
+)
 ```
 
 The final command must print `{"status":"ready"}`. If any command fails,

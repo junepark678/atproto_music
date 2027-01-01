@@ -54,20 +54,23 @@ Startup exits 78 (configuration, never restarted) naming the variable that is wr
 
 ## Upgrades and rollback
 
-For a manual upgrade, use a separate clean checkout. `--no-init` refuses to
-create a missing database, and `--rev` installs the chosen commit without
-detaching the checkout used for later automatic deployments.
+For a manual upgrade, use the deployment checkout, or the clean checkout you
+installed from. Each release directory is a git worktree of that checkout, so
+keep it. The parentheses run the steps in a subshell: the first failure stops
+them without closing your terminal. If one fails, the timer stays disabled
+until you enable it again.
 
 ```sh
+(
 set -eu
 systemctl --user disable --now atmusic-deploy.timer
 flock "$XDG_RUNTIME_DIR/atmusic-deploy.lock" -c true
-checkout="$(mktemp -d "$HOME/.local/lib/atmusic/upgrade-source.XXXXXXXX")"
-git clone --single-branch --branch master https://github.com/junepark678/atproto_music "$checkout"
-git -C "$checkout" fetch origin master
-sha="$(git -C "$checkout" rev-parse --verify 'origin/master^{commit}')"
+cd "$HOME/.local/lib/atmusic/source"
+git fetch origin master
+git merge --ff-only origin/master
+sha="$(git rev-parse --verify 'HEAD^{commit}')"
 atmusic-admin backup
-"$checkout/scripts/install-local.sh" --no-init --rev "$sha"
+scripts/install-local.sh --no-init --rev "$sha"
 systemctl --user daemon-reload
 systemctl --user restart atmusic.service
 pid="$(systemctl --user show atmusic.service --property=MainPID --value)"
@@ -78,8 +81,10 @@ test "$(node "$release/worker/dist/node/main.mjs" --version)" = "$sha"
 curl --fail --silent --show-error --noproxy '*' --max-time 5 --retry 10 --retry-delay 2 --retry-all-errors --retry-max-time 30 \
   -H 'Host: 127.2.0.1:8888' http://127.2.0.1:8888/health/ready
 systemctl --user enable --now atmusic-deploy.timer
+)
 ```
 
+`--no-init` refuses to create a missing database.
 The readiness command prints `{"status":"ready"}`. A migration, if any, runs
 at startup after a pre-migration backup, while systemd extends the start
 timeout (`TimeoutStartSec=15min` plus `EXTEND_TIMEOUT_USEC`).
@@ -108,7 +113,7 @@ systemctl --user start atmusic-deploy.service
 
 The timer checks GitHub roughly every five minutes and deploys the current tip of `origin/master` after the **Backend checks** push workflow passes for that exact commit. It can skip green commits between checks. The commit must contain the installed release in its history. The deploy service builds an immutable release through `install-local.sh --no-init`, restarts atmusic, and verifies the running release and local readiness. The existing service and database must already be configured. Deployments are logged by `atmusic-deploy.service`.
 
-Stop the timer before manual maintenance or rollback with `systemctl --user stop atmusic-deploy.timer`. If an automatic upgrade fails, inspect the deployment and application journals. The prior release is retained for the conditional rollback procedure above. Reinstall the timer and service unit files and reload systemd when their definitions change.
+Before manual maintenance, run `systemctl --user disable --now atmusic-deploy.timer` and then `flock "$XDG_RUNTIME_DIR/atmusic-deploy.lock" -c true`, which waits for a deployment already in progress. Enable the timer again afterwards. If an automatic upgrade fails, inspect the deployment and application journals. The prior release is retained for the conditional rollback procedure above. Reinstall the timer and service unit files and reload systemd when their definitions change.
 
 ## The unit
 
