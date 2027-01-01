@@ -81,6 +81,30 @@ async function journeys(): Promise<Run> {
 
   // The web sign-in and a web scrobble.
   const session = await w.signIn(alice);
+  const sessionAnswer = await w.send('GET', '/api/v1/auth/session', {
+    headers: { cookie: `__Host-atmusic_session=${session.token}` },
+  });
+  expect(sessionAnswer.status).toBe(200);
+  expect((sessionAnswer.body as { csrfToken?: string }).csrfToken).toBe(session.csrf);
+  add(secrets, 'session cookie', session.token);
+  add(secrets, 'CSRF token', session.csrf);
+
+  const oauth = w.server.features.oauth();
+  const storedBefore = oauth?.sessionStore.get(alice.did);
+  add(secrets, 'OAuth access token before refresh', storedBefore?.tokenSet.access_token);
+  add(secrets, 'OAuth refresh token before refresh', storedBefore?.tokenSet.refresh_token);
+  add(secrets, 'DPoP private key before refresh', (storedBefore?.dpopJwk as { d?: string } | undefined)?.d);
+  const callsBeforeRefresh = w.as.calls.filter({ path: '/oauth/token' }).length;
+  await oauth?.restore(alice.did, true);
+  expect(w.as.calls.filter({ path: '/oauth/token' })).toHaveLength(callsBeforeRefresh + 1);
+  expect(w.as.calls.filter({ path: '/oauth/token' }).at(-1)?.status).toBe(200);
+  const storedAfter = oauth?.sessionStore.get(alice.did);
+  add(secrets, 'OAuth access token after refresh', storedAfter?.tokenSet.access_token);
+  add(secrets, 'OAuth refresh token after refresh', storedAfter?.tokenSet.refresh_token);
+  add(secrets, 'DPoP private key after refresh', (storedAfter?.dpopJwk as { d?: string } | undefined)?.d);
+  expect(storedAfter?.tokenSet.access_token).not.toBe(storedBefore?.tokenSet.access_token);
+  expect(storedAfter?.tokenSet.refresh_token).not.toBe(storedBefore?.tokenSet.refresh_token);
+
   const scrobbled = await w.send('POST', '/api/v1/scrobbles', {
     as: session,
     body: { artist: 'Björk', track: 'Hunter', listenedAt: '2026-01-15T11:50:00Z' },
@@ -221,11 +245,6 @@ async function journeys(): Promise<Run> {
 
   // What the sign-in handled, the OAuth session's tokens and DPoP key, and the process's own keys.
   for (const value of w.credentials) add(secrets, 'sign-in credential', value);
-  const oauth = w.server.features.oauth();
-  const saved = oauth?.sessionStore.get(alice.did);
-  add(secrets, 'OAuth access token', saved?.tokenSet.access_token);
-  add(secrets, 'OAuth refresh token', saved?.tokenSet.refresh_token);
-  add(secrets, 'DPoP private key', (saved?.dpopJwk as { d?: string } | undefined)?.d);
   const doc = testSecretsDocument() as {
     cursorKey: string;
     encryptionKeys: Array<{ key: string }>;
@@ -248,6 +267,30 @@ function leaks(secrets: Map<string, string>, text: string): string[] {
 }
 
 describe('secrets in logs and bodies', () => {
+  it('keeps marked OAuth codes and tokens, session cookies, Last.fm keys and track names out of captured process logs', async () => {
+    const { w, secrets, alice, session } = await journeys();
+    expect(w.lastCallback).not.toBeNull();
+    expect(w.credentials.size).toBeGreaterThanOrEqual(4);
+    expect(w.seen.some((answer) => answer.status === 200 && answer.text.includes(session.csrf))).toBe(true);
+    expect(w.as.sessions(alice.did)[0]?.refreshCount).toBe(1);
+
+    const requestEvents = w.log.logs.filter((line) => line.event === 'request');
+    for (const [method, route, status] of [
+      ['POST', '/api/v1/auth/start', 200],
+      ['GET', '/oauth/callback', 303],
+      ['GET', '/api/v1/auth/session', 200],
+      ['POST', '/api/v1/scrobbles', 202],
+    ]) {
+      expect(requestEvents).toContainEqual(expect.objectContaining({ method, route, status }));
+    }
+    expect(requestEvents.filter((line) => line.method === 'GET' && line.route === '/api/v1/auth/session')).toHaveLength(
+      2,
+    );
+    expect(w.log.logs.some((line) => line.event === 'oauth_signed_in')).toBe(true);
+    expect(w.log.lines.filter((line) => line.includes('Hunter'))).toEqual([]);
+    expect(w.log.lines.flatMap((line) => leaks(secrets, line).map((label) => `${label}: ${line}`))).toEqual([]);
+  }, 120_000);
+
   it('no captured log line or error body from the journeys, including the Last.fm desktop flow (auth.getToken, /api/auth, /lastfm/authorize, approve, getSession), the web flow and the Last.fm link callback, contains any token, sk, app password, cookie, DPoP key or client key value seen in the run', async () => {
     const run = await journeys();
     const { w, secrets } = run;
