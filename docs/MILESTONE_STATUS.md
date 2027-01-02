@@ -1,6 +1,39 @@
 # MVP milestone status
 
-## Current Node acceptance (ADR 0005), recorded 2026-11-06
+## Current state, recorded 2027-01-03
+
+**M1–M7 are finished, except for the live tests, which were not run by owner decision**
+on 2027-01-02: no dedicated test accounts on two independently operated PDSs will be
+provided. [Release evidence](verification/backend-live.md) says what was proven instead,
+and lists the operational limits.
+
+`bash scripts/acceptance/node-backend.sh` ran on clean `master` commit `97377e4` (bundle
+SHA-256 `df2e6102…192c`) and passed
+([receipt](verification/receipts/node-backend-97377e4-summary.json)). All 5,250 executed
+tests passed, with 0 failed and 0 skipped:
+
+- check-ts: 3,295
+- Node and acceptance: 1,856
+- Python: 45
+- process-backed scrobbler replays: 7
+- Playwright: 47
+
+The 258 named cases ended with **243 passed, 0 failed, 9 blocked and 6 retired**.
+Every blocked case is a live case. The gates were not weakened: without accounts, each of
+the five refuses to run and makes no network request, and the verifier still answers
+"blocked".
+
+| Milestone | Passed | Failed | Blocked (live, not run) | Retired | Not run |
+| --- | --- | --- | --- | --- | --- |
+| M1: Contracts and foundation | 39 | 0 | 0 | 3 | None |
+| M2: Identity and OAuth | 34 | 0 | 2 | 0 | `live_round_trip`, `live_disposable_record` |
+| M3: Scrobble publishing | 34 | 0 | 2 | 0 | `live_create_read`, `live_delete` |
+| M4: Federation and feeds | 33 | 0 | 3 | 0 | `live_remote_arrival`, `live_remote_mutation`, `live_recovery` |
+| M5: Read models and social | 36 | 0 | 0 | 0 | None |
+| M6: Deployment and operations | 33 | 0 | 1 | 2 | `live_inventory` |
+| M7: Preact product | 34 | 0 | 1 | 1 | `live_product` |
+
+## Earlier Node acceptance, recorded 2026-11-06
 
 `bash scripts/acceptance/node-backend.sh` ran on clean commit `2a545b6` (the merged
 `feat/mvp-complete` stack, bundle SHA-256 `184e32dd…a92a`) and printed

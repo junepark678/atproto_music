@@ -77,6 +77,7 @@ const DIGEST_RECORDS: Readonly<Record<string, 'manifest' | 'labelled' | 'node-ba
   'docs/verification/lexicon-publication/README.md': 'labelled',
   'docs/verification/lexicon-publication/manifest.json': 'labelled',
   'docs/verification/lexicon-publication/batch-manifest-20261107.json': 'labelled',
+  'docs/verification/receipts/node-backend-97377e4-summary.json': 'node-backend-receipt',
   'docs/verification/receipts/node-backend-461e7a9-summary.json': 'node-backend-receipt',
   'docs/verification/receipts/node-backend-396de2d-summary.json': 'node-backend-receipt',
   'docs/verification/receipts/node-backend-14f6ee3-summary.json': 'node-backend-receipt',

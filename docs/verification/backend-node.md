@@ -198,7 +198,31 @@ deterministic acceptance; that earlier receipt remains useful stack history.
 
 ## Exact-head N8 acceptance runs
 
-### Final backend candidate (2026-11-06, commit `461e7a9`)
+### Release candidate (2027-01-03, commit `97377e4`)
+
+Ran `bash scripts/acceptance/node-backend.sh` on a GitHub-hosted `ubuntu-24.04` runner
+([run](https://github.com/junepark678/atproto_music/actions/runs/53346916502)) from clean `master` commit
+`97377e445f63b034568f1de94d4d928cb96d9fe4`. All eleven steps passed and the
+gate exited **0**. The production bundle SHA-256 was
+`df2e610275a20340d6620e80b5f551ba55a7dd57fb3df650762524876d49192c`.
+The machine-readable receipt is
+[node-backend-97377e4-summary.json](receipts/node-backend-97377e4-summary.json)
+(SHA-256 `5a538e5cd60f86138f71f6f6d92bda77e48251a4b6547fe24105a3a9082463cd`).
+
+The run passed **5,250 executed records, 0 failed, 0 skipped**: repository
+Vitest **3,295**, dedicated Node/acceptance **1,856**, Playwright **47**,
+process-backed scrobbler replay **7**, and Python **45**. All **258** cases
+resolved: **243 passed, 0 failed, 9 blocked, 6 retired**. All **five live gates are
+blocked**: the owner decided on 2027-01-02 not to run them
+([release evidence](backend-live.md)).
+
+The same commit did not pass earlier that night on the production host, which other work
+had overloaded. Six tests failed: one on a fixed 500 ms wait in
+`worker/test/node/run.test.ts`, and five in a second run of tests that had just passed
+there, four of them at their 5 s limits. That attempt was stopped during the Playwright
+step, because production had missed a health check.
+
+### Previous backend candidate (2026-11-06, commit `461e7a9`)
 
 Ran `bash scripts/acceptance/node-backend.sh --out
 work/acceptance/node-candidate-461e7a9` from clean commit
