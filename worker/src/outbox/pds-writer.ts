@@ -15,8 +15,9 @@
 // attempt (ADR §5.8 Re-authentication). A token that cannot be refreshed
 // during a request (`ReauthRequiredError`, or the OAuth client's
 // TokenRefreshError / TokenRevokedError / TokenInvalidError) and a PDS 401 /
-// InvalidToken / ExpiredToken have the same effect, unless the owner has
-// signed in again since (`PdsWriter.replaced`): then the work is queued again.
+// InvalidToken / ExpiredToken have the same effect. So has a writer whose
+// connection the owner has ended (`PdsWriter.connection`), except that the work
+// is queued again at once when the owner has signed in again since (runner.ts).
 //
 // `PdsXrpc` ports web/src/outbox/runner.ts `PdsXrpc`: every failure is
 // classified with @atmusic/core/write-policy (crates/atproto/src/pds/write.rs
@@ -32,7 +33,6 @@ import { isTid } from '@atmusic/core/syntax';
 import { classify, classifyResponse, type WriteOperation } from '@atmusic/core/write-policy';
 import { TokenInvalidError, TokenRefreshError, TokenRevokedError } from '@atproto/oauth-client-node';
 import { type Connection, EndedOAuthFlowError, oauthConnectionFlow } from '../bff/oauth-stores';
-import { TransportError } from '../node/pinned-transport';
 import { WRITE_COST } from './budget';
 
 /** policyFetch caps for PdsWriter requests (bound by the composition, N2-03/N4-01). */
@@ -46,13 +46,16 @@ export interface PdsWriter {
   fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
   /** Throws when nothing can be sent any more, as `fetchHandler` would. */
   check?(): void;
-  /**
-   * The owner has disconnected and signed in again since this writer was made.
-   * It sends nothing more, and a refusal of its credentials says nothing about
-   * the new ones.
-   */
-  replaced?(): boolean;
+  /** What the owner has done with this writer's connection since; `live` when absent. */
+  connection?(): ConnectionState;
 }
+
+/**
+ * `ended`: the owner has disconnected, so the writer sends nothing more, and a
+ * refusal of its credentials says nothing about the next ones. `replaced`: the
+ * same, and the account has a session again.
+ */
+export type ConnectionState = 'live' | 'ended' | 'replaced';
 
 export interface PdsWriterSource {
   /** The DID's writer; null when it has no usable OAuth session (sign-in required). */
@@ -76,19 +79,6 @@ function isReauthError(error: unknown): boolean {
   );
 }
 
-/** The failure code of a writer whose connection the owner has replaced. */
-export const REPLACED_CODE = 'transport_connect';
-
-/**
- * The owner disconnected and signed in again while this writer was held, so its
- * request was not sent, or was refused. Transient, because asking for another
- * sign-in would block the new connection's work; the next run takes a writer
- * from that connection.
- */
-function superseded(cause?: unknown): TransportError {
-  return new TransportError('connect', 'this writer belongs to an earlier connection', { cause });
-}
-
 /** Adapts an OAuth session (`{did, fetchHandler}`) to PdsWriter. */
 export function sessionWriter(
   session: {
@@ -98,26 +88,33 @@ export function sessionWriter(
   },
   connected: () => boolean = () => true,
 ): PdsWriter {
+  // A writer can also join a token refresh of the connection before its own. It is
+  // as useless as a replaced one then, and the next run takes another.
+  let joinedEnded = false;
   const token = session.connection;
-  const replaced = () => token?.ended === true && connected();
-  /** With this cause (`unsent`), the failure proves that the request wrote nothing. */
-  const ended = (cause: EndedOAuthFlowError) =>
-    connected() ? superseded(cause) : new ReauthRequiredError(undefined, { cause });
   const check = () => {
-    if (token?.ended || !connected()) throw ended(new EndedOAuthFlowError());
+    // With this cause (`unsent`), the failure proves that the request wrote nothing.
+    if (token?.ended || joinedEnded || !connected()) {
+      throw new ReauthRequiredError(undefined, { cause: new EndedOAuthFlowError() });
+    }
   };
   return {
     did: session.did,
     check,
-    replaced,
+    connection: () => {
+      if (!token?.ended && !joinedEnded) return 'live';
+      return connected() ? 'replaced' : 'ended';
+    },
     fetchHandler: async (pathname, init) => {
       check();
       try {
         return await oauthConnectionFlow.run(token, () => session.fetchHandler(pathname, init));
       } catch (error) {
-        // A live writer can join the refresh of an ended connection.
-        if (error instanceof EndedOAuthFlowError) throw ended(error);
-        if (isReauthError(error)) throw replaced() ? superseded() : new ReauthRequiredError();
+        if (error instanceof EndedOAuthFlowError) {
+          joinedEnded = true;
+          throw new ReauthRequiredError(undefined, { cause: error });
+        }
+        if (isReauthError(error)) throw new ReauthRequiredError();
         throw error;
       }
     },
@@ -243,9 +240,8 @@ export class PdsXrpc {
     return this.writer.scope;
   }
 
-  /** The owner has signed in again since this writer was made (`PdsWriter.replaced`). */
-  get replaced(): boolean {
-    return this.writer.replaced?.() ?? false;
+  get connection(): ConnectionState {
+    return this.writer.connection?.() ?? 'live';
   }
 
   /** POST a procedure. `operation` decides whether "already exists" is ambiguous. */
@@ -283,7 +279,7 @@ export class PdsXrpc {
       error instanceof Error && error.cause instanceof EndedOAuthFlowError ? { unsent: true as const } : {};
     if (isReauthError(error)) return { ok: false, failure: { kind: 'reauth', code: 'reauth_required', ...unsent } };
     const code = transportCode(error);
-    if (code !== null) return { ok: false, failure: { kind: 'transient', code, ...unsent } };
+    if (code !== null) return { ok: false, failure: { kind: 'transient', code } };
     const c = classify(error, { operation, clock: this.clock });
     return { ok: false, failure: { ...c } };
   }
@@ -311,10 +307,9 @@ export class PdsXrpc {
       const c = await classifyResponse(response, { operation, clock: this.clock });
       if (points !== null) this.hooks.afterWrite?.(response, c.retryAfterMs);
       const failure: Failure = { ...c, status: response.status };
-      if (c.code === 'sign_in_required') {
-        // Decided after the body was read: the owner may have signed in again meanwhile.
-        if (this.replaced) Object.assign(failure, { kind: 'transient', code: REPLACED_CODE });
-        else failure.kind = 'reauth';
+      // Decided after the body was read: a scope that an ended connection lacked is not a fault of the record.
+      if (c.code === 'sign_in_required' || (c.code === 'forbidden_scope' && this.connection !== 'live')) {
+        failure.kind = 'reauth';
       }
       return { ok: false, failure };
     }

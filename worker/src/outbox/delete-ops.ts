@@ -456,7 +456,8 @@ async function deleteWithSwap(op: OperationRow, ctx: ExecContext, predecessors: 
       // metadata was left out): the read-back orders it, read-only. A body
       // that does not answer this request is read back like a lost answer.
       const seen = await observe();
-      if (seen.kind === 'outcome') return afterSend(ctx.m.db, op.id, seen.outcome);
+      if (seen.kind === 'outcome')
+        return afterSend(ctx.m.db, op.id, seen.outcome, { kind: 'transient', code: 'remote_delete_unconfirmed' });
       if (seen.kind === 'settled') return { kind: 'succeeded', uri, hints, swapCid: swap };
       return { kind: 'transient', code: 'remote_delete_unconfirmed', swapCid: seen.found.cid };
     }
@@ -476,6 +477,8 @@ async function deleteWithSwap(op: OperationRow, ctx: ExecContext, predecessors: 
       if (refusedUnknown) {
         const refusal = refusedWhileUnknown(ctx, op.id, failureOutcome(failure));
         if (refusal.kind === 'reauth') return refusal;
+        if (refusal.kind === 'transient' && failure.code !== 'repository_changed')
+          return afterSend(ctx.m.db, op.id, seen.outcome, refusal);
       }
       return afterSend(ctx.m.db, op.id, seen.outcome);
     }

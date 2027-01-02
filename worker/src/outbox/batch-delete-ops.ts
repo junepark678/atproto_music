@@ -699,8 +699,6 @@ async function removeIds(op: OperationRow, ctx: ExecContext): Promise<Outcome> {
     // Only a refusal of this very send, or proof that it never left, shows
     // that it changed nothing (a re-send says nothing about the first one).
     if (gate.original && wroteNothing(result)) rejectSend(ctx.m.db, op.id);
-    // The connection has ended, so nothing can be read back either.
-    if (!result.ok && result.failure.unsent === true) return batchFailure(result.failure);
     // InvalidSwap: something (this record or any other) was committed after
     // the head; nothing was written. Read a fresh head and container.
     if (!result.ok && result.failure.code === 'repository_changed') continue;
@@ -725,7 +723,10 @@ async function removeIds(op: OperationRow, ctx: ExecContext): Promise<Outcome> {
       // lane); otherwise the read-back failure does.
       if (!result.ok && (result.failure.kind === 'reauth' || isBatchScopeDenial(result.failure)))
         return batchFailure(result.failure);
-      return afterSend(ctx.m.db, op.id, after.outcome);
+      if (result.ok)
+        return afterSend(ctx.m.db, op.id, after.outcome, { kind: 'transient', code: 'remote_delete_unconfirmed' });
+      const unread = result.failure.kind === 'transient' ? batchFailure(result.failure) : undefined;
+      return afterSend(ctx.m.db, op.id, after.outcome, unread);
     }
     if (after.kind === 'settled') return { kind: 'succeeded', uri, hints };
     // The targets are still there and nothing proves this write happened:

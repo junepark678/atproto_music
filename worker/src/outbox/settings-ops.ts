@@ -17,7 +17,7 @@ import type { EnqueueResult } from './follow-ops';
 import { insertOperation, newOperationId, outboxCollections, prepare, unsettledOfKinds } from './operations';
 import { failureOutcome } from './pds-writer';
 import type { ExecContext, Executor } from './runner';
-import { hasIdentity, lookupCreate, sameDigest } from './scrobble-ops';
+import { confirmWrite, hasIdentity, lookupCreate, sameDigest } from './scrobble-ops';
 
 /** Persists a write of `settings/self` with the given indexing choice. */
 export async function enqueueSettings(
@@ -77,7 +77,7 @@ export const settingsPutExecutor: Executor = {
             cid: body.cid,
             hints: [{ collection: op.collection, rkey: SETTINGS_RKEY }],
           }
-        : lookupCreate(op, ctx, matches, 'remote_write_unconfirmed');
+        : confirmWrite(op, ctx, matches);
     }
     if (result.failure.kind === 'missing') return lookupCreate(op, ctx, matches, 'remote_write_unconfirmed');
     return failureOutcome(result.failure);
