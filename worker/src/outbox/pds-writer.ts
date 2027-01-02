@@ -327,9 +327,12 @@ export class PdsXrpc {
       const c = await classifyResponse(response, { operation, clock: this.clock });
       if (points !== null) this.hooks.afterWrite?.(response, c.retryAfterMs);
       const failure: Failure = { ...c, status: response.status };
-      // Decided after the body was read: what an ended connection is refused for is not a fault of the record, also
-      // when the refusal breaks off.
-      const cutOff = c.code === 'upstream_transport_error' && (response.status === 401 || response.status === 403);
+      // Decided after the body was read: what an ended connection is refused for is not a fault of the record. A write
+      // whose refusal breaks off was refused all the same.
+      const cutOff =
+        points !== null &&
+        c.code === 'upstream_transport_error' &&
+        (response.status === 401 || response.status === 403);
       if (c.code === 'sign_in_required' || ((c.code === 'forbidden_scope' || cutOff) && this.connection !== 'live')) {
         failure.kind = 'reauth';
       }

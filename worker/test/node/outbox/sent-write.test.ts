@@ -218,10 +218,6 @@ async function refuseReadBack(
   return { id, report };
 }
 
-/** After the last attempt: a removal looks until it knows, anything else once. */
-const lastLook = (h: Harness, work: Work) =>
-  (REMOVALS as readonly Work[]).includes(work) ? HEAD_RETRY_MS : nextDelayMs(10, h.m.random);
-
 const writes = (h: Harness) => h.writers.sent.filter((request) => WRITES.has(request.nsid)).length;
 
 it.each(on(SENT))(
@@ -233,13 +229,13 @@ it.each(on(SENT))(
         expect(h.op(id)).toMatchObject({
           state: c.connection === 'replaced' ? 'queued' : 'blocked',
           attempts: 10,
-          due_at: T0 + lastLook(h, c.work),
+          due_at: T0 + nextDelayMs(10, h.m.random),
         });
 
         // Nothing is sent an eleventh time: the next run only looks, and finds the write carried out.
         const sent = writes(h);
         if (c.connection !== 'replaced') expect(resumeAfterSignIn(h.m, h.alice)).toBe(1);
-        h.kit.clock.advance(lastLook(h, c.work));
+        h.kit.clock.advance(nextDelayMs(10, h.m.random));
         await h.runUntilIdle(5);
         expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
         expect(writes(h)).toBe(sent);
@@ -256,12 +252,16 @@ it.each(on(SENT))(
       const { id } = await refuseReadBack(h, c, NO_SIGN_IN);
       if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
       const sent = writes(h);
+      let tried = 0;
       for (let waited = 0; waited < 900_000; waited += 5_000) {
-        await runWith(h, async () => (waited < 240_000 ? error(503, 'InternalServerError') : undefined));
+        await runWith(h, async (nsid) => {
+          if (WRITES.has(nsid)) tried += 1;
+          return waited < 240_000 ? error(503, 'InternalServerError') : undefined;
+        });
         h.kit.clock.advance(5_000);
       }
       expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
-      expect(writes(h)).toBe(sent);
+      expect({ tried, sent: writes(h) }).toEqual({ tried: 0, sent });
     });
   },
 );
@@ -494,7 +494,7 @@ it.each([401, 403].flatMap((status) => (['ended', 'replaced'] as const).map((con
         () => (refused ? c.connection : 'live'),
       );
       expect(refused).toBe(true);
-      expect(h.op(first)).toMatchObject({ state: c.connection === 'ended' ? 'blocked' : 'queued', attempts: 10 });
+      expect(h.op(first)).toMatchObject({ state: 'queued', attempts: 10 });
 
       if (c.connection === 'ended') resumeAfterSignIn(h.m, h.alice);
       h.kit.clock.advance(HEAD_RETRY_MS);
