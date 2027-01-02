@@ -105,6 +105,7 @@ import type { Revocations } from '../app/revocations';
 import type { Box } from '../crypto/box';
 import type { Logger } from '../do/contracts';
 import type { Db } from '../do/db';
+import { TransportError } from '../node/pinned-transport';
 import { bindPolicyFetch, type PolicyCaps, type PolicyFetch } from '../node/policy-fetch';
 import type { ClientMetadataDocument } from './client-metadata';
 import { createOAuthIdentityResolver } from './identity-adapter';
@@ -477,7 +478,24 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       },
       getTokenSet: (refresh = 'auto') => call(() => getTokenSet(refresh)),
       getTokenInfo: (refresh) => call(() => session.getTokenInfo(refresh)),
-      fetchHandler: (pathname, init) => call(() => session.fetchHandler(pathname, init)),
+      // A request that has left can no longer be taken back. Its answer stays valid after a disconnect, or a
+      // record that was written would count as never sent. Only a refusal, which wrote nothing, is dropped.
+      fetchHandler: (pathname, init) =>
+        withConnection(
+          session.did,
+          async () => {
+            const response = await session.fetchHandler(pathname, init);
+            if (response.status >= 400 && response.status < 500) assertLive(connection);
+            return response;
+          },
+          connection,
+        ).catch((error: unknown) => {
+          // The library wraps a network failure, after which nobody knows whether the PDS has written.
+          if (connection.ended && findCause(error, (e) => e instanceof TransportError) === undefined) {
+            throw new EndedOAuthFlowError();
+          }
+          throw error;
+        }),
     };
   }
 
@@ -943,8 +961,12 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
         const { signIns } = active;
         return withDidLock(did, async () => {
           if (o.unless?.() === true) return 'skipped';
-          // A sign-in stored a new session while this waited; that one is not meant.
-          if (active.signIns !== signIns) return 'superseded';
+          // A sign-in stored a new session while this waited; that one is not meant. If the sign-in still
+          // fails, no session is left and the sign-out applies (settlePendingSignOut).
+          if (active.signIns !== signIns) {
+            if (active.callbacks > 0) active.signOutPending = true;
+            return 'superseded';
+          }
           const outcome = await revokeCurrent(did);
           if (active.ended) return 'superseded';
           if (outcome === 'superseded' || sessionStore.has(did)) return 'superseded';
