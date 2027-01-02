@@ -6,7 +6,7 @@ import type { OperationRow } from '../app/rows';
 import { newOperationId, prepare, recordOf } from './operations';
 import { failureOutcome } from './pds-writer';
 import type { ExecContext, Executor } from './runner';
-import { hasIdentity, lookupCreate, sameDigest } from './scrobble-ops';
+import { confirmWrite, hasIdentity, sameDigest } from './scrobble-ops';
 
 function isBatchRecord(value: unknown, collection: string): value is ScrobbleBatchRecord {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -72,7 +72,7 @@ export const batchCreateExecutor: Executor = {
           cid: body.cid,
           hints: [{ collection: op.collection, rkey: op.rkey as string }],
         };
-      const read = await lookupCreate(op, ctx, (remote) => sameDigest(op, remote), 'remote_write_unconfirmed');
+      const read = await confirmWrite(op, ctx, (remote) => sameDigest(op, remote));
       return read.kind === 'transient' ? { kind: 'transient', code: 'remote_write_unconfirmed' } : read;
     }
     const failure = result.failure;

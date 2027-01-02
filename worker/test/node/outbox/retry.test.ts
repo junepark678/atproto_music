@@ -4,8 +4,10 @@
 // frozen clock moved by hand and nothing sleeping.
 
 import { MAX_ATTEMPTS, nextDelayMs } from '@atmusic/core/write-policy';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { EndedOAuthFlowError } from '../../../src/bff/oauth-stores';
 import { acceptListens } from '../../../src/outbox/ingress';
+import { PdsXrpc, sessionWriter } from '../../../src/outbox/pds-writer';
 import { outboxExtension, resumeAfterSignIn } from '../../../src/outbox/runner';
 import { CREATE, GET, type Harness, listenInput, remoteRecord, SCROBBLE, T0, withHarness, zeroJitter } from './support';
 
@@ -330,6 +332,78 @@ it('a tenth attempt interrupted and then blocked is reconciled after sign-in wit
     },
     { random: zeroJitter() },
   );
+});
+
+it.each([
+  { refusal: 'a sign-in', status: 400, error: 'ExpiredToken' },
+  { refusal: 'a scope', status: 403, error: 'InsufficientScope' },
+])('a refusal of $refusal whose connection ends before it is settled costs no attempt', async (c) => {
+  for (const connection of ['replaced', 'ended'] as const) {
+    await withHarness(async (h) => {
+      const first = await enqueueOne(h, 0);
+      h.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', first.id);
+      const second = await enqueueOne(h, 1);
+      h.db.run('UPDATE operations SET due_at = due_at + 1 WHERE id = ?', second.id);
+      const writerFor = h.writers.writerFor.bind(h.writers);
+      let refused = false;
+      h.writers.writerFor = async (did) => {
+        const writer = await writerFor(did);
+        if (writer === null) return null;
+        return {
+          ...writer,
+          fetchHandler: async () => Response.json({ error: c.error }, { status: c.status }),
+          connection: () => (refused ? connection : 'live'),
+        };
+      };
+      // The answer has been read and classified; only its outcome is left to store.
+      const procedure = PdsXrpc.prototype.procedure;
+      const spy = vi.spyOn(PdsXrpc.prototype, 'procedure').mockImplementation(async function (this: PdsXrpc, ...args) {
+        const result = await procedure.apply(this, args);
+        refused = true;
+        return result;
+      });
+      try {
+        await h.run();
+      } finally {
+        spy.mockRestore();
+      }
+      const state = connection === 'replaced' ? 'queued' : 'blocked';
+      expect(h.op(first.id)).toMatchObject({ state, attempts: 9 });
+      expect(h.op(second.id)).toMatchObject({ state, attempts: 0 });
+
+      h.writers.writerFor = writerFor;
+      if (connection === 'ended') resumeAfterSignIn({ db: h.db, clock: h.kit.clock }, first.did);
+      h.kit.clock.advance(1);
+      await h.runUntilIdle(5);
+      expect(h.op(first.id)).toMatchObject({ state: 'succeeded', attempts: 10 });
+      expect(h.op(second.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+    });
+  }
+});
+
+it('a writer that joined the token refresh of an ended connection costs nothing and is not used again', async () => {
+  await withHarness(async (h) => {
+    const ops = [await enqueueOne(h, 0), await enqueueOne(h, 1)];
+    for (const op of ops) h.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', op.id);
+    h.db.run('UPDATE operations SET due_at = due_at - 1 WHERE id = ?', ops[0]!.id);
+    const writerFor = h.writers.writerFor.bind(h.writers);
+    let asked = 0;
+    h.writers.writerFor = async (did) => {
+      const connection = { did, ended: false, flows: 0, callbacks: 0, signIns: 0, signOutPending: false };
+      const fetchHandler = async () => {
+        asked += 1;
+        throw new EndedOAuthFlowError();
+      };
+      return sessionWriter({ did, connection, fetchHandler });
+    };
+    expect(await h.run()).toMatchObject({ blocked: 0, nextDueMs: h.kit.clock.nowMs() });
+    expect(asked).toBe(1);
+    for (const op of ops) expect(h.op(op.id)).toMatchObject({ state: 'queued', attempts: 9 });
+
+    h.writers.writerFor = writerFor;
+    await h.runUntilIdle(5);
+    for (const op of ops) expect(h.op(op.id)).toMatchObject({ state: 'succeeded', attempts: 10 });
+  });
 });
 
 it('the outbox extension timer runs due work and reschedules itself at the next retry', async () => {

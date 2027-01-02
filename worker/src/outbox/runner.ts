@@ -411,7 +411,15 @@ class Run {
     return ops.slice(0, MAX_OPS_PER_DID);
   }
 
+  /** The owner has signed in again since this run took its writer: what is left waits for a run with a new one. */
+  private replaced(state: Extract<DidState, { kind: 'ok' }>): boolean {
+    if (state.xrpc.connection !== 'replaced') return false;
+    this.deferred = true;
+    return true;
+  }
+
   private async runDid(state: Extract<DidState, { kind: 'ok' }>, priority: number): Promise<void> {
+    if (this.replaced(state)) return;
     const ops = this.readyOps(state.did, priority);
     const handled = new Set<string>();
     const batchable = ops.filter(
@@ -445,7 +453,7 @@ class Run {
     }
     for (const op of ops) {
       if (handled.has(op.id)) continue;
-      if (state.blocked) return;
+      if (state.blocked || this.replaced(state)) return;
       if (this.singles >= MAX_SINGLES_PER_RUN) {
         this.deferred = true;
         return;
@@ -611,10 +619,14 @@ class Run {
     );
   }
 
-  /** Persists outcomes and their hints in one transaction. `begun`: an attempt was counted for them now. */
+  /**
+   * Persists outcomes and their hints in one transaction. `begun`: an attempt was counted for them now.
+   * Refused credentials of a connection that the owner has ended meanwhile never fail an operation: it waits
+   * for the next sign-in, or is queued again when that has happened, and the attempt is not counted.
+   */
   private async settle(
     state: Extract<DidState, { kind: 'ok' }>,
-    results: [OperationRow, Outcome][],
+    reached: [OperationRow, Outcome][],
     begun: boolean,
   ): Promise<void> {
     const db = this.db;
@@ -622,7 +634,7 @@ class Run {
     let reauth = false;
     let batchScopeHold = false;
     const receiptBackfills = new Map<string, Awaited<ReturnType<typeof prepareListenSecondReceipts>> | null>();
-    for (const [op, outcome] of results) {
+    for (const [op, outcome] of reached) {
       if (op.kind !== 'scrobble.create' || outcome.kind !== 'succeeded' || op.record_json === null) continue;
       try {
         receiptBackfills.set(op.id, await prepareListenSecondReceipts(op.did, op.record_json));
@@ -632,6 +644,11 @@ class Run {
     }
     db.tx(() => {
       const hints: HintTarget[] = [];
+      const connection = state.xrpc.connection;
+      const results = reached.map(([op, outcome]): [OperationRow, Outcome] => {
+        if (connection === 'live' || !(outcome.kind === 'reauth' || isBatchScopeHold(outcome))) return [op, outcome];
+        return [op, connection === 'replaced' ? { kind: 'deferred', untilMs: now } : { kind: 'reauth' }];
+      });
       for (const [op, outcome] of results) {
         if (op.collection === this.collections.scrobbleBatch && isBatchScopeHold(outcome)) {
           batchScopeHold = true;
