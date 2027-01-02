@@ -31,7 +31,7 @@
 import { dirname } from 'node:path';
 import type { ImportJob } from '@atmusic/core/api-types';
 import { ApiError } from '@atmusic/core/errors';
-import { requireSession, type SessionGuardCtx, withSessionCookie } from '../bff/guard';
+import { requireSession, type SessionGuardCtx, sessionErrorResponse, withSessionCookie } from '../bff/guard';
 import type { WebSessions } from '../bff/sessions';
 import { createBox } from '../crypto/box';
 import {
@@ -58,6 +58,7 @@ import { errorResponse, toErrorResponse } from './error';
 import { json } from './json';
 import { BucketSet } from './limits';
 import { readJsonBody, singleParam } from './params';
+import { SessionEnded, withLiveSession } from './session-write';
 import type { RequestCtx, RouteDef } from './types';
 import { need } from './types';
 
@@ -221,6 +222,7 @@ export function importsFeature(options: ImportsFeatureOptions): Feature {
       try {
         return await fn(req, ctx, params, get());
       } catch (error) {
+        if (error instanceof SessionEnded) return sessionErrorResponse('unauthenticated', ctx.requestId);
         if (error instanceof ApiError) return toErrorResponse(error, ctx.requestId);
         throw error;
       }
@@ -247,13 +249,15 @@ export function importsFeature(options: ImportsFeatureOptions): Feature {
         const deps = need(ctx, 'deps');
         const now = deps.clock.nowMs();
         try {
-          const job = createJob(deps.db, {
-            id: newOperationId(deps.random),
-            did: guard.session.did,
-            source: SOURCES[input.source],
-            remoteUser: input.username,
-            now,
-          });
+          const job = withLiveSession(w.guard.sessions, req, guard.session, () =>
+            createJob(deps.db, {
+              id: newOperationId(deps.random),
+              did: guard.session.did,
+              source: SOURCES[input.source],
+              remoteUser: input.username,
+              now,
+            }),
+          );
           w.kick();
           return ok(jobDto(deps.db, job, now), 202, guard.session);
         } catch (error) {
@@ -309,15 +313,17 @@ export function importsFeature(options: ImportsFeatureOptions): Feature {
         }
         const now = deps.clock.nowMs();
         try {
-          const job = createJob(deps.db, {
-            id: jobId,
-            did,
-            source: source as 'lastfm_json' | 'listenbrainz_zip',
-            remoteUser: null,
-            uploadPath: received.path,
-            uploadBytes: received.bytes,
-            now,
-          });
+          const job = withLiveSession(w.guard.sessions, req, guard.session, () =>
+            createJob(deps.db, {
+              id: jobId,
+              did,
+              source: source as 'lastfm_json' | 'listenbrainz_zip',
+              remoteUser: null,
+              uploadPath: received.path,
+              uploadBytes: received.bytes,
+              now,
+            }),
+          );
           w.kick();
           return ok(jobDto(deps.db, job, now), 202, guard.session);
         } catch (error) {

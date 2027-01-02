@@ -777,10 +777,10 @@ it('does not trust a wrong remote record URI or crash on a null batch entry', as
           cid: 'bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy',
           value: { $type: BATCH, listens: [{ id: '3lb2batchidab' }] },
         }),
-        procedure: async (...args: unknown[]) => {
-          procedures.push(args);
-          return { ok: true };
-        },
+      },
+      write: async (...args: unknown[]) => {
+        procedures.push(args);
+        return { ok: true };
       },
       collections: { scrobbleBatch: BATCH },
       afford: () => null,

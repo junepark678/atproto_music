@@ -105,6 +105,7 @@ import {
   webWrites,
 } from './operations';
 import { readJsonBody, singleParam } from './params';
+import { withLiveSession } from './session-write';
 import { need, type RequestCtx, type RouteDef } from './types';
 
 /** The request body cap of the JSON write routes (OpenAPI x-maxBodyBytes). */
@@ -144,7 +145,13 @@ function kick(ctx: RequestCtx): () => void {
 
 /** A write route: the guard, then the publication gate, then `handler`. */
 function writeRoute(handler: CookieHandler): RouteDef['handler'] {
-  return cookieRoute(async (req, ctx, params, session) => publicationGate(ctx) ?? handler(req, ctx, params, session));
+  return cookieRoute(
+    async (req, ctx, params, session, sessions) => publicationGate(ctx) ?? handler(req, ctx, params, session, sessions),
+  );
+}
+
+function liveCheck(sessions: GuardSessions, req: Request, session: import('../bff/sessions').WebSession): () => void {
+  return () => withLiveSession(sessions, req, session, () => undefined);
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +187,7 @@ function capRetryAfterSeconds(m: ModuleDeps, did: string, now: number): number {
     : Math.max(1, Math.ceil((oldest + DAILY_CAP_WINDOW_MS - now) / 1000));
 }
 
-export const postScrobble: CookieHandler = async (req, ctx, _params, session) => {
+export const postScrobble: CookieHandler = async (req, ctx, _params, session, sessions) => {
   const key = idempotencyKeyOf(req.headers);
   if (!key.ok) {
     if (req.body !== null) void req.body.cancel().catch(() => undefined);
@@ -192,6 +199,7 @@ export const postScrobble: CookieHandler = async (req, ctx, _params, session) =>
   const built = await prepareScrobble(body, m.config.prefix, receiptMs);
   if (!built.ok) return failure(ctx, built.reason);
   const requestHash = await scrobbleRequestHash(built.prepared.record as unknown as Record<string, unknown>);
+  const checkLive = liveCheck(sessions, req, session);
   let outcome: Awaited<ReturnType<typeof acceptListens>>;
   try {
     outcome = await acceptListens(m, {
@@ -201,6 +209,7 @@ export const postScrobble: CookieHandler = async (req, ctx, _params, session) =>
       receiptMs,
       idempotency: { key: key.key, requestHash },
       kick: kick(ctx),
+      beforeCommit: checkLive,
     });
   } catch (error) {
     if (error instanceof IdempotencyConflictError) return v12ErrorResponse('idempotency_conflict', ctx.requestId);
@@ -239,7 +248,7 @@ export function splitRecordUri(uri: string): { did: string; collection: string; 
   return { did, collection, rkey };
 }
 
-export const deleteScrobble: CookieHandler = async (_req, ctx, params, session) => {
+export const deleteScrobble: CookieHandler = async (req, ctx, params, session, sessions) => {
   const supplied = params.id ?? '';
   const fragmentAt = supplied.indexOf('#');
   const uri = fragmentAt < 0 ? supplied : supplied.slice(0, fragmentAt);
@@ -256,11 +265,15 @@ export const deleteScrobble: CookieHandler = async (_req, ctx, params, session) 
       return validationFailed(ctx, 'id', 'A batch listen URI needs one valid listen TID fragment.');
     const ids = listenId === null ? ['*'] : [listenId];
     return accepted(
-      enqueueBatchListenDelete(m, { did: session.did, uri, listenIds: ids, origin: 'web', kick: kick(ctx) }),
+      withLiveSession(sessions, req, session, () =>
+        enqueueBatchListenDelete(m, { did: session.did, uri, listenIds: ids, origin: 'web', kick: kick(ctx) }),
+      ),
     );
   }
   if (listenId !== null) return validationFailed(ctx, 'id', 'Fragments are only valid for scrobbleBatch listen URIs.');
-  const op = enqueueScrobbleDelete(m, { did: session.did, uri, origin: 'web', kick: kick(ctx) });
+  const op = withLiveSession(sessions, req, session, () =>
+    enqueueScrobbleDelete(m, { did: session.did, uri, origin: 'web', kick: kick(ctx) }),
+  );
   return accepted(op);
 };
 
@@ -268,9 +281,15 @@ export const deleteScrobble: CookieHandler = async (_req, ctx, params, session) 
 // Follows
 
 function followRoute(create: boolean): CookieHandler {
-  return async (_req, ctx, params, session) => {
+  return async (req, ctx, params, session, sessions) => {
     const m = deps(ctx);
-    const args = { did: session.did, subject: params.did ?? '', origin: 'web' as const, kick: kick(ctx) };
+    const args = {
+      did: session.did,
+      subject: params.did ?? '',
+      origin: 'web' as const,
+      kick: kick(ctx),
+      beforeCommit: liveCheck(sessions, req, session),
+    };
     const result = create ? await enqueueFollow(m, args) : await enqueueUnfollow(m, args);
     if (!result.ok) return validationFailed(ctx, 'did', result.reason.message);
     return accepted(result.operation);
@@ -280,22 +299,35 @@ function followRoute(create: boolean): CookieHandler {
 // ---------------------------------------------------------------------------
 // Loves
 
-export const putLove: CookieHandler = async (req, ctx, _params, session) => {
+export const putLove: CookieHandler = async (req, ctx, _params, session, sessions) => {
   const body = await readJsonBody(req, WRITE_MAX_BODY_BYTES);
   const m = deps(ctx);
-  const result = await enqueueLove(m, { did: session.did, input: body, origin: 'web', kick: kick(ctx) });
+  const result = await enqueueLove(m, {
+    did: session.did,
+    input: body,
+    origin: 'web',
+    kick: kick(ctx),
+    beforeCommit: liveCheck(sessions, req, session),
+  });
   if (!result.ok) return failure(ctx, result.reason);
   return accepted(result.operation);
 };
 
-export const deleteLove: CookieHandler = async (req, ctx, _params, session) => {
+export const deleteLove: CookieHandler = async (req, ctx, _params, session, sessions) => {
   const q = new URL(req.url).searchParams;
   const artist = singleParam(q, 'artist');
   const track = singleParam(q, 'track');
   if (artist === undefined) return validationFailed(ctx, 'artist', 'Required query parameter.');
   if (track === undefined) return validationFailed(ctx, 'track', 'Required query parameter.');
   const m = deps(ctx);
-  const result = await enqueueUnlove(m, { did: session.did, artist, track, origin: 'web', kick: kick(ctx) });
+  const result = await enqueueUnlove(m, {
+    did: session.did,
+    artist,
+    track,
+    origin: 'web',
+    kick: kick(ctx),
+    beforeCommit: liveCheck(sessions, req, session),
+  });
   if (!result.ok) return failure(ctx, result.reason);
   return accepted(result.operation);
 };
@@ -303,7 +335,7 @@ export const deleteLove: CookieHandler = async (req, ctx, _params, session) => {
 // ---------------------------------------------------------------------------
 // PUT /api/v1/account/indexing
 
-export const putIndexing: CookieHandler = async (req, ctx, _params, session) => {
+export const putIndexing: CookieHandler = async (req, ctx, _params, session, sessions) => {
   const body = await readJsonBody(req, WRITE_MAX_BODY_BYTES);
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return validationFailed(ctx, 'body', 'Expected a JSON object.');
@@ -317,7 +349,13 @@ export const putIndexing: CookieHandler = async (req, ctx, _params, session) => 
     return validationFailed(ctx, 'indexing', 'Expected enabled or disabled.');
   }
   const m = deps(ctx);
-  const result = await enqueueSettings(m, { did: session.did, indexing, origin: 'web', kick: kick(ctx) });
+  const result = await enqueueSettings(m, {
+    did: session.did,
+    indexing,
+    origin: 'web',
+    kick: kick(ctx),
+    beforeCommit: liveCheck(sessions, req, session),
+  });
   if (!result.ok) return failure(ctx, result.reason);
   return accepted(result.operation);
 };

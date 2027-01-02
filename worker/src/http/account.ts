@@ -42,6 +42,7 @@ import { errorResponse } from './error';
 import { json } from './json';
 import { type CookieHandler, cookieRoute, v12ErrorResponse, webWrites } from './operations';
 import { LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, parseLimit, readJsonBody, singleParam } from './params';
+import { withLiveSession } from './session-write';
 import { need, type RequestCtx, type RouteDef } from './types';
 
 /** The request body cap of PATCH /api/v1/account (OpenAPI x-maxBodyBytes). */
@@ -131,50 +132,56 @@ class PatchRefused extends Error {
   }
 }
 
-export const patchAccountRoute: CookieHandler = async (req, ctx, _params, session) => {
+export const patchAccountRoute: CookieHandler = async (req, ctx, _params, session, sessions) => {
   const patch = parseAccountPatch(await readJsonBody(req, ACCOUNT_MAX_BODY_BYTES));
   const m = need(ctx, 'deps');
   const db = m.db;
   let outcome: PatchOutcome;
   try {
-    outcome = db.tx((): PatchOutcome => {
-      if (getAccount(db, session.did) === null) {
-        return { ok: false, response: errorResponse('not_found', 404, ctx.requestId) };
-      }
-      const now = m.clock.nowMs();
-      if (patch.username !== undefined) {
-        const renamed = renameAccount(m, { did: session.did, username: patch.username });
-        if (!renamed.ok) {
-          // Thrown, so the transaction rolls back and no other field of the request changes.
-          throw new PatchRefused(
-            renamed.error === 'username_taken'
-              ? v12ErrorResponse('username_taken', ctx.requestId)
-              : renamed.error === 'username_invalid'
-                ? v12ErrorResponse('username_invalid', ctx.requestId, {
-                    username: 'Dotted usernames are reserved for your own verified handle.',
-                  })
-                : errorResponse('not_found', 404, ctx.requestId),
+    outcome = withLiveSession(
+      sessions,
+      req,
+      session,
+      (): PatchOutcome => {
+        if (getAccount(db, session.did) === null) {
+          return { ok: false, response: errorResponse('not_found', 404, ctx.requestId) };
+        }
+        const now = m.clock.nowMs();
+        if (patch.username !== undefined) {
+          const renamed = renameAccount(m, { did: session.did, username: patch.username });
+          if (!renamed.ok) {
+            // Thrown, so the transaction rolls back and no other field of the request changes.
+            throw new PatchRefused(
+              renamed.error === 'username_taken'
+                ? v12ErrorResponse('username_taken', ctx.requestId)
+                : renamed.error === 'username_invalid'
+                  ? v12ErrorResponse('username_invalid', ctx.requestId, {
+                      username: 'Dotted usernames are reserved for your own verified handle.',
+                    })
+                  : errorResponse('not_found', 404, ctx.requestId),
+            );
+          }
+        }
+        if (patch.shareNowPlaying !== undefined) {
+          db.run(
+            'UPDATE accounts SET share_now_playing = ?, updated_at_ms = ? WHERE did = ?',
+            patch.shareNowPlaying ? 1 : 0,
+            now,
+            session.did,
           );
         }
-      }
-      if (patch.shareNowPlaying !== undefined) {
-        db.run(
-          'UPDATE accounts SET share_now_playing = ?, updated_at_ms = ? WHERE did = ?',
-          patch.shareNowPlaying ? 1 : 0,
-          now,
-          session.did,
-        );
-      }
-      if (patch.importSharePercent !== undefined) {
-        db.run(
-          'UPDATE accounts SET import_share_pct = ?, updated_at_ms = ? WHERE did = ?',
-          patch.importSharePercent,
-          now,
-          session.did,
-        );
-      }
-      return { ok: true };
-    });
+        if (patch.importSharePercent !== undefined) {
+          db.run(
+            'UPDATE accounts SET import_share_pct = ?, updated_at_ms = ? WHERE did = ?',
+            patch.importSharePercent,
+            now,
+            session.did,
+          );
+        }
+        return { ok: true };
+      },
+      db,
+    );
   } catch (error) {
     if (error instanceof PatchRefused) return error.response;
     throw error;

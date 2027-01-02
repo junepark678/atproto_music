@@ -55,6 +55,7 @@ function observer(
       })),
       has: vi.fn(() => current !== undefined && (options.localSession ?? false)),
     },
+    probeRefresh: vi.fn(async (captured: typeof saved) => session.server.refresh(captured.tokenSet)),
     restore: vi.fn(async () => session),
   } as unknown as OAuthService;
   return {

@@ -39,7 +39,6 @@ import type { Transport } from '@atmusic/atproto/transport';
 import { FIXTURE_PREFIX } from '@atmusic/core/namespace';
 import { type FixedClock, fixedClock } from '@atmusic/core/test-support/clock';
 import { seededRandom } from '@atmusic/core/test-support/random';
-import type { OAuthSession } from '@atproto/oauth-client-node';
 import { vi } from 'vitest';
 import { MemoryRevocations } from '../../../src/app/revocations';
 import {
@@ -51,6 +50,7 @@ import {
   OAUTH_METADATA_PATH,
 } from '../../../src/bff/client-metadata';
 import { loadOAuthKeyset, type OAuthKeyset } from '../../../src/bff/keyset';
+import type { BoundOAuthSession } from '../../../src/bff/oauth-client';
 import { createOAuthService, type OAuthService, type OAuthServiceDeps } from '../../../src/bff/oauth-client';
 import { type Box, createBox } from '../../../src/crypto/box';
 import type { Logger, LogLevel } from '../../../src/do/contracts';
@@ -323,7 +323,7 @@ export async function createWorld(db: Db, o: WorldOptions = {}) {
       return svc.callback(params, { bindingHash: b.hash });
     },
     /** createRecord through the session's fetchHandler (DPoP, nonce retry, refresh). */
-    async writeScrobble(session: OAuthSession, n: number | string) {
+    async writeScrobble(session: BoundOAuthSession, n: number | string) {
       return session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

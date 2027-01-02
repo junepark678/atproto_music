@@ -647,7 +647,8 @@ describe('the confidential OAuth client', () => {
       expect(w.sessionRows()).toEqual([]);
       // The tokens issued for the wrong subject were revoked.
       expect(w.as.sessions(bob.did)[0]?.revoked?.source).toBe('endpoint');
-      expect(revokedSubs(w)).toEqual([bob.did]);
+      // (The library revokes them twice: when the store refuses the session, and when the callback fails.)
+      expect(new Set(revokedSubs(w))).toEqual(new Set([bob.did]));
     });
   });
 
@@ -1015,6 +1016,37 @@ describe('the confidential OAuth client', () => {
       expect(w.accountStatus(alice.did)).toBe('signed_out');
       expect(w.operationStates(alice.did)).toEqual(['blocked']);
       expect(w.as.sessions(alice.did).filter((x) => x.revoked === null)).toHaveLength(0);
+    });
+  });
+
+  it.each([
+    { end: 'fails its last check', fails: true },
+    { end: 'succeeds', fails: false },
+  ])('a sign-out that waits while a sign-in replaces the session applies only when that sign-in $end', async (c) => {
+    await withMigratedDb(async (db) => {
+      const { w, alice } = await world(db);
+      const { svc, hold } = gatedService(w);
+      await w.signIn(svc, alice);
+      w.seedAccount(alice.did, 'alice');
+      w.seedOperation('op-1', alice.did, 'queued');
+
+      // The second sign-in has the account's lock and is revoking the session before it.
+      const b = w.binding();
+      const params = await w.browse((await svc.authorize(alice.handle, { bindingHash: b.hash })).url);
+      const revokeHold = hold('/oauth/revoke');
+      const signingIn = svc.callback(params, { bindingHash: b.hash });
+      await until(() => revokeHold.reached);
+      const signingOut = svc.revoke(alice.did);
+      if (c.fails) w.plc.setRawDocument(alice.did, { ...w.plc.document(alice.did), verificationMethod: [] });
+      revokeHold.release();
+
+      if (c.fails) expect((await flowError(signingIn)).reason).toBe('identity_rejected');
+      else await signingIn;
+      await signingOut;
+      expect(w.sessionRows().map((r) => r.did)).toEqual(c.fails ? [] : [alice.did]);
+      expect(w.accountStatus(alice.did)).toBe(c.fails ? 'signed_out' : 'active');
+      expect(w.operationStates(alice.did)).toEqual([c.fails ? 'blocked' : 'queued']);
+      expect(w.as.sessions(alice.did).filter((x) => x.revoked === null)).toHaveLength(c.fails ? 0 : 1);
     });
   });
 

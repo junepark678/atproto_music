@@ -170,7 +170,8 @@ export async function createWithReconcile(
   const rkey = op.rkey;
   if (record === null || rkey === null) return { kind: 'permanent', code: 'invalid_record' };
   const uri = `at://${op.did}/${op.collection}/${rkey}`;
-  const result = await ctx.xrpc.procedure(
+  const result = await ctx.write(
+    [op],
     'com.atproto.repo.createRecord',
     { repo: op.did, collection: op.collection, rkey, record },
     'create',

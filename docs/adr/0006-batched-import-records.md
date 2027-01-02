@@ -349,7 +349,8 @@ intent was admitted. The rule is now:
   success never cleans the successor's receipts or counts statistics.
 - Only a definite rejection of the pinned original send itself (a received
   4xx: InvalidSwap, RecordNotFound, a validation, scope or sign-in error, a
-  rate limit) records `rejected`, after which a new fenced send may follow.
+  rate limit), or proof that it never left because its OAuth connection had
+  ended, records `rejected`, after which a new fenced send may follow.
   Elapsed time, reauth, unblocking, a budget refund, a present read, an
   absence read that lacks ordering (it is reached, then ordered as above) or
   a definite rejection of a later re-send never clear an unknown send. A

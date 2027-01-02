@@ -25,7 +25,6 @@ import {
   afterSend,
   answersRemoval,
   countedIfSent,
-  definitelyRejected,
   keepRemovalCommit,
   keepRemovalDone,
   markReached,
@@ -39,6 +38,7 @@ import {
   supersedeUncertain,
   type TargetRead,
   uncertainSend,
+  wroteNothing,
 } from './removal-fence';
 import type { ExecContext, Executor } from './runner';
 import { validRkey } from './scrobble-ops';
@@ -695,10 +695,10 @@ async function removeIds(op: OperationRow, ctx: ExecContext): Promise<Outcome> {
     const gate = pinSend(ctx.m.db, op, request, ctx.m.clock.nowMs());
     if (!gate.ok) return countedIfSent(sendDenied(ctx, op.id, gate), sent);
     sent = true;
-    const result = await ctx.xrpc.procedure(request.method, request.body, record === undefined ? 'delete' : 'put');
-    // Only a received refusal of this very send proves it changed nothing
-    // (a refusal of a re-send says nothing about the first one).
-    if (gate.original && definitelyRejected(result)) rejectSend(ctx.m.db, op.id);
+    const result = await ctx.write([op], request.method, request.body, record === undefined ? 'delete' : 'put');
+    // Only a refusal of this very send, or proof that it never left, shows
+    // that it changed nothing (a re-send says nothing about the first one).
+    if (gate.original && wroteNothing(result)) rejectSend(ctx.m.db, op.id);
     // InvalidSwap: something (this record or any other) was committed after
     // the head; nothing was written. Read a fresh head and container.
     if (!result.ok && result.failure.code === 'repository_changed') continue;

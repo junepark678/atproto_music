@@ -22,7 +22,7 @@ import { hasIdentity, lookupCreate, sameDigest } from './scrobble-ops';
 /** Persists a write of `settings/self` with the given indexing choice. */
 export async function enqueueSettings(
   m: ModuleDeps,
-  args: { did: string; indexing: Indexing; origin: Origin; kick?: () => void },
+  args: { did: string; indexing: Indexing; origin: Origin; kick?: () => void; beforeCommit?: () => void },
 ): Promise<EnqueueResult> {
   const prefix = m.config.prefix;
   if (prefix === null) throw new RangeError('the namespace gate is closed: no lexicon prefix');
@@ -30,8 +30,9 @@ export async function enqueueSettings(
   if (!built.ok) return { ok: false, reason: built.reason };
   const prepared = await prepare(built.record as unknown as Record<string, unknown>);
   const now = m.clock.nowMs();
-  const operation = m.db.tx(() =>
-    insertOperation(
+  const operation = m.db.tx(() => {
+    args.beforeCommit?.();
+    return insertOperation(
       m.db,
       {
         id: newOperationId(m.random),
@@ -45,8 +46,8 @@ export async function enqueueSettings(
         predecessors: unsettledOfKinds(m.db, args.did, ['settings.put']).map((o) => o.id),
       },
       now,
-    ),
-  );
+    );
+  });
   args.kick?.();
   return { ok: true, operation };
 }
@@ -61,7 +62,8 @@ export const settingsPutExecutor: Executor = {
       return { kind: 'permanent', code: 'invalid_record_identity' };
     }
     const record: unknown = JSON.parse(op.record_json);
-    const result = await ctx.xrpc.procedure(
+    const result = await ctx.write(
+      [op],
       'com.atproto.repo.putRecord',
       { repo: op.did, collection: op.collection, rkey: SETTINGS_RKEY, record },
       'put',

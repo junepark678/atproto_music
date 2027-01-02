@@ -15,7 +15,9 @@
 // attempt (ADR §5.8 Re-authentication). A token that cannot be refreshed
 // during a request (`ReauthRequiredError`, or the OAuth client's
 // TokenRefreshError / TokenRevokedError / TokenInvalidError) and a PDS 401 /
-// InvalidToken / ExpiredToken have the same effect.
+// InvalidToken / ExpiredToken have the same effect. So has a writer whose
+// connection the owner has ended (`PdsWriter.connection`), except that the work
+// is queued again at once when the owner has signed in again since (runner.ts).
 //
 // `PdsXrpc` ports web/src/outbox/runner.ts `PdsXrpc`: every failure is
 // classified with @atmusic/core/write-policy (crates/atproto/src/pds/write.rs
@@ -30,6 +32,7 @@ import type { Clock } from '@atmusic/core/deps';
 import { isTid } from '@atmusic/core/syntax';
 import { classify, classifyResponse, type WriteOperation } from '@atmusic/core/write-policy';
 import { TokenInvalidError, TokenRefreshError, TokenRevokedError } from '@atproto/oauth-client-node';
+import { type Connection, EndedOAuthFlowError, oauthConnectionFlow } from '../bff/oauth-stores';
 import { WRITE_COST } from './budget';
 
 /** policyFetch caps for PdsWriter requests (bound by the composition, N2-03/N4-01). */
@@ -41,7 +44,18 @@ export interface PdsWriter {
   readonly scope?: string;
   /** `OAuthSession.fetchHandler`: `pathname` is resolved against the session's PDS. */
   fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
+  /** Throws when nothing can be sent any more, as `fetchHandler` would. */
+  check?(): void;
+  /** What the owner has done with this writer's connection since; `live` when absent. */
+  connection?(): ConnectionState;
 }
+
+/**
+ * `ended`: the owner has disconnected, so the writer sends nothing more, and a
+ * refusal of its credentials says nothing about the next ones. `replaced`: the
+ * same, and the account has a session again.
+ */
+export type ConnectionState = 'live' | 'ended' | 'replaced';
 
 export interface PdsWriterSource {
   /** The DID's writer; null when it has no usable OAuth session (sign-in required). */
@@ -50,8 +64,8 @@ export interface PdsWriterSource {
 
 /** The session cannot be used without a new sign-in. */
 export class ReauthRequiredError extends Error {
-  constructor(message = 'sign-in required') {
-    super(message);
+  constructor(message = 'sign-in required', options?: { cause?: unknown }) {
+    super(message, options);
     this.name = 'ReauthRequiredError';
   }
 }
@@ -66,18 +80,40 @@ function isReauthError(error: unknown): boolean {
 }
 
 /** Adapts an OAuth session (`{did, fetchHandler}`) to PdsWriter. */
-export function sessionWriter(session: {
-  readonly did: string;
-  readonly tokenSet?: { readonly scope?: string };
-  fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
-}): PdsWriter {
+export function sessionWriter(
+  session: {
+    readonly did: string;
+    readonly connection: Connection;
+    fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
+  },
+  connected: () => boolean = () => true,
+): PdsWriter {
+  // A writer can also join a token refresh of the connection before its own. It is
+  // as useless as a replaced one then, and the next run takes another.
+  let joinedEnded = false;
+  const token = session.connection;
+  const check = () => {
+    // With this cause (`unsent`), the failure proves that the request wrote nothing.
+    if (token?.ended || joinedEnded || !connected()) {
+      throw new ReauthRequiredError(undefined, { cause: new EndedOAuthFlowError() });
+    }
+  };
   return {
     did: session.did,
-    ...(typeof session.tokenSet?.scope === 'string' ? { scope: session.tokenSet.scope } : {}),
+    check,
+    connection: () => {
+      if (!token?.ended && !joinedEnded) return 'live';
+      return connected() ? 'replaced' : 'ended';
+    },
     fetchHandler: async (pathname, init) => {
+      check();
       try {
-        return await session.fetchHandler(pathname, init);
+        return await oauthConnectionFlow.run(token, () => session.fetchHandler(pathname, init));
       } catch (error) {
+        if (error instanceof EndedOAuthFlowError) {
+          joinedEnded = true;
+          throw new ReauthRequiredError(undefined, { cause: error });
+        }
         if (isReauthError(error)) throw new ReauthRequiredError();
         throw error;
       }
@@ -93,12 +129,34 @@ export interface Failure {
   code: string;
   /** HTTP status of the answer, when there was one. */
   status?: number;
+  /** The connection had ended before the request left: nothing was written. */
+  unsent?: true;
   retryAfterMs?: number;
   error?: string;
   message?: string;
 }
 
 export type XrpcResult = { ok: true; status: number; body: unknown } | { ok: false; failure: Failure };
+
+/** A write that may have been carried out, or that the PDS rate limited: its attempt counts, whatever follows. */
+export interface SentWrite {
+  /** Why it is not settled, as the operation's error slug. */
+  code: string;
+  retryAfterMs?: number;
+}
+
+/** What a write's answer means for its attempt; null when it was refused or never left, so it wrote nothing. */
+export function sentWrite(result: XrpcResult): SentWrite | null {
+  if (result.ok) return { code: 'remote_write_unconfirmed' };
+  const { kind, code, status, retryAfterMs } = result.failure;
+  // By the status: the body may be unreadable. A 5xx may answer a create that was carried out, also when it
+  // says "already exists" (`ambiguous_create`).
+  if (kind === 'reauth' || (status !== undefined && status >= 400 && status < 500 && status !== 429)) return null;
+  return {
+    code: kind === 'transient' ? code : 'remote_write_unconfirmed',
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  };
+}
 
 export type RecordLookup =
   | { kind: 'present'; uri: string; cid: string; value: unknown }
@@ -202,6 +260,10 @@ export class PdsXrpc {
     return this.writer.scope;
   }
 
+  get connection(): ConnectionState {
+    return this.writer.connection?.() ?? 'live';
+  }
+
   /** POST a procedure. `operation` decides whether "already exists" is ambiguous. */
   procedure(
     nsid: string,
@@ -209,7 +271,6 @@ export class PdsXrpc {
     operation: WriteOperation,
     encoded?: string,
   ): Promise<XrpcResult> {
-    this.hooks.beforeWrite?.(writePoints(nsid, body));
     return this.send(
       `/xrpc/${nsid}`,
       {
@@ -218,7 +279,7 @@ export class PdsXrpc {
         body: encoded ?? JSON.stringify(body),
       },
       operation,
-      true,
+      writePoints(nsid, body),
     );
   }
 
@@ -228,29 +289,51 @@ export class PdsXrpc {
       `/xrpc/${nsid}?${search}`,
       { method: 'GET', headers: { accept: 'application/json' } },
       'put',
-      false,
+      null,
     );
   }
 
-  private async send(path: string, init: RequestInit, operation: WriteOperation, write: boolean): Promise<XrpcResult> {
+  /** A request that got no answer. */
+  private unanswered(error: unknown, operation: WriteOperation): XrpcResult {
+    const unsent =
+      error instanceof Error && error.cause instanceof EndedOAuthFlowError ? { unsent: true as const } : {};
+    if (isReauthError(error)) return { ok: false, failure: { kind: 'reauth', code: 'reauth_required', ...unsent } };
+    const code = transportCode(error);
+    if (code !== null) return { ok: false, failure: { kind: 'transient', code } };
+    const c = classify(error, { operation, clock: this.clock });
+    return { ok: false, failure: { ...c } };
+  }
+
+  /** `points`: what a write costs; null for a read. Nothing is awaited before the request is handed over. */
+  private async send(
+    path: string,
+    init: RequestInit,
+    operation: WriteOperation,
+    points: number | null,
+  ): Promise<XrpcResult> {
+    try {
+      this.writer.check?.();
+    } catch (error) {
+      return this.unanswered(error, operation);
+    }
+    if (points !== null) this.hooks.beforeWrite?.(points);
     let response: Response;
     try {
       response = await this.writer.fetchHandler(path, init);
     } catch (error) {
-      if (isReauthError(error)) return { ok: false, failure: { kind: 'reauth', code: 'reauth_required' } };
-      const code = transportCode(error);
-      if (code !== null) return { ok: false, failure: { kind: 'transient', code } };
-      const c = classify(error, { operation, clock: this.clock });
-      return { ok: false, failure: { ...c } };
+      return this.unanswered(error, operation);
     }
     if (response.status < 200 || response.status > 299) {
       const c = await classifyResponse(response, { operation, clock: this.clock });
-      if (write) this.hooks.afterWrite?.(response, c.retryAfterMs);
+      if (points !== null) this.hooks.afterWrite?.(response, c.retryAfterMs);
       const failure: Failure = { ...c, status: response.status };
-      if (c.code === 'sign_in_required') failure.kind = 'reauth';
+      // Decided after the body was read: a scope that an ended connection lacked is not a fault of the record.
+      if (c.code === 'sign_in_required' || (c.code === 'forbidden_scope' && this.connection !== 'live')) {
+        failure.kind = 'reauth';
+      }
       return { ok: false, failure };
     }
-    if (write) this.hooks.afterWrite?.(response);
+    if (points !== null) this.hooks.afterWrite?.(response);
     let text: string;
     try {
       text = await response.text();
@@ -402,12 +485,15 @@ export type Outcome =
       kind: 'split';
       children: Array<{ id: string; rkey: string; prepared: { record: object; digest: string }; entryIds: string[] }>;
     }
-  /** The session needs a new sign-in: the operation becomes `blocked` and the attempt is not counted. */
+  /**
+   * The session needs a new sign-in: the operation becomes `blocked`, and the
+   * attempt is not counted unless it sent a write (`SentWrite`).
+   */
   | { kind: 'reauth'; code?: string }
   /**
-   * The point budget cannot afford the next write of this attempt now, and
-   * nothing of the operation is left unconfirmed: it waits until `untilMs`
-   * (the binding window's end) and the attempt is not counted.
+   * The point budget cannot afford the next write of this attempt now: it
+   * waits until `untilMs` (the binding window's end), and the attempt is not
+   * counted unless it sent a write (`SentWrite`).
    */
   | { kind: 'deferred'; untilMs: number };
 

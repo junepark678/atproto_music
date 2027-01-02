@@ -1359,7 +1359,34 @@
     },
     {
       "case": "M6.3.3/disconnect_effect",
-      "target": "worker/test/write/suppression.test.ts › disabled settings deletes local data and keeps only suppression marker; other owners' follows to DID hidden"
+      "target": "worker/test/node/http/auth.test.ts › disconnect_effect: deletes the grant and cancels pending work before revocation finishes; a reconnect survives the late revoke",
+      "also": [
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a refresh already in flight cannot restore the deleted grant",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: authorize keeps the connection captured before its fresh identity check",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late PAR response cannot recreate pending state after reconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: abandoned authorization flows leave no connection map entry",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late identity mismatch from an ended callback cannot revoke the replacement grant",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old callback cannot quiet the new connection session-loss journal",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: shutdown bounds the total background revocation drain to five seconds",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a pending authorization is removed and cannot sign in after disconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a callback from before disconnect is refused after reopening the same database",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old callback held at code exchange cannot replace a reconnected session and its grant is revoked",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a writer captured from the old grant cannot dispatch after reconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late DPoP invalid_token response cannot refresh the replacement grant",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old multi-request delete never dispatches its delete after reconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an old held refresh cannot disturb a new grant publishing a scrobble",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an expired old writer held at refresh cannot write after disconnect",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: an upstream revocation failure still returns 204 after local deletion",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns another account leaves the connection of that account alone",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that returns a disconnected account cannot give it access back",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a session lost during a sign-in stays stored when the journal cannot record it",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: the loss of a session that could not be written to the database is journaled",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a sign-in that the policy refuses is refused as such when the timed check came first",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a late refusal of an old request does not put the old session cookie back",
+        "worker/test/node/http/auth.test.ts › disconnect_effect: a token check that refreshes late cannot disturb a new connection",
+        "scripts/test/restore.test.ts › disconnect_effect: restore clears pending OAuth states from both readable and accepted-loss copies"
+      ],
+      "note": "Disconnect, reconnect races, body-consuming cookie mutations, bounded shutdown revocation and pending-state restore behavior are exercised against the fake authorization server and local database."
     },
     {
       "case": "M6.3.3/suppression",
@@ -1367,7 +1394,7 @@
     },
     {
       "case": "M6.3.3/explicit_reconnect",
-      "target": "worker/test/write/suppression.test.ts › enabled/absent settings with newer rev clears suppression and requests admission"
+      "target": "worker/test/acceptance/federation.test.ts › settings disabled disconnects Carol; settings deleted reconnects after snapshot"
     },
     {
       "case": "M6.4.1/tag_version",

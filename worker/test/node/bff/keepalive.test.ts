@@ -2,7 +2,6 @@
 // are real library sessions at the fake AS; "in use" is seeded as rows of the
 // migration-2 tables; free space comes from an injected statfs.
 
-import { requestLocalLock } from '@atproto/oauth-client-node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { KEEPALIVE_MAX_PER_RUN, runOAuthKeepalive } from '../../../src/bff/keepalive';
 import type { OAuthService } from '../../../src/bff/oauth-client';
@@ -227,36 +226,46 @@ describe('oauth-keepalive', () => {
     async () => {
       await withMigratedDb(async (db) => {
         const w = await createWorld(db);
-        const svc = w.service();
-        const [u] = await signInMany(w, svc, 1, 'u');
+        const signInService = w.service();
+        const [u] = await signInMany(w, signInService, 1, 'u');
         w.advance(60 * DAY_MS);
-        // Another request of the DID (a PDS write's getSession, say) holds the library's per-DID
-        // lock when the run starts; it does not touch the session.
-        let releaseLock: (() => void) | undefined;
-        const lockHeld = requestLocalLock(
-          `@atproto-oauth-client-${u!.did}`,
-          () =>
-            new Promise<void>((r) => {
-              releaseLock = r;
-            }),
-        );
-        let revokeCalls = 0;
+        const svc = w.service();
+        let markReadReached!: () => void;
+        const readReached = new Promise<void>((resolve) => (markReadReached = resolve));
+        let releaseRead!: () => void;
+        const readGate = new Promise<void>((resolve) => (releaseRead = resolve));
+        const store = svc.sessionStore as unknown as { get: (did: string) => unknown };
+        const readStoredSession = store.get.bind(svc.sessionStore);
+        let holdRead = true;
+        store.get = async (did: string) => {
+          if (holdRead && did === u!.did) {
+            holdRead = false;
+            markReadReached();
+            await readGate;
+          }
+          return readStoredSession(did);
+        };
+        const activeRead = svc.restore(u!.did, false);
+        await readReached;
+        // A real OAuth session read holds this connection's library lock.
+        let markRevokeReached!: () => void;
+        const revokeReached = new Promise<void>((resolve) => (markRevokeReached = resolve));
         const oauth = {
           restore: svc.restore,
           flush: svc.flush,
           sessionStore: svc.sessionStore,
           revoke: (did: string, o?: Parameters<OAuthService['revoke']>[1]) => {
-            revokeCalls += 1;
+            markRevokeReached();
             return svc.revoke(did, o);
           },
         };
-        // The run finds the DID idle and its revoke waits for the lock ...
+        // The run finds the DID idle and waits for that lock ...
         const running = runOAuthKeepalive({ db, clock: w.clock, log: w.log, oauth, diskLow: () => false });
-        await until(() => revokeCalls === 1 && releaseLock !== undefined);
-        // ... while the user signs in to the web UI.
+        await revokeReached;
+        // ... while the DID comes into use.
         seed(w, u!.did, 'web_session', w.clock.nowMs());
-        releaseLock!();
-        await lockHeld;
+        releaseRead();
+        await activeRead;
         const report = await running;
 
         expect(report.signedOut).toEqual([]);

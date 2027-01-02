@@ -81,7 +81,7 @@ export type FailureCode =
 export interface Classification {
   kind: FailureKind;
   code: FailureCode;
-  /** Server-requested wait in ms (Retry-After or RateLimit-Reset), uncapped; transient only. */
+  /** Server-requested wait in ms (Retry-After or RateLimit-Reset), uncapped; 429 and 5xx only. */
   retryAfterMs?: number;
   /** The XRPC error name from the body, when there was one. */
   error?: string;
@@ -188,6 +188,8 @@ function classifyStatus(
     throw new RangeError(`classify is for failed writes; got success status ${status}`);
   }
   const operation = options.operation ?? 'create';
+  const wait = status === 429 || status >= 500 ? retryAfterFromHeaders(headers, options.clock) : undefined;
+  const retryAfter = wait === undefined ? {} : { retryAfterMs: wait };
   const named = {
     ...(body.error === undefined ? {} : { error: body.error }),
     ...((body.error !== 'InvalidRequest' && body.error !== 'InvalidRecord') || body.message === undefined
@@ -202,15 +204,14 @@ function classifyStatus(
     (body.error !== undefined && ALREADY_EXISTS_ERRORS.has(body.error)) ||
     (body.message !== undefined && ALREADY_EXISTS_MESSAGE.test(body.message));
   if (operation === 'create' && alreadyExists && (status === 400 || status === 409 || status >= 500)) {
-    return { kind: 'ambiguous_create', code: 'record_already_exists', ...named };
+    return { kind: 'ambiguous_create', code: 'record_already_exists', ...retryAfter, ...named };
   }
 
   if (status === 429 || status >= 500) {
-    const retryAfterMs = retryAfterFromHeaders(headers, options.clock);
     return {
       kind: 'transient',
       code: status === 429 ? 'upstream_rate_limited' : 'upstream_unavailable',
-      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      ...retryAfter,
       ...named,
     };
   }

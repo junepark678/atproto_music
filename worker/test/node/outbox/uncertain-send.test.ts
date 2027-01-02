@@ -25,6 +25,7 @@ import { removeScrobble } from '../../../src/lastfm/write-methods';
 import { admitListenDelete } from '../../../src/listenbrainz/token-routes';
 import { enqueueBatchListenDelete } from '../../../src/outbox/batch-delete-ops';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
+import { sessionWriter } from '../../../src/outbox/pds-writer';
 import { HEAD_RETRY_MS, HOLD_MAX_MS } from '../../../src/outbox/removal-fence';
 import { resumeAfterSignIn } from '../../../src/outbox/runner';
 import { proofAt } from '../../write/support';
@@ -617,6 +618,43 @@ it.each(KINDS)(
       const polls = await poll(h, removal.id, 3);
       expect(writes(h, mark)).toEqual([]);
       expect(polls.every((p) => p.state === 'queued' && p.code === 'removal_send_uncertain')).toBe(true);
+    });
+  },
+);
+
+it.each(KINDS)(
+  'a %s re-send that never left, because its connection ended, keeps the unknown send pinned',
+  async (kind) => {
+    await withHarness(async (h) => {
+      const { removal } = await admit(h, kind);
+      h.kit.pds.Alice.fail({ nsid: methodOf(kind) }, { kind: 'status', status: 500, error: 'InternalServerError' });
+      await h.run();
+      const { removal_send_json } = h.op(removal.id);
+      expect(h.op(removal.id)).toMatchObject({ removal_send_state: 'pending', attempts: 1 });
+
+      const writerFor = h.writers.writerFor.bind(h.writers);
+      h.writers.writerFor = async (did: string) => {
+        const writer = await writerFor(did);
+        if (writer === null) return null;
+        const connection = { did, ended: false, flows: 0, callbacks: 0, signIns: 0, signOutPending: false };
+        const fetchHandler = async (path: string, init?: RequestInit) => {
+          const response = await writer.fetchHandler(path, init);
+          if (path.includes(`/xrpc/${GET}`)) connection.ended = true;
+          return response;
+        };
+        return { ...sessionWriter({ did, connection, fetchHandler }), scope: writer.scope };
+      };
+      advanceTo(h, h.op(removal.id).due_at);
+      await h.run();
+      expect(writes(h)).toHaveLength(1);
+      expect(h.op(removal.id)).toMatchObject({ state: 'queued', removal_send_state: 'pending', removal_send_json });
+
+      h.writers.writerFor = writerFor;
+      advanceTo(h, h.op(removal.id).due_at);
+      await h.runUntilIdle(5);
+      expect(writes(h)).toHaveLength(2);
+      expect(writes(h)[1]?.body).toEqual(writes(h)[0]?.body);
+      expect(h.op(removal.id)).toMatchObject({ state: 'succeeded' });
     });
   },
 );

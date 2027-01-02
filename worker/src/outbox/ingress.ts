@@ -64,6 +64,8 @@ export interface AcceptListensArgs {
   idempotency?: Idempotency;
   /** Kicks the outbox timer after the commit. */
   kick?: () => void;
+  /** Synchronous request/session fence, checked at the start of the commit transaction. */
+  beforeCommit?: () => void;
 }
 
 export type ListenResult =
@@ -143,6 +145,7 @@ export async function acceptListens(m: ModuleDeps, args: AcceptListensArgs): Pro
   const db = m.db;
   const now = args.receiptMs;
   const outcome = db.tx((): AcceptListensResult => {
+    args.beforeCommit?.();
     const cap = dailyListenCap(m, args.did);
     let used = acceptedInWindow(m, args.did, now);
     if (args.idempotency !== undefined) {

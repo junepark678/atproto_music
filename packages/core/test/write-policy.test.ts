@@ -171,6 +171,17 @@ describe('failure classification', () => {
       classify({ status: 500, body: { error: 'InternalServerError', message: 'There is already a value at key: x/y' } })
         .kind,
     ).toBe('ambiguous_create');
+    // Like any 5xx it keeps the wait the server asked for; a 4xx does not.
+    for (const [status, wait] of [
+      [503, { retryAfterMs: 120_000 }],
+      [409, {}],
+    ] as const) {
+      expect(classify({ status, headers: { 'retry-after': '120' }, body: { message: 'already exists' } })).toEqual({
+        kind: 'ambiguous_create',
+        code: 'record_already_exists',
+        ...wait,
+      });
+    }
     // Only creates can be ambiguous; for a delete or put the same answer is a plain rejection.
     expect(classify(exists, { operation: 'delete' })).toEqual({
       kind: 'permanent',

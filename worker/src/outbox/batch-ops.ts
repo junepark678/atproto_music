@@ -61,7 +61,7 @@ export const batchCreateExecutor: Executor = {
     const record = recordOf(op) as unknown as ScrobbleBatchRecord;
     const body = { repo: op.did, collection: op.collection, rkey: op.rkey, record };
     // The exact bytes `valid` measured are the bytes sent.
-    const result = await ctx.xrpc.procedure('com.atproto.repo.createRecord', body, 'create', JSON.stringify(body));
+    const result = await ctx.write([op], 'com.atproto.repo.createRecord', body, 'create', JSON.stringify(body));
     if (result.ok) {
       const body = result.body as { uri?: unknown; cid?: unknown } | null;
       const uri = `at://${op.did}/${op.collection}/${op.rkey}`;

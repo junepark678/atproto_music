@@ -1063,6 +1063,10 @@ export async function restore(options: RestoreOptions, deps: RestoreDeps): Promi
       }
     }
 
+    // OAuth states belong to an in-process sign-in attempt. A restore starts a
+    // new process, so every pending authorization must begin again.
+    tmpDb.prepare('DELETE FROM oauth_states').run();
+
     const keys = checkKeys(tmpDb, box, clock.nowMs());
     const configured = options.secrets.encryptionKeys.map((k) => k.id).join(', ');
     say(

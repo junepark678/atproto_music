@@ -176,7 +176,8 @@ test('a pre-ready connection rejection cannot satisfy ready-and-stopped lifecycl
       'installed local Chromium is required for lifecycle acceptance',
     ).resolves.toBeUndefined();
     connect.mockRejectedValue(new Error('controlled CDP rejection before ready'));
-    const deadline = deadlines(2_000, 2_500);
+    // Chromium must get as far as its port, which takes longer on a busy machine; the rejection follows at once.
+    const deadline = deadlines(10_000, 10_500);
     const launch = owner.startChromium({ interactive: false, ...deadline });
     let readyFulfilled = false;
     let sigstopSucceeded = false;

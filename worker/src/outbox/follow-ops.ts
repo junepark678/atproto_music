@@ -40,6 +40,7 @@ export interface EnqueueFollowArgs {
   subject: string;
   origin: Origin;
   kick?: () => void;
+  beforeCommit?: () => void;
 }
 
 interface FollowProof {
@@ -93,6 +94,7 @@ async function enqueueFollowIntent(m: ModuleDeps, args: EnqueueFollowArgs, creat
   const now = m.clock.nowMs();
   const kind = create ? 'follow.put' : 'follow.delete';
   const operation = m.db.tx(() => {
+    args.beforeCommit?.();
     // Only the latest intent may coalesce: searching for ANY earlier matching
     // PUT would collapse PUT → DELETE → PUT and lose the final follow. Keep
     // this read and the insert in one synchronous transaction, after awaits.
@@ -212,6 +214,7 @@ export async function deleteMatching(
     const refused = ctx.afford(WRITE_COST.delete);
     if (refused !== null) return refused;
     beforeDelete?.({ uri: r.uri, cid: r.cid });
+    // Not `ctx.write`: a confirmed delete leaves nothing open, and an attempt cut short later lists again.
     const result = await ctx.xrpc.procedure(
       'com.atproto.repo.deleteRecord',
       { repo: op.did, collection: op.collection, rkey, swapRecord: r.cid },

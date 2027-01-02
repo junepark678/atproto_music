@@ -60,6 +60,7 @@ test('owned child termination sends a bounded kill fallback and waits for proces
     child.once('message', resolveReady);
     child.once('error', reject);
   });
-  await terminateChild(child, 25);
+  // Long enough for a busy machine to report the exit after SIGKILL.
+  await terminateChild(child, 1_000);
   expect(child.signalCode).toBe('SIGKILL');
 });

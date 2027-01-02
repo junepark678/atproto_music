@@ -1299,6 +1299,31 @@ function boxOf(doc: Record<string, unknown>): { box: Box; secrets: Secrets } {
 // ---------------------------------------------------------------------------
 
 describe('restore.ts', () => {
+  it('disconnect_effect: restore clears pending OAuth states from both readable and accepted-loss copies', async () => {
+    const pendingState =
+      'INSERT INTO oauth_states(key_hash,ciphertext,key_id,session_binding,expires_at_ms) ' +
+      "VALUES(randomblob(32),zeroblob(48),'e1',randomblob(32),9223372036854775807)";
+
+    const readable = await buildWorld({ backupSql: [pendingState], liveSql: [pendingState] });
+    const readableSystemd = new FakeSystemd(readable, { servicePort: null });
+    await readableSystemd.boot();
+    const readableResult = await restoreCli(readable, readableSystemd, [...baseArgs(readable), '--no-ready-check']);
+    expect(readableResult.code, `${readableResult.stdout}\n${readableResult.stderr}`).toBe(0);
+    expect(query(readable.dbPath, 'SELECT count(*) AS n FROM oauth_states')).toEqual([{ n: 0 }]);
+
+    const acceptedLoss = await buildWorld({ backupSql: [pendingState] });
+    writeFileSync(acceptedLoss.dbPath, 'unreadable live database');
+    const lossSystemd = new FakeSystemd(acceptedLoss, { servicePort: null });
+    await lossSystemd.boot();
+    const lossResult = await restoreCli(acceptedLoss, lossSystemd, [
+      ...baseArgs(acceptedLoss),
+      '--accept-loss',
+      '--no-ready-check',
+    ]);
+    expect(lossResult.code, `${lossResult.stdout}\n${lossResult.stderr}`).toBe(0);
+    expect(query(acceptedLoss.dbPath, 'SELECT count(*) AS n FROM oauth_states')).toEqual([{ n: 0 }]);
+  });
+
   it('retains live receipts and gaps in a readable restore', async () => {
     const world = await buildWorld({
       backupSql: [
