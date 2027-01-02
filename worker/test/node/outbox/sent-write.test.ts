@@ -3,7 +3,6 @@
 // budget (`ExecContext.write`, ADR 0005 §5.8). Whether the account or the batch
 // lane has to wait is decided on its own. Fakes only, a frozen clock.
 
-import { nextDelayMs } from '@atmusic/core/write-policy';
 import { expect, it } from 'vitest';
 import { applyRecordProof } from '../../../src/do/write/apply-record';
 import { createJob } from '../../../src/imports/jobs';
@@ -12,6 +11,7 @@ import { chargePoints } from '../../../src/outbox/budget';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
 import { insertOperation, newOperationId, prepare } from '../../../src/outbox/operations';
 import type { ConnectionState } from '../../../src/outbox/pds-writer';
+import { HEAD_RETRY_MS } from '../../../src/outbox/removal-fence';
 import { resumeAfterSignIn } from '../../../src/outbox/runner';
 import { enqueueScrobbleCreates } from '../../../src/outbox/scrobble-ops';
 import { enqueueSettings } from '../../../src/outbox/settings-ops';
@@ -216,13 +216,13 @@ it.each(on(SENT))(
         expect(h.op(id)).toMatchObject({
           state: c.connection === 'replaced' ? 'queued' : 'blocked',
           attempts: 10,
-          due_at: T0 + nextDelayMs(10, h.m.random),
+          due_at: T0 + HEAD_RETRY_MS,
         });
 
         // Nothing is sent an eleventh time: the next run only looks, and finds the write carried out.
         const sent = writes(h);
         if (c.connection !== 'replaced') expect(resumeAfterSignIn(h.m, h.alice)).toBe(1);
-        h.kit.clock.advance(nextDelayMs(10, h.m.random));
+        h.kit.clock.advance(HEAD_RETRY_MS);
         await h.runUntilIdle(5);
         expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
         expect(writes(h)).toBe(sent);
@@ -423,13 +423,53 @@ it.each(REMOVALS)('a tenth send (%s) that cannot be read back is looked at again
   await withHarness(async (h) => {
     const id = await limitedRepeat(h, work, 10);
     expect(h.op(id)).toMatchObject({ state: 'queued', attempts: 10 });
-    expect(h.op(id).due_at - h.kit.clock.nowMs()).toBeLessThanOrEqual(10_000);
-    const sent = writes(h);
-    h.kit.clock.advance(400_000);
+    const before = { sent: writes(h), looks: h.writers.count(GET) };
+    h.kit.clock.advance(10_000);
     await h.runUntilIdle(5);
-    expect(writes(h)).toBe(sent);
+    expect(h.writers.count(GET)).toBeGreaterThan(before.looks);
+    expect(writes(h)).toBe(before.sent);
   });
 });
+
+it.each([401, 403].flatMap((status) => (['ended', 'replaced'] as const).map((connection) => ({ status, connection }))))(
+  'a removal behind a tenth one goes on soon when that read-back is refused with a $status that breaks off, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const first = await WORK[REMOVALS[1]](h);
+      const uri = `at://${h.alice}/${BATCH}/${RKEY}`;
+      const behind = enqueueBatchListenDelete(h.m, {
+        did: h.alice,
+        uri,
+        listenIds: ['3lb2batchidac'],
+        origin: 'web',
+      }).id;
+      h.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', first);
+      let wrote = false;
+      let refused = false;
+      await runWith(
+        h,
+        async (nsid, forward) => {
+          if (WRITES.has(nsid)) {
+            wrote = true;
+            return forward();
+          }
+          if (!wrote || nsid !== GET) return undefined;
+          refused = true;
+          return new Response(BREAKS_OFF(), { status: c.status });
+        },
+        () => (refused ? c.connection : 'live'),
+      );
+      expect(refused).toBe(true);
+      expect(h.op(first)).toMatchObject({ state: c.connection === 'ended' ? 'blocked' : 'queued', attempts: 10 });
+
+      if (c.connection === 'ended') resumeAfterSignIn(h.m, h.alice);
+      h.kit.clock.advance(HEAD_RETRY_MS);
+      await h.runUntilIdle(5);
+      expect(h.op(first)).toMatchObject({ state: 'succeeded', attempts: 10 });
+      expect(h.op(behind)).toMatchObject({ state: 'succeeded', attempts: 1 });
+    });
+  },
+);
 
 it('imported listens of a split batch that cannot be read before their own send wait as long as the server asks', async () => {
   await withHarness(async (h) => {

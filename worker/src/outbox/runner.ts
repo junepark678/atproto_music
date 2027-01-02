@@ -98,7 +98,7 @@ import {
   sentWrite,
   type XrpcResult,
 } from './pds-writer';
-import { exhaustedUncertain, heldRemovalEdgeSql } from './removal-fence';
+import { exhaustedUncertain, HEAD_RETRY_MS, heldRemovalEdgeSql } from './removal-fence';
 import { scrobbleCreateExecutor } from './scrobble-ops';
 import { settingsPutExecutor } from './settings-ops';
 
@@ -929,7 +929,10 @@ interface Sent {
   untilMs: number;
 }
 
-/** When an operation is due again after an attempt: its retry delay, raised by every wait that it was asked for. */
+/**
+ * When an operation is due again after an attempt: its retry delay, raised by every wait that it was asked for.
+ * After the last attempt only reads follow, so nothing holds the next look (and a removal behind it) back.
+ */
 function retryAt(
   op: OperationRow,
   now: number,
@@ -937,6 +940,7 @@ function retryAt(
   sent: Sent | undefined,
   retryAfterMs = 0,
 ): number {
+  if (op.attempts >= MAX_ATTEMPTS) return now + HEAD_RETRY_MS;
   return now + nextDelayMs(op.attempts, random, Math.max(retryAfterMs, (sent?.untilMs ?? now) - now));
 }
 
