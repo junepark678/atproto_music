@@ -397,7 +397,7 @@ unix socket $XDG_RUNTIME_DIR/atmusic/admin.sock  (admin only)
 - **Hooks:**
   - `onSessionUpdated(sub)` sets `accounts.oauth_status='active'` and moves that DID's `blocked` operations back to `queued` (the session store itself is written by `sessionStore.set`, §5.5);
   - `onSessionDeleted(sub, cause)` sets `accounts.oauth_status='reauth_required'` and blocks that DID's operations without failing them (§5.8). The UI shows a re-sign-in banner.
-  - **Re-sign-in.** `OAuthClient.callback()` always calls `revoke(sub)` on the previous session before storing the new one (`oauth-client.js:196-205`), and that fires `onSessionDeleted` for the same DID. The callback's connection-local counter suppresses that old-row deletion from setting `reauth_required` or blocking operations. `onSessionUpdated` then marks the account active and unblocks its operations, so a user who signs in again with queued operations sees them run.
+  - **Re-sign-in.** `OAuthClient.callback()` always calls `revoke(sub)` on the previous session before storing the new one (`oauth-client.js:196-205`), and that fires `onSessionDeleted` for the same DID. That deletion runs inside the callback's replacement context (`replacingSession`), where it does not set `reauth_required` or block operations. `onSessionUpdated` then marks the account active and unblocks its operations, so a user who signs in again with queued operations sees them run.
 - **Alternative kept documented:** `@atcute/oauth-node-client` 2.0.1 (ADR 0004 §15). Not chosen, because its key-rotation behaviour is undocumented and its source was not inspected.
 
 ### 5.3 Client metadata and JWKS (dynamic, `worker/src/bff/client-metadata.ts`)
