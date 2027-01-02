@@ -98,7 +98,7 @@ import {
   sentWrite,
   type XrpcResult,
 } from './pds-writer';
-import { exhaustedUncertain, heldRemovalEdgeSql } from './removal-fence';
+import { exhaustedUncertain, heldRemovalEdgeSql, SEND_UNRESOLVED } from './removal-fence';
 import { scrobbleCreateExecutor } from './scrobble-ops';
 import { settingsPutExecutor } from './settings-ops';
 
@@ -1095,18 +1095,21 @@ function finish(m: ModuleDeps, op: OperationRow, outcome: Outcome, now: number, 
           op.id,
         ).rowsWritten === 1
       );
-    case 'waiting':
+    case 'waiting': {
+      // A hold that may send its request again waits at least its retry delay; the others only read.
+      const again = outcome.code === SEND_UNRESOLVED ? (dueAgain() ?? 0) : 0;
       return (
         db.run(
           `UPDATE operations SET state='queued', attempts=attempts-?, due_at=?, last_error=?, updated_at_ms=?
          WHERE id=? AND state='running'`,
           outcome.counted === true ? 0 : refund,
-          outcome.untilMs,
+          Math.max(outcome.untilMs, again),
           outcome.code ?? 'remote_state_unavailable',
           now,
           op.id,
         ).rowsWritten === 1
       );
+    }
     case 'reauth':
       // Not failed (ADR §5.8 Re-authentication).
       return (

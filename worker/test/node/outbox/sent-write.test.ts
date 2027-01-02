@@ -347,17 +347,19 @@ it.each(
 it.each(
   [
     ...CREATES.map((work) => ({ work, answer: () => error(503, 'InternalServerError', DUPLICATE, WAIT) })),
-    { work: REMOVALS[1], answer: () => error(503, 'InternalServerError', undefined, WAIT) },
+    ...REMOVALS.map((work) => ({ work, answer: () => error(503, 'InternalServerError', undefined, WAIT) })),
   ].flatMap((c) => [
-    { ...c, finds: 'nothing new', read: undefined },
-    { ...c, finds: 'an outage', read: () => error(500, 'InternalServerError') },
+    { ...c, finds: 'nothing new', fails: () => false },
+    { ...c, finds: 'an outage', fails: () => true },
+    // Of a removal, the repository head can still be read: the same request may go out again.
+    { ...c, finds: 'an outage of the record only', fails: (nsid: string) => nsid === GET },
   ]),
 )('a write ($work) answered 503 waits as long as the server asks when its read-back finds $finds', async (c) => {
   await withHarness(async (h) => {
     const id = await WORK[c.work](h);
     let wrote = false;
     await runWith(h, async (nsid) => {
-      if (!WRITES.has(nsid)) return wrote ? c.read?.() : undefined;
+      if (!WRITES.has(nsid)) return wrote && c.fails(nsid) ? error(500, 'InternalServerError') : undefined;
       wrote = true;
       return c.answer();
     });
