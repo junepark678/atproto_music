@@ -438,7 +438,7 @@ async function deleteWithSwap(op: OperationRow, ctx: ExecContext, predecessors: 
     const gate = pinSend(ctx.m.db, op, request, ctx.m.clock.nowMs());
     if (!gate.ok) return countedIfSent(sendDenied(ctx, op.id, gate), sent);
     sent = true;
-    const result = await ctx.xrpc.procedure(request.method, request.body, 'delete');
+    const result = await ctx.write([op], request.method, request.body, 'delete');
     // Only a refusal of this very send, or proof that it never left, shows that it changed nothing.
     if (gate.original && wroteNothing(result)) rejectSend(ctx.m.db, op.id);
     if (result.ok) {
@@ -456,8 +456,7 @@ async function deleteWithSwap(op: OperationRow, ctx: ExecContext, predecessors: 
       // metadata was left out): the read-back orders it, read-only. A body
       // that does not answer this request is read back like a lost answer.
       const seen = await observe();
-      if (seen.kind === 'outcome')
-        return afterSend(ctx.m.db, op.id, seen.outcome, { kind: 'transient', code: 'remote_delete_unconfirmed' });
+      if (seen.kind === 'outcome') return afterSend(ctx.m.db, op.id, seen.outcome);
       if (seen.kind === 'settled') return { kind: 'succeeded', uri, hints, swapCid: swap };
       return { kind: 'transient', code: 'remote_delete_unconfirmed', swapCid: seen.found.cid };
     }
@@ -477,8 +476,6 @@ async function deleteWithSwap(op: OperationRow, ctx: ExecContext, predecessors: 
       if (refusedUnknown) {
         const refusal = refusedWhileUnknown(ctx, op.id, failureOutcome(failure));
         if (refusal.kind === 'reauth') return refusal;
-        if (refusal.kind === 'transient' && failure.code !== 'repository_changed')
-          return afterSend(ctx.m.db, op.id, seen.outcome, refusal);
       }
       return afterSend(ctx.m.db, op.id, seen.outcome);
     }

@@ -214,6 +214,7 @@ export async function deleteMatching(
     const refused = ctx.afford(WRITE_COST.delete);
     if (refused !== null) return refused;
     beforeDelete?.({ uri: r.uri, cid: r.cid });
+    // Not `ctx.write`: a confirmed delete leaves nothing open, and an attempt cut short later lists again.
     const result = await ctx.xrpc.procedure(
       'com.atproto.repo.deleteRecord',
       { repo: op.did, collection: op.collection, rkey, swapRecord: r.cid },

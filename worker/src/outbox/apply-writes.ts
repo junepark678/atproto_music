@@ -28,7 +28,8 @@
 // - **Every write request is budget-checked** (`ExecContext.afford`) before
 //   it is sent, bisection halves and singles included. What the point budget
 //   cannot afford gets the `deferred` outcome: it waits for the binding
-//   window to end, and the attempt is not counted (nothing of it was written).
+//   window to end, and the attempt is not counted unless an earlier request of
+//   it may have been carried out (`ExecContext.write`).
 // - A transient failure (network, 5xx, 429) may or may not have committed:
 //   the members are retried later, by the read-first rule above.
 // - A success whose `results` do not name every expected URI is treated as
@@ -177,7 +178,7 @@ async function sendWrites(
     return new Map([[op.id, await single(op)]]);
   }
   const { body } = encodeBatch(did, ops);
-  const result = await ctx.xrpc.procedure(APPLY_WRITES, { repo: did, writes }, 'create', body);
+  const result = await ctx.write(ops, APPLY_WRITES, { repo: did, writes }, 'create', body);
   if (result.ok) {
     const results = (result.body as { results?: unknown } | null)?.results;
     if (!Array.isArray(results) || results.length !== ops.length) {

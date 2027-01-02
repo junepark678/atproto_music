@@ -17,7 +17,7 @@ import type { EnqueueResult } from './follow-ops';
 import { insertOperation, newOperationId, outboxCollections, prepare, unsettledOfKinds } from './operations';
 import { failureOutcome } from './pds-writer';
 import type { ExecContext, Executor } from './runner';
-import { confirmWrite, hasIdentity, lookupCreate, sameDigest } from './scrobble-ops';
+import { hasIdentity, lookupCreate, sameDigest } from './scrobble-ops';
 
 /** Persists a write of `settings/self` with the given indexing choice. */
 export async function enqueueSettings(
@@ -62,7 +62,8 @@ export const settingsPutExecutor: Executor = {
       return { kind: 'permanent', code: 'invalid_record_identity' };
     }
     const record: unknown = JSON.parse(op.record_json);
-    const result = await ctx.xrpc.procedure(
+    const result = await ctx.write(
+      [op],
       'com.atproto.repo.putRecord',
       { repo: op.did, collection: op.collection, rkey: SETTINGS_RKEY, record },
       'put',
@@ -77,7 +78,7 @@ export const settingsPutExecutor: Executor = {
             cid: body.cid,
             hints: [{ collection: op.collection, rkey: SETTINGS_RKEY }],
           }
-        : confirmWrite(op, ctx, matches);
+        : lookupCreate(op, ctx, matches, 'remote_write_unconfirmed');
     }
     if (result.failure.kind === 'missing') return lookupCreate(op, ctx, matches, 'remote_write_unconfirmed');
     return failureOutcome(result.failure);

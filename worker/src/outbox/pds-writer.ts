@@ -138,6 +138,26 @@ export interface Failure {
 
 export type XrpcResult = { ok: true; status: number; body: unknown } | { ok: false; failure: Failure };
 
+/** A write that may have been carried out, or that the PDS rate limited: its attempt counts, whatever follows. */
+export interface SentWrite {
+  /** Why it is not settled, as the operation's error slug. */
+  code: string;
+  retryAfterMs?: number;
+}
+
+/** What a write's answer means for its attempt; null when it was refused or never left, so it wrote nothing. */
+export function sentWrite(result: XrpcResult): SentWrite | null {
+  if (result.ok) return { code: 'remote_write_unconfirmed' };
+  const { kind, code, status, retryAfterMs } = result.failure;
+  // A 5xx that says "already exists" (`ambiguous_create`) may answer a create that was carried out.
+  const refused = kind === 'reauth' || (status !== undefined && status >= 400 && status < 500);
+  if (refused && code !== 'upstream_rate_limited') return null;
+  return {
+    code: kind === 'transient' ? code : 'remote_write_unconfirmed',
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  };
+}
+
 export type RecordLookup =
   | { kind: 'present'; uri: string; cid: string; value: unknown }
   | { kind: 'absent' }
@@ -465,12 +485,15 @@ export type Outcome =
       kind: 'split';
       children: Array<{ id: string; rkey: string; prepared: { record: object; digest: string }; entryIds: string[] }>;
     }
-  /** The session needs a new sign-in: the operation becomes `blocked` and the attempt is not counted. */
+  /**
+   * The session needs a new sign-in: the operation becomes `blocked`, and the
+   * attempt is not counted unless it sent a write (`SentWrite`).
+   */
   | { kind: 'reauth'; code?: string }
   /**
-   * The point budget cannot afford the next write of this attempt now, and
-   * nothing of the operation is left unconfirmed: it waits until `untilMs`
-   * (the binding window's end) and the attempt is not counted.
+   * The point budget cannot afford the next write of this attempt now: it
+   * waits until `untilMs` (the binding window's end), and the attempt is not
+   * counted unless it sent a write (`SentWrite`).
    */
   | { kind: 'deferred'; untilMs: number };
 

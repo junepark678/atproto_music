@@ -18,7 +18,10 @@
 //   spending an attempt. Every write request an attempt sends is checked
 //   (`ExecContext.afford`), bisection halves, singles and each delete of an
 //   unfollow included, so the ledger is never overspent; an attempt the
-//   budget stops is `deferred` (queued again, attempt not counted).
+//   budget stops is `deferred` (queued again).
+// - An attempt that ends for want of budget, a sign-in or a scope does not
+//   count, unless it sent a write that may have been carried out or was rate
+//   limited (`ExecContext.write`).
 // - Several due creates of a DID go as one applyWrites batch (apply-writes.ts,
 //   at most one batch per DID per run); everything else runs singly, at most
 //   MAX_SINGLES_PER_RUN per run.
@@ -86,7 +89,15 @@ import {
   persistRunning,
   unblockOperations,
 } from './operations';
-import { type HintTarget, type Outcome, type PdsWriterSource, PdsXrpc } from './pds-writer';
+import {
+  type HintTarget,
+  type Outcome,
+  type PdsWriterSource,
+  PdsXrpc,
+  type SentWrite,
+  sentWrite,
+  type XrpcResult,
+} from './pds-writer';
 import { exhaustedUncertain, heldRemovalEdgeSql } from './removal-fence';
 import { scrobbleCreateExecutor } from './scrobble-ops';
 import { settingsPutExecutor } from './settings-ops';
@@ -98,6 +109,12 @@ export interface ExecContext {
   readonly m: ModuleDeps;
   readonly xrpc: PdsXrpc;
   readonly collections: OutboxCollections;
+  /**
+   * `xrpc.procedure` for a write of `ops`. When it may have been carried out,
+   * or was rate limited, the attempt of every one of them counts, also when it
+   * then ends for want of a sign-in, a scope or budget.
+   */
+  write(ops: readonly OperationRow[], ...request: Parameters<PdsXrpc['procedure']>): Promise<XrpcResult>;
   /** Persists fields of the running row before a send, so a crash after this point resumes with them. */
   persist(patch: { swapCid?: string }): void;
   /**
@@ -250,6 +267,8 @@ class Run {
   private singles = 0;
   private hinted = false;
   private readonly memos = new Map<string, unknown>();
+  /** What the attempts under way have sent, by operation (`ExecContext.write`). */
+  private readonly sent = new Map<string, SentWrite>();
   private readonly dids = new Map<string, DidState>();
   private readonly collections: OutboxCollections;
   private readonly eligibility: string;
@@ -478,6 +497,12 @@ class Run {
       m: this.m,
       xrpc: state.xrpc,
       collections: this.collections,
+      write: async (ops, ...request) => {
+        const result = await state.xrpc.procedure(...request);
+        const sent = sentWrite(result);
+        if (sent !== null) for (const { id } of ops) this.sent.set(id, sent);
+        return result;
+      },
       persist: (patch) => persistRunning(db, op.id, patch, clock.nowMs()),
       afford: (points) => {
         const budget = checkBudget(db, state.did, op.priority, points, clock.nowMs());
@@ -622,7 +647,7 @@ class Run {
   /**
    * Persists outcomes and their hints in one transaction. `begun`: an attempt was counted for them now.
    * Refused credentials of a connection that the owner has ended meanwhile never fail an operation: it waits
-   * for the next sign-in, or is queued again when that has happened, and the attempt is not counted.
+   * for the next sign-in, or is queued again when that has happened.
    */
   private async settle(
     state: Extract<DidState, { kind: 'ok' }>,
@@ -686,7 +711,7 @@ class Run {
               : null;
           if (current?.record_json === op.record_json && receipts !== undefined && receipts !== null)
             persistListenSecondReceipts(db, { did: op.did, operationId: op.id, receipts });
-          if (!finish(this.m, op, outcome, now, begun)) continue;
+          if (!finish(this.m, op, outcome, now, begun, this.sent.get(op.id))) continue;
         }
         if (outcome.kind === 'succeeded') hints.push(...outcome.hints);
         if (outcome.kind === 'deferred') {
@@ -888,10 +913,21 @@ class Run {
  * longer this running attempt (cancelled or superseded while its executor was
  * suspended) is left as it is, and so is everything a success would clean up
  * or count (its cleanup, statistics and create receipts, which may now belong
- * to the successor).
+ * to the successor). `begun`: an attempt was counted for it now. An outcome that
+ * costs no attempt takes that back, unless the attempt `sent` a write: then it
+ * counts, and the operation is due again only after its retry delay.
  */
-function finish(m: ModuleDeps, op: OperationRow, outcome: Outcome, now: number, begun: boolean): boolean {
+function finish(
+  m: ModuleDeps,
+  op: OperationRow,
+  outcome: Outcome,
+  now: number,
+  begun: boolean,
+  sent?: SentWrite,
+): boolean {
   const db = m.db;
+  const refund = begun && sent === undefined ? 1 : 0;
+  const retryAt = () => (sent === undefined ? null : now + nextDelayMs(op.attempts, m.random, sent.retryAfterMs));
   switch (outcome.kind) {
     case 'succeeded': {
       const settled = db.run(
@@ -1021,13 +1057,14 @@ function finish(m: ModuleDeps, op: OperationRow, outcome: Outcome, now: number, 
         ).rowsWritten === 1
       );
     case 'deferred':
-      // The budget stopped the attempt before anything of it was left unconfirmed:
-      // queued again at its due time, the attempt not counted; the run parks the DID.
+      // The budget, or the end of its connection, stopped the attempt: queued again. The run parks the DID.
       return (
         db.run(
-          `UPDATE operations SET state = 'queued', attempts = attempts - ?, updated_at_ms = ?
-         WHERE id = ? AND state = 'running'`,
-          begun ? 1 : 0,
+          `UPDATE operations SET state = 'queued', attempts = attempts - ?, due_at = coalesce(?, due_at),
+             last_error = coalesce(?, last_error), updated_at_ms = ? WHERE id = ? AND state = 'running'`,
+          refund,
+          retryAt(),
+          sent?.code ?? null,
           now,
           op.id,
         ).rowsWritten === 1
@@ -1037,7 +1074,7 @@ function finish(m: ModuleDeps, op: OperationRow, outcome: Outcome, now: number, 
         db.run(
           `UPDATE operations SET state='queued', attempts=attempts-?, due_at=?, last_error=?, updated_at_ms=?
          WHERE id=? AND state='running'`,
-          begun && outcome.counted !== true ? 1 : 0,
+          outcome.counted === true ? 0 : refund,
           outcome.untilMs,
           outcome.code ?? 'remote_state_unavailable',
           now,
@@ -1045,12 +1082,13 @@ function finish(m: ModuleDeps, op: OperationRow, outcome: Outcome, now: number, 
         ).rowsWritten === 1
       );
     case 'reauth':
-      // Not failed, and the attempt does not count (ADR §5.8 Re-authentication).
+      // Not failed (ADR §5.8 Re-authentication).
       return (
         db.run(
-          `UPDATE operations SET state = 'blocked', attempts = attempts - ?, last_error = ?,
+          `UPDATE operations SET state = 'blocked', attempts = attempts - ?, due_at = coalesce(?, due_at), last_error = ?,
            updated_at_ms = ? WHERE id = ? AND state = 'running'`,
-          begun ? 1 : 0,
+          refund,
+          retryAt(),
           outcome.code ?? 'reauth_required',
           now,
           op.id,
