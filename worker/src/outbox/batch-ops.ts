@@ -6,7 +6,7 @@ import type { OperationRow } from '../app/rows';
 import { newOperationId, prepare, recordOf } from './operations';
 import { failureOutcome } from './pds-writer';
 import type { ExecContext, Executor } from './runner';
-import { confirmWrite, hasIdentity, sameDigest } from './scrobble-ops';
+import { hasIdentity, lookupCreate, sameDigest } from './scrobble-ops';
 
 function isBatchRecord(value: unknown, collection: string): value is ScrobbleBatchRecord {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -61,7 +61,7 @@ export const batchCreateExecutor: Executor = {
     const record = recordOf(op) as unknown as ScrobbleBatchRecord;
     const body = { repo: op.did, collection: op.collection, rkey: op.rkey, record };
     // The exact bytes `valid` measured are the bytes sent.
-    const result = await ctx.xrpc.procedure('com.atproto.repo.createRecord', body, 'create', JSON.stringify(body));
+    const result = await ctx.write([op], 'com.atproto.repo.createRecord', body, 'create', JSON.stringify(body));
     if (result.ok) {
       const body = result.body as { uri?: unknown; cid?: unknown } | null;
       const uri = `at://${op.did}/${op.collection}/${op.rkey}`;
@@ -72,7 +72,7 @@ export const batchCreateExecutor: Executor = {
           cid: body.cid,
           hints: [{ collection: op.collection, rkey: op.rkey as string }],
         };
-      const read = await confirmWrite(op, ctx, (remote) => sameDigest(op, remote));
+      const read = await lookupCreate(op, ctx, (remote) => sameDigest(op, remote), 'remote_write_unconfirmed');
       return read.kind === 'transient' ? { kind: 'transient', code: 'remote_write_unconfirmed' } : read;
     }
     const failure = result.failure;

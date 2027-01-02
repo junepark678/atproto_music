@@ -3279,9 +3279,17 @@ describe('the auth routes', () => {
       WRITES.flatMap((c) => [
         { ...c, unknown: false, send: 'the first send' },
         ...(c.removal ? [{ ...c, unknown: true, send: 'a repeated send' }] : []),
+      ]).flatMap((c) => [
+        { ...c, answer: 'a rate limit', body: () => JSON.stringify({ error: 'RateLimitExceeded' }) },
+        {
+          ...c,
+          answer: 'a rate limit that breaks off',
+          body: () =>
+            new ReadableStream({ pull: (controller) => controller.error(new TransportError('connect', 'reset')) }),
+        },
       ]),
     ),
-  )('disconnect_effect: a rate limit on $send of $work, answered $when the next sign-in, counts', async (c) => {
+  )('disconnect_effect: $answer on $send of $work, answered $when the next sign-in, counts', async (c) => {
     const w = await outboxWorld();
     const id = await c.admit(w);
     if (c.unknown) {
@@ -3297,9 +3305,7 @@ describe('the auth routes', () => {
     const attempts = c.unknown ? 2 : 1;
     const held = w.holdAnswer(
       c.write,
-      w.instead(() =>
-        Response.json({ error: 'RateLimitExceeded' }, { status: 429, headers: { 'retry-after': '120' } }),
-      ),
+      w.instead(() => new Response(c.body(), { status: 429, headers: { 'retry-after': '120' } })),
     );
     const dispatch = w.runOutbox();
     await held.reached;
@@ -3308,12 +3314,7 @@ describe('the auth routes', () => {
     held.release();
     await dispatch;
     const before = w.answers(c.write);
-    expect(w.operation(id)).toMatchObject({
-      state: 'queued',
-      attempts,
-      last_error: 'upstream_rate_limited',
-      due_at: w.clock.nowMs() + 120_000,
-    });
+    expect(w.operation(id)).toMatchObject({ attempts, due_at: w.clock.nowMs() + 120_000 });
     if (!c.first) await w.signInAgain();
     w.advance(119_000);
     await w.runOutbox();
@@ -3359,8 +3360,9 @@ describe('the auth routes', () => {
     w.advance(60 * 60 * 1000);
     await w.runOutbox();
     expect(w.answers(c.write)).toBe(sent);
-    // A removal only looks from now on, and finds its record gone.
-    expect(w.operation(id)).toMatchObject({ state: c.removal ? 'succeeded' : 'failed', attempts: 10 });
+    // From now on it only looks, and finds the write carried out. Without any answer, a create or setting ends here.
+    const looks = c.removal || c.fate === 'says nothing usable';
+    expect(w.operation(id)).toMatchObject({ state: looks ? 'succeeded' : 'failed', attempts: 10 });
   });
 
   it.each(both(REMOVALS))(

@@ -1,0 +1,393 @@
+// A write that may have been carried out, or was rate limited, costs its
+// attempt also when the attempt then ends for want of a sign-in, a scope or
+// budget (`ExecContext.write`, ADR 0005 §5.8). Whether the account or the batch
+// lane has to wait is decided on its own. Fakes only, a frozen clock.
+
+import { nextDelayMs } from '@atmusic/core/write-policy';
+import { expect, it } from 'vitest';
+import { applyRecordProof } from '../../../src/do/write/apply-record';
+import { enqueueBatchListenDelete } from '../../../src/outbox/batch-delete-ops';
+import { chargePoints } from '../../../src/outbox/budget';
+import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
+import { insertOperation, newOperationId, prepare } from '../../../src/outbox/operations';
+import type { ConnectionState } from '../../../src/outbox/pds-writer';
+import { resumeAfterSignIn } from '../../../src/outbox/runner';
+import { enqueueScrobbleCreates } from '../../../src/outbox/scrobble-ops';
+import { enqueueSettings } from '../../../src/outbox/settings-ops';
+import { proofAt } from '../../write/support';
+import {
+  APPLY,
+  CREATE,
+  DELETE,
+  GET,
+  type Harness,
+  listenInput,
+  PREFIX,
+  PUT,
+  SCROBBLE,
+  T0,
+  withHarness,
+  zeroJitter,
+} from './support';
+
+const BATCH = `${PREFIX}.scrobbleBatch`;
+const RKEY = '3lb2sentwrite';
+const LISTEN = { artist: 'A', track: 'T', listenedAt: '2026-01-14T10:00:00Z', createdAt: '2026-01-15T12:00:00Z' };
+const LISTENS = {
+  $type: BATCH,
+  createdAt: '2026-01-15T12:00:00Z',
+  listens: [
+    { id: '3lb2batchidab', ...LISTEN },
+    { id: '3lb2batchidac', ...LISTEN, listenedAt: '2026-01-14T11:00:00Z' },
+  ],
+};
+const WRITES = new Set([CREATE, PUT, DELETE, APPLY]);
+
+async function listens(h: Harness, n: number): Promise<string[]> {
+  const created = await enqueueScrobbleCreates(h.m, {
+    did: h.alice,
+    origin: 'web',
+    inputs: Array.from({ length: n }, (_, i) => listenInput(i)),
+  });
+  if (!created.ok) throw new Error('enqueue failed');
+  return created.operations.map((op) => op.id);
+}
+
+/** What can be under way, each as its tenth attempt. */
+const WORK = {
+  listen: async (h: Harness) => (await listens(h, 1))[0]!,
+  'imported batch': async (h: Harness) => {
+    const prepared = await prepare(LISTENS);
+    return insertOperation(
+      h.db,
+      {
+        id: newOperationId(h.m.random),
+        did: h.alice,
+        kind: 'scrobble.create',
+        origin: 'import',
+        collection: BATCH,
+        rkey: RKEY,
+        prepared,
+        dueAt: T0,
+      },
+      T0,
+    ).id;
+  },
+  setting: async (h: Harness) => {
+    const set = await enqueueSettings(h.m, { did: h.alice, indexing: 'enabled', origin: 'web' });
+    if (!set.ok) throw new Error('enqueue failed');
+    return set.operation.id;
+  },
+  'removal of a record': async (h: Harness) => {
+    await h.kit.externalPut('Alice', SCROBBLE, RKEY, { $type: SCROBBLE, ...LISTEN });
+    return enqueueScrobbleDelete(h.m, { did: h.alice, uri: `at://${h.alice}/${SCROBBLE}/${RKEY}`, origin: 'web' }).id;
+  },
+  'removal of a listen of a batch': async (h: Harness) => {
+    h.seedUser(h.alice);
+    await h.kit.externalPut('Alice', BATCH, RKEY, LISTENS);
+    const proof = await proofAt(h.kit.repos.Alice, BATCH, RKEY);
+    const at = { receiptNs: BigInt(T0) * 1_000_000n, nowNs: BigInt(T0) * 1_000_000n, prefix: PREFIX };
+    expect(h.db.tx(() => applyRecordProof(h.db, proof, at)).outcome).toBe('applied');
+    const uri = `at://${h.alice}/${BATCH}/${RKEY}`;
+    return enqueueBatchListenDelete(h.m, { did: h.alice, uri, listenIds: ['3lb2batchidab'], origin: 'web' }).id;
+  },
+} as const;
+type Work = keyof typeof WORK;
+
+type Forward = () => Promise<Response>;
+/** What a request of the run is answered; undefined: whatever the PDS says. */
+type Answer = (nsid: string, forward: Forward, body: string) => Promise<Response | undefined> | undefined;
+
+/** Runs once with `answer` between the writer and the PDS. `connection`: what the writer's connection has become. */
+async function runWith(h: Harness, answer: Answer, connection: () => ConnectionState = () => 'live') {
+  const writerFor = h.writers.writerFor.bind(h.writers);
+  h.writers.writerFor = async (did) => {
+    const writer = await writerFor(did);
+    if (writer === null) return null;
+    return {
+      ...writer,
+      connection,
+      fetchHandler: async (path, init) => {
+        const forward = () => writer.fetchHandler(path, init);
+        const nsid = path.replace(/^\/xrpc\//, '').replace(/\?.*$/, '');
+        return (await answer(nsid, forward, String(init?.body ?? ''))) ?? forward();
+      },
+    };
+  };
+  try {
+    return await h.run();
+  } finally {
+    h.writers.writerFor = writerFor;
+  }
+}
+
+const error = (status: number, name: string, message?: string, headers?: Record<string, string>) =>
+  Response.json({ error: name, ...(message === undefined ? {} : { message }) }, { status, headers });
+/** The PDS carries the write out and says something else. */
+const done = (say: () => Response) => async (forward: Forward) => {
+  expect((await forward()).status).toBe(200);
+  return say();
+};
+const not = (say: () => Response) => async () => say();
+const DUPLICATE = 'there is already a value at key';
+/** The server asks for two minutes: with a whole answer, one that breaks off, and one too long to read. */
+const WAIT = { 'retry-after': '120' };
+const limit = (body: string | ReadableStream) => new Response(body, { status: 429, headers: WAIT });
+const LIMITS = [
+  { said: '429', answer: () => error(429, 'RateLimitExceeded', undefined, WAIT) },
+  {
+    said: '429, cut off',
+    answer: () => limit(new ReadableStream({ pull: (controller) => controller.error(new Error('reset')) })),
+  },
+  { said: '429, too long', answer: () => limit('x'.repeat(65_537)) },
+];
+
+const CREATES = ['listen', 'imported batch'] as const;
+const REMOVALS = ['removal of a record', 'removal of a listen of a batch'] as const;
+const SENT = [
+  ...(Object.keys(WORK) as Work[]).map((work) => ({
+    work,
+    said: '200 and nothing else',
+    answer: done(() => Response.json('done')),
+  })),
+  ...CREATES.map((work) => ({
+    work,
+    said: '500, already there',
+    answer: done(() => error(500, 'InternalServerError', DUPLICATE)),
+  })),
+  { work: REMOVALS[1], said: '500', answer: done(() => error(500, 'InternalServerError')) },
+  { work: REMOVALS[1], said: '200', answer: (forward: Forward) => forward() },
+];
+const REFUSED = [
+  ...CREATES.map((work) => ({
+    work,
+    said: '409, already there',
+    answer: not(() => error(409, 'RecordAlreadyExists')),
+  })),
+  ...REMOVALS.map((work) => ({ work, said: '404', answer: not(() => error(404, 'RecordNotFound')) })),
+  { work: 'setting' as const, said: '404', answer: not(() => error(404, 'RecordNotFound')) },
+];
+const CONNECTIONS = ['live', 'ended', 'replaced'] as const;
+const on = <T extends object>(cases: readonly T[]) =>
+  cases.flatMap((c) => CONNECTIONS.map((connection) => ({ ...c, connection })));
+
+const NO_SIGN_IN = () => error(401, 'AuthenticationRequired');
+/** Refuses only the record: the repository head is public. */
+const NO_SCOPE = () => error(403, 'InsufficientScope');
+
+/** The tenth attempt, or the one after `attempts`: its write gets `answer`, and the requests after it `refusal`. */
+async function refuseReadBack(
+  h: Harness,
+  c: { work: Work; answer: (forward: Forward) => Promise<Response>; connection: ConnectionState },
+  refusal: () => Response,
+  attempts = 9,
+) {
+  const id = await WORK[c.work](h);
+  h.db.run('UPDATE operations SET attempts = ? WHERE id = ?', attempts, id);
+  let wrote = false;
+  let refused = false;
+  const report = await runWith(
+    h,
+    async (nsid, forward) => {
+      if (WRITES.has(nsid)) {
+        wrote = true;
+        return c.answer(forward);
+      }
+      if (!wrote || (refusal === NO_SCOPE && nsid !== GET)) return undefined;
+      refused = true;
+      return refusal();
+    },
+    () => (refused ? c.connection : 'live'),
+  );
+  expect(refused).toBe(true);
+  return { id, report };
+}
+
+const writes = (h: Harness) => h.writers.sent.filter((request) => WRITES.has(request.nsid)).length;
+
+it.each(on(SENT))(
+  'a tenth attempt ($work) answered $said whose read-back has no sign-in counts, connection $connection',
+  async (c) => {
+    await withHarness(
+      async (h) => {
+        const { id } = await refuseReadBack(h, c, NO_SIGN_IN);
+        expect(h.op(id)).toMatchObject({
+          state: c.connection === 'replaced' ? 'queued' : 'blocked',
+          attempts: 10,
+          due_at: T0 + nextDelayMs(10, h.m.random),
+        });
+
+        // Nothing is sent an eleventh time: the next run only looks, and finds the write carried out.
+        const sent = writes(h);
+        if (c.connection !== 'replaced') expect(resumeAfterSignIn(h.m, h.alice)).toBe(1);
+        h.kit.clock.advance(nextDelayMs(10, h.m.random));
+        await h.runUntilIdle(5);
+        expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
+        expect(writes(h)).toBe(sent);
+      },
+      { random: zeroJitter() },
+    );
+  },
+);
+
+it.each(on(REFUSED))(
+  'a tenth attempt ($work) answered $said whose read-back has no sign-in is repeated, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const { id } = await refuseReadBack(h, c, NO_SIGN_IN);
+      expect(h.op(id)).toMatchObject({
+        state: c.connection === 'replaced' ? 'queued' : 'blocked',
+        attempts: 9,
+        due_at: T0,
+      });
+      const sent = writes(h);
+      if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
+      await h.runUntilIdle(5);
+      expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
+      expect(writes(h)).toBe(sent + 1);
+    });
+  },
+);
+
+it.each(on(LIMITS))(
+  'a tenth attempt answered $said whose read-back has no sign-in is the last one, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const { id } = await refuseReadBack(h, { ...c, work: REMOVALS[1], answer: not(c.answer) }, NO_SIGN_IN);
+      expect(h.op(id)).toMatchObject({ state: c.connection === 'replaced' ? 'queued' : 'blocked', attempts: 10 });
+      const sent = writes(h);
+      if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
+      h.kit.clock.advance(3_600_000);
+      await h.runUntilIdle(5);
+      expect(h.op(id)).toMatchObject({ state: 'failed', attempts: 10 });
+      expect(writes(h)).toBe(sent);
+    });
+  },
+);
+
+it.each(
+  on([
+    ...LIMITS.map((c) => ({ ...c, work: REMOVALS[1] })),
+    { said: '503', work: REMOVALS[1], answer: () => error(503, 'InternalServerError', undefined, WAIT) },
+    ...CREATES.map((work) => ({
+      said: '503, already there',
+      work,
+      answer: () => error(503, 'InternalServerError', DUPLICATE, WAIT),
+    })),
+  ]).flatMap((c) => [
+    { ...c, lacks: 'sign-in', refusal: NO_SIGN_IN },
+    // A single record fails for want of a scope while the connection is there, as it always did.
+    ...(c.work === 'listen' && c.connection === 'live' ? [] : [{ ...c, lacks: 'scope', refusal: NO_SCOPE }]),
+  ]),
+)(
+  'a write ($work) answered $said waits as long as the server asks when its read-back lacks the $lacks, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const { id } = await refuseReadBack(h, { ...c, answer: not(c.answer) }, c.refusal, 0);
+      const lane = c.lacks === 'scope' && c.connection === 'live';
+      expect(h.op(id)).toMatchObject({
+        state: c.connection === 'replaced' ? 'queued' : 'blocked',
+        attempts: 1,
+        due_at: T0 + 120_000,
+        last_error:
+          c.connection === 'replaced' ? expect.any(String) : lane ? 'batch_scope_required' : 'reauth_required',
+      });
+      const sent = writes(h);
+      if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
+      h.kit.clock.advance(119_999);
+      await h.runUntilIdle(5);
+      expect(writes(h)).toBe(sent);
+      h.kit.clock.advance(1);
+      await h.runUntilIdle(5);
+      expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 2 });
+    });
+  },
+);
+
+it.each([
+  { said: '200 and nothing else', status: 200 },
+  { said: '429', status: 429 },
+  { said: '500', status: 500 },
+])('a batch removal answered $said whose read-back lacks the scope still holds the batch lane', async (c) => {
+  await withHarness(async (h) => {
+    const answer = () => (c.status === 200 ? Response.json('done') : error(c.status, 'Unavailable'));
+    const other = await WORK['imported batch'](h);
+    h.db.run("UPDATE operations SET rkey = '3lb2sentother', due_at = due_at + 1 WHERE id = ?", other);
+    const work = REMOVALS[1];
+    const { id, report } = await refuseReadBack(h, { work, answer: not(answer), connection: 'live' }, NO_SCOPE);
+    expect(report).toMatchObject({ blocked: 2 });
+    expect(h.op(id)).toMatchObject({ state: 'blocked', attempts: 10, last_error: 'batch_scope_required' });
+    expect(h.op(other)).toMatchObject({ state: 'blocked', attempts: 0, last_error: 'batch_scope_required' });
+  });
+});
+
+it('a setting that may be stored but cannot be read back for want of a sign-in stops the work after it', async () => {
+  await withHarness(async (h) => {
+    const answer = not(() => Response.json('done'));
+    const listen = await WORK.listen(h);
+    h.db.run('UPDATE operations SET due_at = due_at + 1 WHERE id = ?', listen);
+    const { id, report } = await refuseReadBack(h, { work: 'setting', answer, connection: 'live' }, NO_SIGN_IN);
+    expect(report).toMatchObject({ attempted: 1, blocked: 2 });
+    expect(h.op(id)).toMatchObject({ state: 'blocked', attempts: 10 });
+    expect(h.op(listen)).toMatchObject({ state: 'blocked', attempts: 0 });
+  });
+});
+
+it.each(['ended', 'replaced'] as const)(
+  'a listen of a split batch that may be stored counts when the connection is $0 only later in the batch',
+  async (connection) => {
+    await withHarness(async (h) => {
+      const [stored, rest] = (await listens(h, 2)) as [string, string];
+      h.db.run('UPDATE operations SET attempts = 9');
+      let now: ConnectionState = 'live';
+      await runWith(
+        h,
+        async (nsid, forward, body) => {
+          if (nsid === APPLY) return error(400, 'InvalidRecord');
+          if (nsid === CREATE) {
+            if (body.includes(h.op(stored).rkey!)) return done(() => Response.json('done'))(forward);
+            now = connection;
+            return NO_SIGN_IN();
+          }
+          // The read-back of the first listen, while the connection is still there. Before the send both were absent.
+          return h.writers.count(CREATE) === 0 ? undefined : NO_SCOPE();
+        },
+        () => now,
+      );
+      const state = connection === 'ended' ? 'blocked' : 'queued';
+      expect(h.op(stored)).toMatchObject({ state, attempts: 10 });
+      expect(h.op(rest)).toMatchObject({ state, attempts: 9 });
+
+      if (connection === 'ended') resumeAfterSignIn(h.m, h.alice);
+      await h.runUntilIdle(5);
+      h.kit.clock.advance(400_000);
+      await h.runUntilIdle(5);
+      expect(h.op(stored)).toMatchObject({ state: 'succeeded', attempts: 10 });
+      expect(h.op(rest)).toMatchObject({ state: 'succeeded', attempts: 10 });
+      expect(await h.kit.repos.Alice.list(SCROBBLE)).toHaveLength(2);
+    });
+  },
+);
+
+it.each([
+  { said: '500, already there', status: 500, attempts: 1 },
+  { said: '409, already there', status: 409, attempts: 0 },
+])('a batch answered $said, whose halves have no budget or no sign-in left, counts $attempts attempts', async (c) => {
+  for (const short of ['budget', 'sign-in'] as const) {
+    await withHarness(async (h) => {
+      const ids = await listens(h, 4);
+      let batches = 0;
+      await runWith(h, async (nsid) => {
+        if (nsid !== APPLY) return undefined;
+        batches += 1;
+        if (batches > 1) return NO_SIGN_IN();
+        if (short === 'budget') chargePoints(h.db, h.alice, 4_490, T0);
+        return error(c.status, 'InternalServerError', DUPLICATE);
+      });
+      expect(batches).toBe(short === 'budget' ? 1 : 2);
+      for (const id of ids) {
+        expect(h.op(id)).toMatchObject({ state: short === 'budget' ? 'queued' : 'blocked', attempts: c.attempts });
+      }
+    });
+  }
+});
