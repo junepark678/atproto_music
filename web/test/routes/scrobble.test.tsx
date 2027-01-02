@@ -10,6 +10,7 @@ import { type Session, sessionClient } from '../../src/session/client';
 import { announceSessionReady, listenForSessionReady } from '../../src/session/reauth-channel';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
 import { setTimeZonePreference, TIME_ZONE_STORAGE_KEY } from '../../src/state/time-zone';
+import { answerFor, signIn, stubServer } from '../cookie-session';
 import { setTimeZone } from '../setup';
 import { META, manualServices, mountOwned, ownTest, settleRouteImport } from './support';
 
@@ -32,8 +33,10 @@ const operation = {
 const uri = `at://${session.did}/com.example.atmusic.scrobble/r01`;
 
 afterEach(() => {
+  // The session goes first, so that nothing still running sends a request in its name.
+  sessionClient().unauthorized();
   vi.unstubAllGlobals();
-  sessionStorage.removeItem('atmusic:scrobble-draft');
+  sessionStorage.clear();
   setTimeZonePreference('auto');
 });
 
@@ -97,9 +100,8 @@ function openForm(nowMs = Date.parse('2026-01-15T12:00:00Z')) {
 describe('web/test/routes/scrobble.test.tsx', () => {
   it('invalid input shows field errors and does not create a scrobble operation', async () => {
     const submissions: unknown[] = [];
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const path = new URL(String(input), 'https://music.test').pathname;
-      if (path === '/api/v1/auth/session') return Response.json(session);
       if (path === '/api/v1/scrobbles' && init.method === 'POST') {
         submissions.push(JSON.parse(String(init.body)));
         const id = `op-${submissions.length}`;
@@ -123,7 +125,7 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       closeOutbox: async () => undefined,
     };
     const state = createAppState();
-    setSession(state, session);
+    await signIn(session, state);
     const root = document.createElement('div');
     render(
       <AppStateContext.Provider value={state}>
@@ -360,15 +362,9 @@ describe('web/test/routes/scrobble.test.tsx', () => {
         if (writeCount === 1) {
           return Response.json({ error: { code: 'session_expired', message: 'session expired' } }, { status: 401 });
         }
-        return Response.json(
-          {
-            operation: {
-              ...operation,
-              id: 'op-after-reauth',
-              state: 'queued',
-            },
-          },
-          { status: 202 },
+        return answerFor(
+          session.did,
+          Response.json({ operation: { ...operation, id: 'op-after-reauth', state: 'queued' } }, { status: 202 }),
         );
       }
       throw new Error(`unexpected request ${url.pathname}`);
@@ -476,7 +472,6 @@ describe('web/test/routes/scrobble.test.tsx', () => {
     const fetcher = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
       const path = new URL(String(input), 'https://music.test').pathname;
       requests.push({ path, init });
-      if (path === '/api/v1/auth/session') return Response.json(session);
       if (path === '/api/v1/scrobbles')
         return Response.json({ operation: { ...operation, state: 'queued' } }, { status: 202 });
       if (path === '/api/v1/operations/op-123') {
@@ -490,7 +485,8 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       if (path === '/api/v1/records/status') return Response.json({ uri, state: 'indexed' });
       throw new Error(`unexpected request ${path}`);
     };
-    vi.stubGlobal('fetch', fetcher);
+    stubServer(fetcher);
+    await signIn(session);
     const outbox = new OutboxService(session, 'com.example.atmusic');
     const result = await outbox.scrobble({ artist: 'Artist', track: 'Track', listenedAt: '2026-01-15T12:00:00Z' });
     expect(result.ok).toBe(true);
@@ -537,9 +533,8 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       sessionClient().unauthorized();
       let current: Record<string, unknown> = { state: 'queued' };
       let polls = 0;
-      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      stubServer(async (input: RequestInfo | URL) => {
         const path = new URL(String(input), 'https://music.test').pathname;
-        if (path === '/api/v1/auth/session') return Response.json(session);
         if (path === '/api/v1/scrobbles') return Response.json({ operation: { ...operation, ...current } });
         if (path === '/api/v1/operations/op-123') {
           polls++;
@@ -558,7 +553,7 @@ describe('web/test/routes/scrobble.test.tsx', () => {
             : undefined,
         services,
       );
-      setSession(app.state, session);
+      await signIn(session, app.state);
       await settleRouteImport();
       await vi.waitFor(() => expect(app.root.querySelector('input[name="artist"]')).not.toBeNull());
       for (const name of ['artist', 'track']) {
@@ -578,8 +573,11 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       expect([status()?.textContent, status()?.dataset.tone]).toEqual(['Scrobble queued', 'pending']);
 
       current = end;
-      tick();
-      await vi.waitFor(() => expect(status()?.textContent).toBe(text));
+      // A tick while the previous poll is still being read is skipped; the next one polls again.
+      await vi.waitFor(() => {
+        tick();
+        expect(status()?.textContent).toBe(text);
+      });
       expect(status()?.dataset.tone).toBe(tone);
       await vi.waitFor(() => expect(active()).toBe(0));
       const settled = polls;
@@ -590,8 +588,6 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       app.cleanup();
       await services.closeOutbox();
     }
-    sessionStorage.clear();
-    sessionClient().unauthorized();
   });
 
   it('cancels an in-flight operation poll when the page service stops', async () => {
@@ -606,15 +602,15 @@ describe('web/test/routes/scrobble.test.tsx', () => {
       createdAt: '2026-01-15T12:00:00Z',
       updatedAt: '2026-01-15T12:00:00Z',
     };
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const path = new URL(String(input), 'https://music.test').pathname;
-      if (path === '/api/v1/auth/session') return Response.json(session);
       if (path === '/api/v1/scrobbles') return Response.json({ operation: row }, { status: 202 });
       return new Promise<Response>((_resolve, reject) => {
         pollSignal = init.signal ?? undefined;
         pollSignal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
       });
     });
+    await signIn(session);
     const outbox = new OutboxService(session, 'com.example.atmusic');
     await outbox.scrobble({ artist: 'Artist', track: 'Track', listenedAt: '2026-01-15T12:00:00Z' });
     const poll = outbox.refresh();

@@ -58,11 +58,12 @@ function SessionAuthorization({
   const [error, setError] = useState<unknown>(null);
   const [decision, setDecision] = useState<'pending' | 'approved' | 'denied'>('pending');
   useEffect(() => {
-    void listCredentials().then(
+    void listCredentials(session.did).then(
       (value) => setClientName(value.lastfmApps.find((app) => app.apiKey === apiKey)?.name ?? null),
       (e) => {
         setClientName(null);
-        setError(e);
+        // An approval may have failed first, and its error says more.
+        setError((current: unknown) => current ?? e);
       },
     );
   }, [apiKey]);

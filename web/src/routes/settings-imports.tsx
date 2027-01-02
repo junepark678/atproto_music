@@ -1,8 +1,13 @@
+import type { Did } from '@atmusic/core/api-types';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
 import { scrubDids } from '../components/format';
+import { notBefore } from '../components/refresh-lane';
+import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
-import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import { ActionError, EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import { usePolledRead } from '../components/use-refresh';
+import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
 
 const active = (job: ImportJob) => ['waiting_index', 'fetching', 'writing', 'paused'].includes(job.state);
@@ -10,31 +15,10 @@ const label = (job: ImportJob) => `${job.source.replaceAll('_', ' ')} import: ${
 
 export default function SettingsImports() {
   const session = useAppState().session.value;
+  const scope = useSessionScope();
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
-  const [jobs, setJobs] = useState<ImportJob[] | null>(null);
-  const [source, setSource] = useState<'lastfm' | 'listenbrainz'>('lastfm');
-  const [username, setUsername] = useState('');
-  const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  const refresh = async () => {
-    try {
-      setJobs((await listImports()).items);
-      setError(null);
-    } catch (e) {
-      setError(e);
-    }
-  };
-  useEffect(() => {
-    if (session) void refresh();
-  }, [session]);
-  useEffect(() => {
-    if (!session || !jobs?.some((job) => active(job) && job.state !== 'paused')) return;
-    const timer = window.setInterval(() => void refresh(), 2500);
-    return () => window.clearInterval(timer);
-  }, [session, jobs]);
-  if (!session)
+  if (!session || !scope)
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Import listening history</h1>
@@ -42,17 +26,59 @@ export default function SettingsImports() {
         <SignInPrompt>Sign in to import listening history.</SignInPrompt>
       </section>
     );
-  const expectedDid = ownerDid.current ?? session.did;
+  return <SessionImports key={scope.id} session={session} expectedDid={ownerDid.current ?? session.did} />;
+}
+
+/** The jobs and draft fields belong to one session and are unmounted with it. */
+function SessionImports({ session, expectedDid }: { session: Session; expectedDid: Did }) {
+  const state = useAppState();
+  const [isCurrent] = useState(() => sessionGuard(state));
+  const mounted = useRef(true);
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
+  const [jobs, setJobs] = useState<ImportJob[] | null>(null);
+  const [source, setSource] = useState<'lastfm' | 'listenbrainz'>('lastfm');
+  const [username, setUsername] = useState('');
+  const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
+  const [busy, setBusy] = useState(false);
+  const [listError, setListError] = useState<unknown>(null);
+  const [failed, setFailed] = useState<{ error: unknown; retry?: () => void } | null>(null);
   const canManage = session.status === 'active' && session.did === expectedDid;
-  const run = async (fn: () => Promise<unknown>) => {
-    if (!canManage) return;
+  const polling = jobs?.some((job) => active(job) && job.state !== 'paused');
+  const lane = usePolledRead(
+    async () => {
+      try {
+        setJobs((await listImports(session.did)).items);
+        setListError(null);
+        return null;
+      } catch (e) {
+        setListError(e);
+        return notBefore(e);
+      }
+    },
+    polling ? 2500 : null,
+    [],
+  );
+  /**
+   * An action's outcome counts only on the page and in the session that
+   * started it. Says whether the action succeeded. `retry` is what "Try again"
+   * does after a failure.
+   */
+  const run = async (fn: () => Promise<unknown>, retry?: () => void): Promise<boolean> => {
+    if (!canManage) return false;
     setBusy(true);
-    setError(null);
+    setFailed(null);
     try {
       await fn();
-      await refresh();
+      if (mounted.current && isCurrent()) await lane.next();
+      return true;
     } catch (e) {
-      setError(e);
+      setFailed({ error: e, retry });
+      return false;
     } finally {
       setBusy(false);
     }
@@ -63,15 +89,26 @@ export default function SettingsImports() {
     const input = form.elements.namedItem('import-file') as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    await run(() => uploadImport(fileSource, file, expectedDid));
-    form.reset();
+    // Sent again as the form then is, with the chosen file still in it.
+    const retry = () => form.requestSubmit();
+    if (await run(() => uploadImport(fileSource, file, expectedDid), retry)) form.reset();
   };
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Import listening history</h1>
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing imports.</p>}
-      {error && <ErrorState title="Imports could not be updated." error={error} onRetry={() => void refresh()} />}
+      {failed && (
+        <ActionError
+          title="Imports could not be updated."
+          error={failed.error}
+          onRetry={canManage ? failed.retry : undefined}
+          onDismiss={() => setFailed(null)}
+        />
+      )}
+      {listError && (
+        <ErrorState title="Imports could not be loaded." error={listError} onRetry={() => void lane.next()} />
+      )}
       <section aria-labelledby="account-import-title">
         <h2 id="account-import-title">Import from an account</h2>
         {canManage ? (
@@ -127,7 +164,7 @@ export default function SettingsImports() {
       <section aria-labelledby="import-jobs-title">
         <h2 id="import-jobs-title">Import activity</h2>
         {jobs === null ? (
-          error ? null : (
+          listError ? null : (
             <LoadingState label="Loading imports…" />
           )
         ) : jobs.length === 0 ? (

@@ -3,16 +3,15 @@
 // `useOutbox()` yields the OutboxService once the session is signed in and the
 // deployment can publish (meta advertises `publication` with an owned prefix);
 // otherwise the write UI stays hidden. `useOutboxOps()` keeps the DID's rows
-// current: it re-reads them after every change the local runner reports and,
-// while `live(rows)` holds (something is still moving), on a ticker as well,
-// because another tab may hold the runner lock. The ticker stops as soon as
-// nothing is live, so a terminal state ends all refreshing.
+// current from local notifications. While visible, it also polls the server
+// until no operations are live.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { OutboxOperation } from '../outbox/overlay';
 import { useAppState } from '../state/store';
 import type { OutboxService } from './outbox-service';
 import { useServices } from './services';
+import { useCatchUp } from './use-refresh';
 
 export type OutboxState =
   | { readonly status: 'anonymous' }
@@ -72,44 +71,69 @@ export function useOutboxOps(
   const [ops, setOps] = useState<OutboxOperation[] | null>(null);
   const liveRef = useRef(live);
   liveRef.current = live;
+  const catchUp = useRef(() => {});
 
   useEffect(() => {
     setOps(null);
     if (outbox === null) return;
     let active = true;
     let generation = 0;
+    let rows: readonly OutboxOperation[] = [];
+    let waiting = false;
     let stopTicker: (() => void) | null = null;
-    const syncTicker = (rows: readonly OutboxOperation[]) => {
-      const wanted = liveRef.current(rows);
-      if (wanted && stopTicker === null) stopTicker = services.ticker.every(OUTBOX_REFRESH_MS, reload);
-      if (!wanted && stopTicker !== null) {
-        stopTicker();
-        stopTicker = null;
-      }
-    };
-    function reload(): void {
-      const mine = ++generation;
-      outbox
-        ?.refresh()
-        .then(() => outbox.list())
-        .then(
-          (rows) => {
-            if (!active || mine !== generation) return;
-            setOps(rows);
-            syncTicker(rows);
-          },
-          () => undefined,
-        );
-    }
-    const unsubscribe = outbox.subscribe(reload);
-    reload();
-    return () => {
-      active = false;
-      unsubscribe();
+    const pause = () => {
       stopTicker?.();
       stopTicker = null;
     };
+    /** The ticker runs while the tab is in sight and a row is live. */
+    const syncTicker = () => {
+      if (document.hidden || !liveRef.current(rows)) pause();
+      else stopTicker ??= services.ticker.every(OUTBOX_REFRESH_MS, () => refresh());
+    };
+    const showLocal = async () => {
+      if (!active) return;
+      const mine = ++generation;
+      const listed = await outbox.list();
+      if (!active || mine !== generation) return;
+      rows = listed;
+      setOps(listed);
+      syncTicker();
+    };
+    // A failed refresh keeps the last locally available rows. Only one
+    // showLocal waits at a time: changed rows announce themselves.
+    const refresh = (returned = false) => {
+      const refreshed = outbox.refresh(returned).catch(() => undefined);
+      if (waiting) return;
+      waiting = true;
+      refreshed
+        .then(() => {
+          waiting = false;
+          return showLocal();
+        })
+        .catch(() => undefined);
+    };
+    catchUp.current = () => refresh(true);
+    const unsubscribe = outbox.subscribe(
+      () => void showLocal().catch(() => undefined),
+      () => {
+        // The rhythm counts from the start of each refresh.
+        pause();
+        syncTicker();
+      },
+    );
+    document.addEventListener('visibilitychange', syncTicker);
+    // No refresh ends soon in these two cases, and the local rows are there.
+    if (document.hidden || outbox.paused) void showLocal().catch(() => undefined);
+    if (!document.hidden) refresh();
+    return () => {
+      active = false;
+      unsubscribe();
+      catchUp.current = () => {};
+      document.removeEventListener('visibilitychange', syncTicker);
+      pause();
+    };
   }, [outbox, services]);
+  useCatchUp(() => catchUp.current());
 
   return ops;
 }

@@ -1,4 +1,7 @@
-import type { Did, Handle } from '@atmusic/core/api-types';
+import { type Did, type Handle, SESSION_DID_HEADER } from '@atmusic/core/api-types';
+import { computed, type ReadonlySignal, signal } from '@preact/signals';
+import { refused } from '../api/refused';
+import { type Deferred, deferred } from '../deferred';
 
 export interface Session {
   did: Did;
@@ -10,19 +13,34 @@ export interface Session {
 }
 
 export type SessionChangeKind = 'authenticated' | 'anonymous' | 'reauth_required' | 'signed_out';
+/** Private content shows only while 'open': the session is being checked, or the check failed. */
+export type SessionLock = 'open' | 'checking' | 'failed';
 export type SessionChangeListener = (session: Session | null, reauthRequired: boolean, kind: SessionChangeKind) => void;
 
 export class SessionClient {
-  #csrfToken: string | null = null;
   #current: Session | null = null;
-  #published: Session | null = null;
   #reauthRequired = false;
   #onChange: SessionChangeListener;
   #listeners = new Set<SessionChangeListener>();
   #fetch: typeof fetch;
-  #sessionReadGeneration = 0;
-  #sessionReadPromise: Promise<Session | null> | null = null;
-  #sessionRevision = 0;
+  /** 'asked': the published session is being checked, with its content in sight. */
+  #trust = signal<SessionLock | 'asked'>('open');
+  readonly lock = computed<SessionLock>(() => (this.#trust.value === 'asked' ? 'open' : this.#trust.value));
+  /** False from the start of a check of the published session until one succeeds. */
+  readonly confirmed = computed(() => this.#trust.value === 'open');
+  #epoch = signal(0);
+  /** Moves when what a screen has read or asked for may be out of date: on a return to the tab, and when a check replaced a session. */
+  readonly epoch: ReadonlySignal<number> = this.#epoch;
+  /** The open check. Reads that overtake one another share it, and only the newest settles it. */
+  #check: Deferred<Session | null> | null = null;
+  #reads = 0;
+  #changes = 0;
+  /** The last session published, kept after it ended. */
+  #known: Session | null = null;
+  /** The session whose refused answer started the read in flight. */
+  #doubted: Session | null = null;
+  /** Set by a sign-out until the next read settles: finding no session then is no expiry. */
+  #signingOut = false;
 
   constructor(options: { fetch?: typeof fetch; onChange?: SessionChangeListener } = {}) {
     this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -32,51 +50,77 @@ export class SessionClient {
   current(): Session | null {
     return this.#current;
   }
-  sessionRevision(): number {
-    return this.#sessionRevision;
-  }
   subscribe(listener: SessionChangeListener): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
 
+  /** The answer of the open check if there is one, then the published session, then a new read. */
   async getSession(): Promise<Session | null> {
-    if (this.#current !== null) return this.#current;
-    if (this.#sessionReadPromise !== null) return this.#sessionReadPromise;
-    const generation = ++this.#sessionReadGeneration;
-    const read = this.#readSession(generation);
-    this.#sessionReadPromise = read;
+    return this.#check?.promise ?? this.#current ?? this.refresh();
+  }
+
+  /**
+   * Read the cookie session again, e.g. after another tab may have changed it.
+   * The current session stays published meanwhile and listeners hear only a
+   * change, so an unchanged tab keeps its drafts. `hide` locks private content
+   * until a read succeeds. A failed read locks it in any case.
+   */
+  refresh(options: { hide?: boolean } = {}): Promise<Session | null> {
+    if (options.hide) this.#hide();
+    else if (this.#current !== null && this.#trust.value === 'open') this.#trust.value = 'asked';
+    this.#check ??= deferred();
+    this.#doubted = null;
+    void this.#read(++this.#reads);
+    return this.#check.promise;
+  }
+
+  /** The user is back: check the session. The screens catch up once it is confirmed, and at once without one. */
+  returned(options: { hide: boolean }): Promise<Session | null> {
+    this.#epoch.value++;
+    return this.refresh(options);
+  }
+
+  #hide(): void {
+    if (this.#current !== null) this.#trust.value = 'checking';
+  }
+
+  async #read(read: number): Promise<void> {
+    let value: Session | null = null;
+    let failure: { error: unknown } | null = null;
     try {
-      return await read;
-    } finally {
-      if (this.#sessionReadPromise === read) this.#sessionReadPromise = null;
+      value = await this.#fetchSession();
+    } catch (error) {
+      failure = { error };
+    }
+    const check = this.#check;
+    if (check === null || read !== this.#reads) return;
+    this.#check = null;
+    if (failure !== null) {
+      if (this.#current !== null) this.#trust.value = 'failed';
+      check.reject(failure.error);
+      return;
+    }
+    check.resolve(value);
+    const before = this.#current;
+    if (value !== null && sameSession(before, value)) {
+      this.#signingOut = false;
+      this.#current = value;
+      this.#trust.value = 'open';
+    } else {
+      // A session that was published until now has ended.
+      const reauth =
+        value === null ? !this.#signingOut && (this.#reauthRequired || before !== null) : value.status !== 'active';
+      this.#publish(value, reauth, reauth ? 'reauth_required' : value === null ? 'anonymous' : 'authenticated');
+      if (before !== null) this.#epoch.value++;
     }
   }
 
-  async #readSession(generation: number): Promise<Session | null> {
-    const currentOrReplacement = (): Promise<Session | null> | Session | null =>
-      this.#sessionReadPromise ?? this.#current;
-    let response: Response;
-    try {
-      response = await this.#fetch('/api/v1/auth/session', { credentials: 'same-origin', cache: 'no-store' });
-    } catch (error) {
-      if (generation !== this.#sessionReadGeneration) return currentOrReplacement();
-      throw error;
-    }
-    if (generation !== this.#sessionReadGeneration) return currentOrReplacement();
-    if (response.status === 401) {
-      this.#set(null, this.#reauthRequired, this.#reauthRequired ? 'reauth_required' : 'anonymous');
-      return null;
-    }
+  async #fetchSession(): Promise<Session | null> {
+    const response = await this.#fetch('/api/v1/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+    if (response.status === 401) return null;
     if (!response.ok) throw new Error(`Session request failed (${response.status})`);
-    let value: Session;
-    try {
-      value = (await response.json()) as Session;
-    } catch (error) {
-      if (generation !== this.#sessionReadGeneration) return currentOrReplacement();
-      throw error;
-    }
-    if (generation !== this.#sessionReadGeneration) return currentOrReplacement();
+    const value = (await response.json()) as Session;
     if (
       !value ||
       typeof value.did !== 'string' ||
@@ -87,54 +131,92 @@ export class SessionClient {
       typeof value.expiresAt !== 'string'
     )
       throw new Error('Invalid session response');
-    this.#csrfToken = value.csrfToken;
-    this.#set(
-      value,
-      value.status === 'reauth_required',
-      value.status === 'reauth_required' ? 'reauth_required' : 'authenticated',
-    );
     return value;
   }
 
-  /** Discard the cached DTO and read the cookie session again, e.g. after OAuth in another tab. */
-  async refresh(): Promise<Session | null> {
-    this.#sessionReadGeneration++;
-    this.#sessionReadPromise = null;
-    this.#sessionRevision++;
-    this.#current = null;
-    this.#csrfToken = null;
-    return this.getSession();
+  /** The session that sent a refused request has ended. One that replaced it since is left alone. */
+  unauthorized(sender: Session | null = this.#current): void {
+    if (sender?.csrfToken !== this.#current?.csrfToken) return;
+    this.#end(true, 'reauth_required');
   }
 
-  unauthorized(expectedRevision?: number): boolean {
-    if (expectedRevision !== undefined && expectedRevision !== this.#sessionRevision) return false;
-    this.#sessionReadGeneration++;
-    this.#sessionReadPromise = null;
-    this.#set(null, true, 'reauth_required');
+  /**
+   * Another tab signed out of the session with this token, which may have
+   * looked like an expiry here. Says whether that started a new read.
+   */
+  signedOutElsewhere(csrfToken: string): boolean {
+    return this.#known?.csrfToken === csrfToken && this.#end(false, 'signed_out');
+  }
+
+  /** A read that is out may still name the ended session, so whoever waits for it gets the answer of a new one. */
+  #end(reauth: boolean, kind: SessionChangeKind): boolean {
+    this.#publish(null, reauth, kind);
+    if (this.#check === null) return false;
+    this.refresh().catch(() => undefined);
     return true;
   }
 
-  async mutate(path: string, init: RequestInit = {}, expectedDid: Did): Promise<Response> {
-    if (this.#current === null) await this.getSession();
-    const session = this.#current;
-    const csrfToken = this.#csrfToken;
-    if (session === null || csrfToken === null) throw new Error('Sign in to continue');
-    if (session.did !== expectedDid) throw new SessionIdentityChangedError();
-    if (session.status !== 'active' && path !== '/api/v1/auth/logout') throw new SessionReauthenticationRequiredError();
-    const requestRevision = this.#sessionRevision;
-    const headers = new Headers(init.headers);
-    headers.set('X-CSRF-Token', csrfToken);
-    const response = await this.#fetch(path, { ...init, headers, credentials: 'same-origin' });
-    if (response.status === 401) this.unauthorized(requestRevision);
-    return response;
+  /**
+   * Every request that may carry the session cookie, sent at once or not at
+   * all. With `did` it is private: that account must be signed in, and the
+   * server must name it in the answer. An answer for any other account is
+   * discarded and the session read again before the caller hears of it.
+   */
+  async request(path: string, init: RequestInit = {}, did?: Did): Promise<Response> {
+    const sender = this.#current;
+    if (did !== undefined && sender?.did !== did) throw new SessionIdentityChangedError();
+    const readsBefore = this.#reads;
+    const response = await this.#fetch(path, { ...init, credentials: 'same-origin' });
+    if (response.status === 401) {
+      this.unauthorized(sender);
+      return response;
+    }
+    const owner = response.headers.get(SESSION_DID_HEADER);
+    // A failure that never reached the session check, such as a 502, names nobody and holds no account data.
+    if (owner === null && (did === undefined || !response.ok)) return response;
+    // A public read may start before the first session read has settled.
+    if (owner !== null && owner === (sender ?? this.#current ?? (await this.getSession()))?.did) return response;
+    await this.#reconcile(sender, readsBefore).catch(() => undefined);
+    throw new SessionIdentityChangedError();
   }
 
-  async start(handle: string): Promise<string> {
+  /** One read answers every refused answer to requests sent before it, or by the session it was started for. */
+  async #reconcile(sender: Session | null, readsBefore: number): Promise<void> {
+    const asked = this.#reads > readsBefore || (this.#check !== null && this.#doubted === sender);
+    if (!asked) {
+      void this.refresh({ hide: true });
+      this.#doubted = sender;
+    } else if (this.#check !== null) this.#hide();
+    await this.#check?.promise;
+  }
+
+  /** Waits for the newest session check, and sends nothing if it fails or finds another session. */
+  async mutate(path: string, init: RequestInit = {}, expectedDid: Did): Promise<Response> {
+    const changes = this.#changes;
+    try {
+      while (this.#check !== null) await this.#check.promise;
+    } catch {
+      throw new SessionCheckFailedError();
+    }
+    if (this.#trust.value === 'failed') throw new SessionCheckFailedError();
+    const session = this.#current;
+    if (session === null) throw new Error('Sign in to continue');
+    if (session.did === expectedDid && session.status !== 'active' && path !== '/api/v1/auth/logout')
+      throw new SessionReauthenticationRequiredError();
+    if (changes !== this.#changes) throw new SessionIdentityChangedError();
+    const headers = new Headers(init.headers);
+    // Derived from the session cookie, so the server refuses the write if another session has replaced this one.
+    headers.set('X-CSRF-Token', session.csrfToken);
+    return this.request(path, { ...init, headers }, expectedDid);
+  }
+
+  async start(handle: string, signal?: AbortSignal): Promise<string> {
     const response = await this.#fetch('/api/v1/auth/start', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ handle }),
+      signal,
     });
     if (!response.ok) {
       const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null;
@@ -143,13 +225,14 @@ export class SessionClient {
     }
     const result = (await response.json()) as { authorizeUrl: string };
     if (typeof result.authorizeUrl !== 'string') throw new Error('Invalid sign-in response');
+    signal?.throwIfAborted();
     return result.authorizeUrl;
   }
 
-  async logout(): Promise<void> {
-    const current = this.#current ?? (await this.getSession());
-    if (current === null) throw new Error('Sign in to continue');
-    const logoutCsrfToken = current.csrfToken;
+  /** `onEnded` hears of the confirmed sign-out before the cookie is read again. */
+  async logout(onEnded: (ended: Session) => void = () => undefined): Promise<void> {
+    const ending = this.#current ?? (await this.getSession());
+    if (ending === null) throw new Error('Sign in to continue');
     const response = await this.mutate(
       '/api/v1/auth/logout',
       {
@@ -157,50 +240,33 @@ export class SessionClient {
         headers: { 'content-type': 'application/json' },
         body: '{}',
       },
-      current.did,
+      ending.did,
     );
-    if (!response.ok && response.status !== 401) throw new Error(`Sign out failed (${response.status})`);
-    if (response.status === 401 || response.ok) {
-      const isReplacementSession = (session: Session | null): boolean =>
-        session !== null && (session.did !== current.did || session.csrfToken !== logoutCsrfToken);
-      const newerCurrent = isReplacementSession(this.#current);
-      const newerPublished = isReplacementSession(this.#published);
-      this.#sessionReadGeneration++;
-      this.#sessionReadPromise = null;
-      if (!newerCurrent && !newerPublished) {
-        // Clear the visible session immediately. A pending refresh may have
-        // cleared #current without publishing; leaving the published session
-        // in place would keep authenticated controls visible if reconciliation
-        // then fails.
-        this.#set(null, false, 'signed_out');
-      }
-      // Invalidate any read that started while logout was pending, then
-      // reconcile the cookie. This matters when a refresh has cleared the
-      // internal cache while the UI still publishes a newer account.
-      try {
-        await this.refresh();
-      } catch {
-        // The server accepted or rejected the old session; keep the local
-        // state cleared (or the newer account preserved) until a later read.
-      }
-    }
+    if (!response.ok && response.status !== 401) throw await refused('Sign out failed', response);
+    // A replacement session keeps its own state until the read below settles.
+    if (this.#current === null || this.#current.csrfToken === ending.csrfToken)
+      this.#publish(null, false, 'signed_out');
+    onEnded(ending);
+    // The answer may have removed the replacement's cookie too.
+    this.#signingOut = true;
+    await this.refresh({ hide: true }).catch(() => undefined);
   }
 
-  #set(session: Session | null, reauth: boolean, kind: SessionChangeKind): void {
-    if (
-      this.#current?.did !== session?.did ||
-      this.#current?.csrfToken !== session?.csrfToken ||
-      this.#current?.status !== session?.status ||
-      this.#reauthRequired !== reauth
-    )
-      this.#sessionRevision++;
+  /** Leaves an open check to its newest read. */
+  #publish(session: Session | null, reauth: boolean, kind: SessionChangeKind): void {
+    this.#changes++;
+    this.#signingOut = false;
     this.#current = session;
-    this.#published = session;
-    this.#csrfToken = session?.csrfToken ?? null;
+    this.#known = session ?? this.#known;
     this.#reauthRequired = reauth;
     this.#onChange(session, reauth, kind);
     for (const listener of this.#listeners) listener(session, reauth, kind);
+    this.#trust.value = 'open';
   }
+}
+
+function sameSession(a: Session | null, b: Session | null): boolean {
+  return a?.did === b?.did && a?.csrfToken === b?.csrfToken && a?.status === b?.status;
 }
 
 /** POST /api/v1/auth/start refused the sign-in. */
@@ -223,6 +289,14 @@ export class SessionIdentityChangedError extends Error {
   }
 }
 
+/** A write that waited for a session check, which failed. */
+export class SessionCheckFailedError extends Error {
+  constructor() {
+    super('Your sign-in could not be checked, so nothing was sent. Try again.');
+    this.name = 'SessionCheckFailedError';
+  }
+}
+
 /** A fixed error used when an expired account attempts a mutation. */
 export class SessionReauthenticationRequiredError extends Error {
   constructor() {
@@ -237,20 +311,10 @@ export function sessionClient(): SessionClient {
   return singleton;
 }
 
-/** Fetch API requests through the Node session boundary. */
-export async function sessionFetch(
-  input: RequestInfo | URL,
-  init: RequestInit = {},
-  expectedDid?: Did,
-): Promise<Response> {
-  const client = sessionClient();
-  const method = (init.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
-  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-    const requestRevision = client.sessionRevision();
-    const response = await globalThis.fetch(input, { ...init, credentials: 'same-origin' });
-    if (response.status === 401) client.unauthorized(requestRevision);
-    return response;
-  }
-  if (expectedDid === undefined) throw new Error('Account identity is required for a mutation');
-  return client.mutate(input instanceof Request ? input.url : String(input), { ...init, method }, expectedDid);
+/** Fetch API requests through the Node session boundary. A private read names the account it is for. */
+export async function sessionFetch(path: string, init: RequestInit = {}, did?: Did): Promise<Response> {
+  const method = (init.method ?? 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return sessionClient().request(path, init, did);
+  if (did === undefined) throw new Error('Account identity is required for a mutation');
+  return sessionClient().mutate(path, { ...init, method }, did);
 }

@@ -319,6 +319,12 @@ export interface Export {
 // Added by ADR 0005 B14 (api/openapi.yaml 1.2.0)
 // ---------------------------------------------------------------------------
 
+/**
+ * Names the DID whose session cookie authenticated an `/api/v1` request. Absent
+ * from a 401 and from every answer that read no session cookie.
+ */
+export const SESSION_DID_HEADER = 'x-atmusic-session-did';
+
 /** `^[A-Za-z0-9_-]{1,64}$`. */
 export type OperationId = string;
 /** `^[A-Za-z0-9_-]{1,64}$`: app passwords, tokens, links and import jobs. */

@@ -1,17 +1,24 @@
 import { render } from 'preact';
-import { describe, expect, it, vi } from 'vitest';
+import { act } from 'preact/test-utils';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ApiClient } from '../../src/api/client';
 import { App } from '../../src/app';
 import { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
-import { IndexingSection } from '../../src/routes/settings';
+import Settings, { IndexingSection } from '../../src/routes/settings';
 import SettingsCredentials from '../../src/routes/settings-credentials';
 import SettingsImports from '../../src/routes/settings-imports';
 import SettingsLinks from '../../src/routes/settings-links';
-import { sessionClient } from '../../src/session/client';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
 import { refreshTimeZonePreference, TIME_ZONE_STORAGE_KEY } from '../../src/state/time-zone';
-import { META, mount, SESSION } from './support';
+import { signIn, stubServer } from '../cookie-session';
+import { settle } from '../settle';
+import { META, manualServices, mount, SESSION } from './support';
+
+async function accountRead(input: RequestInfo | URL) {
+  if (String(input) === '/api/v1/account') return Response.json({ shareNowPlaying: false });
+  throw new Error(`unexpected request ${String(input)}`);
+}
 
 describe('web/test/routes/settings.test.tsx', () => {
   it('shows the browser timezone setting signed out, persists selection, and refreshes its example', async () => {
@@ -46,19 +53,17 @@ describe('web/test/routes/settings.test.tsx', () => {
   it('isolates sharing reads and pending writes across A to B to A account changes', async () => {
     const accountA = SESSION;
     const accountB = { ...SESSION, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as typeof SESSION.did, handle: 'bob.test' };
-    let currentSession = accountA;
     const reads: Array<(response: Response) => void> = [];
     const patches: Array<(response: Response) => void> = [];
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = new URL(String(input), 'https://music.test');
-      if (url.pathname === '/api/v1/auth/session') return Response.json(currentSession);
       if (url.pathname === '/api/v1/account' && (init.method ?? 'GET') === 'GET')
         return new Promise<Response>((resolve) => reads.push(resolve));
       if (url.pathname === '/api/v1/account' && init.method === 'PATCH')
         return new Promise<Response>((resolve) => patches.push(resolve));
       return Response.json({ error: { code: 'not_found', message: 'not found', requestId: 'test' } }, { status: 404 });
     });
-    await sessionClient().refresh();
+    await signIn(accountA);
     const app = mount('/settings');
     app.state.session.value = accountA;
     await vi.waitFor(() => expect(reads).toHaveLength(1));
@@ -68,8 +73,7 @@ describe('web/test/routes/settings.test.tsx', () => {
     checkbox().click();
     await vi.waitFor(() => expect(patches).toHaveLength(1));
 
-    currentSession = accountB;
-    await sessionClient().refresh();
+    await signIn(accountB);
     app.state.session.value = accountB;
     await vi.waitFor(() => expect(reads).toHaveLength(2));
     expect(checkbox().checked).toBe(false);
@@ -83,8 +87,7 @@ describe('web/test/routes/settings.test.tsx', () => {
     checkbox().click();
     await vi.waitFor(() => expect(patches).toHaveLength(2));
 
-    currentSession = accountA;
-    await sessionClient().refresh();
+    await signIn(accountA);
     app.state.session.value = accountA;
     await vi.waitFor(() => expect(reads).toHaveLength(3));
     expect(checkbox().checked).toBe(false);
@@ -102,6 +105,7 @@ describe('web/test/routes/settings.test.tsx', () => {
   });
 
   it('shows server session identity and the public export link without a local browser outbox', async () => {
+    vi.stubGlobal('fetch', accountRead);
     const app = mount('/settings');
     app.state.session.value = SESSION;
     await vi.waitFor(() => expect(app.root.querySelector('a.export-link')).not.toBeNull());
@@ -168,6 +172,7 @@ describe('web/test/routes/settings.test.tsx', () => {
   });
 
   it('sign out calls the server-session port and removes authenticated UI', async () => {
+    vi.stubGlobal('fetch', accountRead);
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/settings');
     const api = new ApiClient({
       fetch: async () =>
@@ -209,7 +214,77 @@ describe('web/test/routes/settings.test.tsx', () => {
     root.remove();
   });
 
+  it.each([
+    [429, 'rate_limited', 'Too many requests. Try again in 29 seconds.'],
+    [503, 'service_busy', 'The server is busy. Try again in 29 seconds.'],
+  ])('a sign-out refused with %i %s says when to try again, and the queue goes on', async (status, code, text) => {
+    onTestFinished(() => sessionStorage.clear());
+    const operation = {
+      id: 'op-1',
+      kind: 'scrobble.create',
+      origin: 'web',
+      state: 'queued',
+      attempts: 0,
+      createdAt: '2026-01-15T12:00:00Z',
+      updatedAt: '2026-01-15T12:00:00Z',
+    };
+    const row = {
+      id: 'op-1',
+      did: SESSION.did,
+      kind: 'scrobble_create',
+      uri: 'at://x',
+      state: 'queued',
+      seq: 1,
+      dueAt: 1,
+    };
+    sessionStorage.setItem(`atmusic:server-operations:${SESSION.did}`, JSON.stringify([row]));
+    let operationReads = 0;
+    stubServer(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === '/api/v1/account') return Response.json({ shareNowPlaying: false });
+      if (path === '/api/v1/operations/op-1') {
+        operationReads++;
+        return Response.json(operation);
+      }
+      if (path === '/api/v1/auth/logout')
+        return Response.json(
+          { error: { code, message: 'refused', requestId: 'r1' } },
+          { status, headers: { 'retry-after': '29' } },
+        );
+      throw new Error(`unexpected request ${path}`);
+    });
+    const { services, tick } = manualServices();
+    const state = createAppState({
+      api: new ApiClient({ fetch: async () => new Response(null, { status: 404 }) }),
+    });
+    state.meta.value = { ...META, capabilities: [...META.capabilities, 'publication'] };
+    await signIn(SESSION, state);
+    const root = document.createElement('div');
+    await act(() =>
+      render(
+        <AppStateContext.Provider value={state}>
+          <ServicesProvider value={services}>
+            <Settings />
+          </ServicesProvider>
+        </AppStateContext.Provider>,
+        root,
+      ),
+    );
+    await act(settle);
+    expect(operationReads).toBe(1);
+
+    [...root.querySelectorAll('button')].find((button) => button.textContent === 'Sign out')!.click();
+    await act(settle);
+    expect(root.querySelector('[role="alert"]')?.textContent).toBe(`Sign out did not complete. ${text}`);
+    expect(root.textContent).toContain('Signed in as');
+    tick();
+    await act(settle);
+    expect(operationReads).toBe(2);
+    await act(() => render(null, root));
+  });
+
   it('does not show signed-out UI or erase a different account after a late sign-out', async () => {
+    vi.stubGlobal('fetch', accountRead);
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL('https://music.test/settings');
     const api = new ApiClient({ fetch: async () => new Response(null, { status: 404 }) });
     const state = createAppState({ api });
@@ -251,13 +326,11 @@ describe('web/test/routes/settings.test.tsx', () => {
 
   it('the links, imports and credentials screens render server state; a created secret is shown once and gone after navigation', async () => {
     const state = createAppState();
-    setSession(state, SESSION);
     const root = document.createElement('div');
     document.body.append(root);
     let passwordCreated = false;
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = new URL(String(input), 'https://music.test');
-      if (url.pathname === '/api/v1/auth/session') return Response.json(SESSION);
       if (url.pathname === '/api/v1/links')
         return Response.json({
           items: [
@@ -314,6 +387,7 @@ describe('web/test/routes/settings.test.tsx', () => {
       throw new Error(`unexpected request ${init.method ?? 'GET'} ${url.pathname}`);
     });
 
+    await signIn(SESSION, state);
     const show = (Component: typeof SettingsCredentials | typeof SettingsImports | typeof SettingsLinks) =>
       render(
         <AppStateContext.Provider value={state}>

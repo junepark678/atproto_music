@@ -10,6 +10,7 @@ import type { LocalState } from '../outbox/overlay';
 import { describeFailure, formatLocalTime } from './format';
 import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
 import { OperationStatus } from './operation-status';
+import { PrivatePart } from './session-gate';
 
 export interface ListItem {
   scrobble: Scrobble;
@@ -30,17 +31,20 @@ export interface ScrobbleListProps {
 export function ScrobbleList({ items, label, showActor = false, canDelete, onDelete }: ScrobbleListProps) {
   return (
     <ol class="scrobble-list listening-timeline" aria-label={label}>
-      {items.map(({ scrobble, local }) => (
-        <li key={scrobble.uri} data-uri={scrobble.uri}>
-          <ScrobbleText scrobble={scrobble} showActor={showActor} />
-          {local !== undefined ? <OperationStatus op={local} /> : null}
-          {onDelete !== undefined &&
-          canDelete?.(scrobble) &&
-          !(local?.kind === 'scrobble_delete' && local.state !== 'failed') ? (
-            <DeleteControl scrobble={scrobble} onDelete={onDelete} />
-          ) : null}
-        </li>
-      ))}
+      {items.map(({ scrobble, local }) => {
+        const deletable = canDelete?.(scrobble) && !(local?.kind === 'scrobble_delete' && local.state !== 'failed');
+        return (
+          <li key={scrobble.uri} data-uri={scrobble.uri}>
+            <ScrobbleText scrobble={scrobble} showActor={showActor} />
+            {local !== undefined || deletable ? (
+              <PrivatePart>
+                {local !== undefined ? <OperationStatus op={local} /> : null}
+                {onDelete !== undefined && deletable ? <DeleteControl scrobble={scrobble} onDelete={onDelete} /> : null}
+              </PrivatePart>
+            ) : null}
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -125,14 +129,24 @@ function DeleteControl({ scrobble, onDelete }: { scrobble: Scrobble; onDelete: (
   const name = `“${scrobble.track}” by ${scrobble.artist}`;
   if (phase === 'idle') {
     return (
-      <button type="button" class="delete" aria-label={`Delete ${name}`} onClick={() => setPhase('confirm')}>
-        Delete
-      </button>
+      <>
+        {error ? <p role="alert">{error}</p> : null}
+        <button
+          type="button"
+          class="delete"
+          aria-label={`Delete ${name}`}
+          onClick={() => {
+            setError(null);
+            setPhase('confirm');
+          }}
+        >
+          Delete
+        </button>
+      </>
     );
   }
   return (
     <fieldset class="confirm" aria-label={`Confirm deleting ${name}`}>
-      {error ? <p role="alert">{error}</p> : null}
       <p>
         Delete {name} from your PDS? It disappears from your view now and from public views once the index verifies the
         deletion.
@@ -142,7 +156,6 @@ function DeleteControl({ scrobble, onDelete }: { scrobble: Scrobble; onDelete: (
           type="button"
           disabled={phase === 'sending'}
           onClick={() => {
-            setError(null);
             setPhase('sending');
             onDelete(scrobble)
               .catch((failure: unknown) => setError(describeFailure(failure)))

@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { OutboxService } from '../../src/components/outbox-service';
 import type { Session } from '../../src/session/client';
+import { signIn, stubServer } from '../cookie-session';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -35,7 +36,7 @@ it('refresh notifies subscribers only after server state changes', async () => {
   };
   sessionStorage.setItem(`atmusic:server-operations:${session.did}`, JSON.stringify([row]));
   let state: 'queued' | 'succeeded' = 'queued';
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), 'https://music.test');
     if (url.pathname === '/api/v1/operations/op-1')
       return Response.json({
@@ -51,6 +52,7 @@ it('refresh notifies subscribers only after server state changes', async () => {
     if (url.pathname === '/api/v1/records/status') return Response.json({ uri, state: 'indexed' });
     throw new Error(`unexpected request ${url.pathname}`);
   });
+  await signIn(session);
   const service = new OutboxService(session, 'com.example.atmusic');
   const listener = vi.fn();
   service.subscribe(listener);

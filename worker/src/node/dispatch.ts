@@ -27,6 +27,11 @@
 // error envelope. The request context is built by the composition
 // (node/compose.ts) only when a route runs.
 //
+// An `/api/v1/` answer to a request whose session cookie the guard accepted
+// also carries `x-atmusic-session-did`, that session's DID, and is never
+// cacheable: the browser discards an answer that belongs to another account.
+// A 401 says the session has ended, so it names nobody.
+//
 // Request logs (ADR §3.10, §13). One `request` line per request, at info:
 // request id, method, the matched route pattern (or a fixed label for what
 // no route answered: `(internal)`, `(not_found)`, `(static)`,
@@ -39,7 +44,9 @@
 // as an allowlisted name (`LASTFM_LOG_METHODS`), anything else as
 // `(unlisted)`.
 
+import { SESSION_DID_HEADER } from '@atmusic/core/api-types';
 import { cryptoRandom, type Random } from '@atmusic/core/deps';
+import { sessionDidOf } from '../bff/guard';
 import type { WebSession, WebSessions } from '../bff/sessions';
 import type { Logger } from '../do/contracts';
 import { errorResponse, rateLimitedResponse } from '../http/error';
@@ -271,6 +278,11 @@ export function createDispatcher(options: DispatcherOptions): Dispatcher {
       response = errorResponse('internal_error', undefined, requestId);
     }
     response = withRequestId(response, requestId);
+    const sessionDid = sessionDidOf(handlerRequest);
+    if (sessionDid !== undefined && response.status !== 401 && url.pathname.startsWith('/api/v1/')) {
+      response.headers.set(SESSION_DID_HEADER, sessionDid);
+      response.headers.set('cache-control', 'no-store');
+    }
     logRequest({
       requestId,
       method,

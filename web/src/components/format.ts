@@ -2,7 +2,8 @@
 // display zone (or its automatic zone); API timestamps remain UTC instants.
 
 import { ApiDecodeError, ApiError, ApiNetworkError } from '../api/client';
-import { WriteError } from '../api/writes';
+import { RefusedError } from '../api/refused';
+import { SessionCheckFailedError } from '../session/client';
 import { activeTimeZone } from '../state/time-zone';
 
 export interface LocalTimeOptions {
@@ -136,25 +137,27 @@ export function describeFailure(error: unknown): string {
   return scrubDids(failureText(error));
 }
 
+const tryAgain = (seconds: number | null) =>
+  seconds ? ` Try again in ${plural(seconds, 'second')}.` : ' Try again shortly.';
+
 function failureText(error: unknown): string {
-  if (error instanceof WriteError) {
+  if (error instanceof SessionCheckFailedError) return error.message;
+  if (error instanceof RefusedError) {
     if (error.status === 409 && error.code === 'idempotency_conflict')
       return 'This action key was already used for different content. Try the action again once; it will receive a new key.';
-    if (error.status === 429)
-      return `Too many writes right now.${error.retryAfter ? ` Try again after ${error.retryAfter}.` : ' Try again shortly.'}`;
+    if (error.status === 429) return `Too many requests.${tryAgain(error.retryAfterSeconds)}`;
     if (error.status === 503 && error.code === 'publication_disabled')
       return 'Publishing is disabled for this deployment. Your action was not queued.';
+    if (error.status === 503)
+      return `${error.code === 'service_busy' ? 'The server is busy.' : 'The service is temporarily unavailable.'}${tryAgain(error.retryAfterSeconds)}`;
     if (error.status === 507 || error.code === 'insufficient_storage')
       return 'The server has no space to queue this action. Nothing was published.';
   }
   if (error instanceof ApiError) {
     const ref = ` (${error.code}, request ${error.requestId})`;
-    if (error.status === 429) {
-      const wait =
-        error.retryAfterSeconds !== null ? ` Try again in ${plural(error.retryAfterSeconds, 'second')}.` : '';
-      return `Too many requests.${wait}${ref}`;
-    }
-    if (error.status === 503) return `The service is temporarily unavailable. Try again shortly.${ref}`;
+    if (error.status === 429) return `Too many requests.${tryAgain(error.retryAfterSeconds)}${ref}`;
+    if (error.status === 503)
+      return `The service is temporarily unavailable.${tryAgain(error.retryAfterSeconds)}${ref}`;
     if (error.status >= 500) return `The server could not answer.${ref}`;
     if (error.status === 404) return `Nothing was found here.${ref}`;
     return `The request was refused.${ref}`;
