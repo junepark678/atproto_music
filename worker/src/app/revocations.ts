@@ -23,7 +23,9 @@
 // `record` is synchronous on purpose: callers invoke it inside their `db.tx`
 // callback (which must not await), after or before the DELETE, so a journal
 // write that fails throws, the transaction rolls back, and the credential is
-// never deleted without its journal entry.
+// never deleted without its journal entry. The reverse can happen: when the
+// transaction rolls back after the append, the entry stays, and the retry adds
+// another. Replaying either is a delete, so it changes nothing more.
 //
 // Replay time guards: rows that are deleted by a random, never-reused id or
 // hash are deleted unconditionally. Rows keyed by something a later sign-in or

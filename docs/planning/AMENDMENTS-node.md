@@ -1,6 +1,6 @@
 # Issue amendments for the local Node host (ADR 0005)
 
-Status: **draft, not published.** N0-02 wrote these texts from [ADR 0005 §16](../adr/0005-local-node-host-and-compat-apis.md#16-amendments-b-series), as MVP.md "Completion and execution rules" requires: a library or rule change needs an issue amendment that explains the demonstrated gap. Publishing them to the GitHub issues is an owner action; nothing here claims an issue was edited or closed.
+These amendment texts are posted on the GitHub issues as each issue closes. The entries below record the decision, its ADR basis, and the evidence that closes each case.
 
 The format follows [AMENDMENTS-workers.md](AMENDMENTS-workers.md), which stays in force for everything ADR 0005 §2 keeps. Each `### B<n>` section is one B-series amendment: what it amends, the demonstrated gap, and the amendment text. Each `### <leaf key>` section under [Leaf amendments](#leaf-amendments) gives the new disposition of the leaf's cases that cited a superseded ADR 0004 amendment. [`scripts/validate_case_map.py`](../../scripts/validate_case_map.py) reads this file:
 
@@ -186,6 +186,104 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 **Demonstrated gap:** the fixed API contract has no way to read detailed current playback or the followed accounts' current playback, although the Node service persists these fields and enforces the owner sharing preference.
 
 **Amendment text (DRAFT):** Add `NowPlaying` and `NowPlayingFeed` as additive DTOs. `GET /api/v1/users/{did}/now-playing` returns `{nowPlaying,serverTime}` with ISO timestamps and `Cache-Control: no-store`; visitors see only an active, unexpired row when sharing is enabled, while the owner may read their own unexpired row with `shared:false` when sharing is disabled. `GET /api/v1/feed/now-playing` requires a valid session and returns at most 50 followed active accounts with verified handles and only shared, unexpired rows, ordered by latest refresh and DID. No DID is intended as UI display text. The OpenAPI 1.2 document adds these routes and closed schemas without changing existing payloads. This amendment remains a draft and is not published.
+
+## Issue amendments from the accepted rulings
+
+### Issue #57 `session_expiry`
+
+**Decision:** Use the 30-day renewable browser session. The seven-day absolute expiry is superseded.
+
+**ADR 0005 §5.6:** “`Max-Age=2592000` (30 days). It is renewed when it is more than 24 hours old.”
+
+**Evidence that closes the case:** `worker/test/node/bff/sessions.test.ts › unknown, expired and logged-out tokens resolve to no session; a session older than 24 h is renewed with the same token` checks the 24-hour renewal threshold and expiry at 30 days.
+
+### Issue #55 `expired_and_replay`
+
+**Decision:** OAuth state lasts 600 seconds and is single-use. Add a successful callback just before expiry to the boundary evidence.
+
+**ADR 0005 §5.5:** “TTL is **600 s**, and the state is single-use: `get` deletes it.”
+
+**Evidence that closes the case:** `worker/test/node/bff/oauth-client.test.ts` proves that a callback at 599,999 ms completes once and stores one session, that a replay is refused, and that the state has expired at 600,000 ms.
+
+### Issue #60 `security_matrix`
+
+**Decision:** Browser binding failures remain 403 `oauth_binding_mismatch`. A DPoP proof rejected by the authorization server is an upstream failure and answers 502 `oauth_upstream`.
+
+**ADR 0005 §§5.1, 5.7:** “The browser no longer talks to PDSs at all” and `/oauth/callback` “completes the code exchange”. The contract reports upstream authorization failures as 502 `oauth_upstream`.
+
+**Evidence that closes the case:** `worker/test/node/http/auth.test.ts › stale state, AS denial, wrong issuer and wrong subject fail at the callback boundary without adding sessions or writes` checks the browser-attributable failures and the bad-proof callback's 502 with no new session, account, accepted PDS write, or uncleared binding cookie. The fake authorization server itself answers 4xx for the corrupted proof.
+
+### Issue #68 `wrong_owner`
+
+**Decision:** Deleting another DID's record answers 404 `not_found`.
+
+**ADR 0005 §5.7:** “Another DID's record gives 404.”
+
+**Evidence that closes the case:** `worker/test/node/http/writes.test.ts › DELETE /api/v1/scrobbles/{id} of another DID's record is 404 and of an own record is 202 scrobble.delete` checks the response and that no delete operation or PDS request is made for the other owner's record.
+
+### Issue #83 `coverage_failure`
+
+**Decision:** The live harness carries this requirement. Missing coverage evidence blocks the run before any write. If coverage is asserted but the independent write is never indexed, the gate fails with `indexing_unavailable`, never passes, and deletes the records it made. The app itself cannot see a silent omission: hourly signed snapshots repair active signed-in accounts, and other indexed accounts have no periodic check.
+
+**ADR 0005 §3.3:** “The core `owner-resnapshot` timer runs hourly” and “reuses the existing complete signed snapshot walk.”
+
+**Evidence that closes the case:** two tests in `scripts/test/node-ingest.test.ts` drive the real gate: `missing Jetstream coverage reference blocks before any write or browser launch` and `coverage claim with an unindexed independent write fails with named evidence and cleans up PDS B`. `worker/test/node/ingest/owner-resnapshot.test.ts` covers the hourly snapshots. Live evidence from two identities remains a separate requirement.
+
+### Issue #105 `export`
+
+**Decision:** Keep export public per DID. There is no owner-auth check.
+
+**ADR 0005 §5.7:** “Not restored: v1.0's `GET /api/v1/account/export`” and “A9 … stay.”
+
+**Evidence that closes the case:** `worker/test/read/export.test.ts › export contains only indexed public records, attachment header, 404 for inactive` checks the public payload and inactive-account response. The credential-rich public response scan in `worker/test/node/journey/secret-logs.test.ts` checks that secrets do not appear.
+
+### Issue #106 `disconnect_effect`
+
+**Decision:** Disconnect has two owner actions. Stopping indexing writes the signed settings record; removing server access uses `DELETE /api/v1/account/connection`. The two are separate and not atomic: each one reports its own result.
+
+**ADR 0005 §5.7:** “`DELETE /api/v1/account/connection` → 204” and “Records already on the PDS and the public index are not touched.”
+
+**Evidence that closes the case:** `worker/test/node/http/auth.test.ts` verifies the DELETE route removes the local sessions and credentials, journals revocations, cancels unsent operations, clears the cookie, and leaves PDS records untouched. The settings-operation test verifies the separate indexing action. The settings page offers both actions and explains each: `web/tests/settings.spec.ts › disconnect_text` and `web/tests/mvp.spec.ts › browser_journey`.
+
+### Issue #107 `tag_version`
+
+**Decision:** Identify a Node release by the git SHA and the bundle SHA-256. Remove the Rust release workflow.
+
+**ADR 0005 §16, B11:** “A release is the git sha plus the SHA-256 of `worker/dist/node/main.mjs`.”
+
+**Evidence that closes the case:** `scripts/test/build-server.test.ts` verifies the built bundle hash and version SHA; the Rust release workflow is deleted.
+
+### Issue #71 `same_time_distinct`
+
+**Decision:** Equal-timestamp records under different repository keys remain two listens in the index. On the write path, an identical listen creates no second operation while its `listen_keys` row exists: the scrobbler endpoints accept it again, and the web form answers 422 "This listen is already recorded." unless the request repeats the same idempotency key. The state of the first operation does not matter, so a failed or blocked one still holds the row. Cancelling a create that was never sent, or removing a listen from an import batch, deletes the row, and the listen can then be submitted again.
+
+**ADR 0005 §7.7:** “If `listen_keys` already has it, the entry is accepted again with no new operation.”
+
+**Evidence that closes the case:** `worker/test/write/apply-record.test.ts › two records with identical track and listenedAt under different rkeys are two rows and two listens` proves the index result. The write-path tests check that an identical resubmission creates no second operation on either kind of route.
+
+### Issue #78 `backfill_limits`
+
+**Decision:** The old four-active-job/`backfill_busy` requirement is superseded by A7. The Node implementation uses bounded snapshot admission and answers `queue_full` when the pending-job limit is reached.
+
+**ADR 0004 §9.2, A7 and §5.4:** “The full `getRepo` CAR (8 MiB / 10,000 records) becomes a `getBlocks` range walk with no record ceiling”; admission keeps “at most 1,024 pending snapshot jobs”.
+
+**Evidence that closes the case:** `worker/test/ingest/admission.test.ts › 1,024 pending jobs → next admission busy and writes nothing` checks the bound and no-write result. This case is superseded, not evidence that four jobs are active.
+
+### Issue #46 `locked_database`
+
+**Decision:** The Node host uses one exclusive database owner. A competing process exits 75 `database_locked` after the configured busy timeout; the issue's early-release success and `storage_busy` status do not describe this host.
+
+**ADR 0005 §3.2:** “`locking_mode=EXCLUSIVE` … so the process holds the database lock for its whole life. This is the single-writer lock.”
+
+**Evidence that closes the case:** `scripts/test/build-server.test.ts › a second main.mjs on the same database exits 75 database_locked after the production busy timeout even with a different ATMUSIC_ADMIN_SOCKET, and a stale socket file is replaced` verifies the competing-process outcome and preserves the first owner.
+
+### Issue #98 `assets`
+
+**Decision:** Load static assets from the release at startup; they are not compiled into a native executable.
+
+**ADR 0005 §3.7:** “Files are loaded into memory at startup, since `dist` is small.”
+
+**Evidence that closes the case:** `scripts/test/build-server.test.ts › Node candidate tag/version, deterministic archive and checksum bind the real bundle; tampering, dirty sources and stale committed inputs fail closed` verifies the release contains `web/dist` and a packaged process serves its page. `worker/test/node/static-assets.test.ts › files are served with the _headers CSP, nosniff, immutable /assets/* and no-cache /, an ETag, and 304 on If-None-Match` verifies the loaded asset behavior.
 
 ## Leaf amendments
 

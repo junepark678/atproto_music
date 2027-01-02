@@ -54,6 +54,7 @@ import { linksFeature } from '../../../src/http/links';
 import { writesFeature } from '../../../src/http/writes';
 import type { Feature } from '../../../src/node/compose';
 import type { NodeEnv } from '../../../src/node/config';
+import { TransportError } from '../../../src/node/pinned-transport';
 import { pullWriterAvailability } from '../../../src/node/pull-writer-availability';
 import type { Secrets } from '../../../src/node/secrets';
 import type { SqliteDb } from '../../../src/node/sqlite-db';
@@ -2928,6 +2929,84 @@ describe('the auth routes', () => {
         .map((entry) => entry.kind)
         .sort(),
     ).toEqual(['account_disconnect', 'oauth_session', 'web_session']);
+  });
+
+  it.each([
+    { answer: 'arrives and the owner stays away', reconnect: false, lost: false },
+    { answer: 'arrives after the owner signed in again', reconnect: true, lost: false },
+    { answer: 'is lost', reconnect: false, lost: true },
+  ])('disconnect_effect: a write that left before the disconnect stays counted when its answer $answer', async (c) => {
+    const w = await world({
+      outbox: true,
+      env: {
+        LEXICON_PREFIX: OUTBOX_TEST_PREFIX,
+        NAMESPACE_OWNERSHIP_REF: 'test-only: fake authority proof',
+        NAMESPACE_PUBLICATION_REF: OUTBOX_TEST_PUBLICATION_REF,
+      },
+    });
+    const alice = await w.addUser(ALICE, 'alice');
+    const cookie = await w.signIn(alice);
+    const created = await enqueueScrobbleCreates(w.app.composed.core.deps, {
+      did: ALICE,
+      origin: 'web',
+      inputs: [{ artist: 'A', track: 'Confirmed late', listenedAt: '2026-01-15T11:00:00Z' }],
+    });
+    if (!created.ok) throw new Error('enqueue failed');
+    const create = created.operations[0]!;
+    const operation = () =>
+      w.db.one<{ state: string; attempts: number; last_error: string | null; result_cid: string | null }>(
+        'SELECT state, attempts, last_error, result_cid FROM operations WHERE id = ?',
+        create.id,
+      );
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    w.state.intercept = (req) => {
+      if (new URL(req.url).pathname !== '/xrpc/com.atproto.repo.createRecord') return null;
+      return w.state.forward(req).then(async (response) => {
+        // The first answer only names the nonce to use.
+        if (!response.ok) return response;
+        reached.resolve();
+        await release.promise;
+        if (c.lost) throw new TransportError('timeout', 'the answer was lost');
+        return response;
+      });
+    };
+    const dispatch = w.runOutbox();
+    await reached.promise;
+    expect(await alice.repo.list(create.collection)).toHaveLength(1);
+    const disconnected = await w.app.fetch('/api/v1/account/connection', {
+      method: 'DELETE',
+      headers: {
+        cookie: `${SESSION_COOKIE}=${cookie}`,
+        origin: TEST_PUBLIC_ORIGIN,
+        'x-csrf-token': await w.csrf(cookie),
+      },
+    });
+    expect(disconnected.status).toBe(204);
+    await w.app.composed.app.auth.oauth.drainPendingRevocations();
+    w.state.intercept = null;
+    if (c.reconnect) await w.signIn(alice);
+    release.resolve();
+    await dispatch;
+    expect(operation()).toMatchObject(
+      c.lost
+        ? { state: 'queued', attempts: 1, last_error: 'upstream_transport_error' }
+        : { state: 'succeeded', attempts: 1, last_error: null },
+    );
+    expect(w.accountStatus(ALICE)).toBe(c.reconnect ? 'active' : 'signed_out');
+
+    // The owner deletes a confirmed record elsewhere, and a later sign-in must not bring it back. After a
+    // lost answer the write is sent again, and the PDS still ends with one record.
+    if (!c.lost) await alice.repo.delete(create.collection, create.rkey as string);
+    if (!c.reconnect) await w.signIn(alice);
+    const creates = () => w.calls.entries.filter((entry) => entry.path.endsWith('/com.atproto.repo.createRecord'));
+    const before = creates().length;
+    w.advance(60 * 60 * 1000);
+    await w.runOutbox();
+    expect(creates().length > before).toBe(c.lost);
+    expect(operation()).toMatchObject({ state: 'succeeded', attempts: c.lost ? 2 : 1 });
+    expect(await alice.repo.list(create.collection)).toHaveLength(c.lost ? 1 : 0);
+    expect(w.accountStatus(ALICE)).toBe('active');
   });
 
   it('disconnect_effect: an old held refresh cannot disturb a new grant publishing a scrobble', async () => {
