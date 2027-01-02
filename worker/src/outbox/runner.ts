@@ -677,6 +677,7 @@ class Run {
       for (const [op, outcome] of results) {
         if (op.collection === this.collections.scrobbleBatch && isBatchScopeHold(outcome)) {
           batchScopeHold = true;
+          this.keepRetryDelay(op, now);
           this.report.blocked += db.run(
             "UPDATE operations SET state = 'blocked', last_error = 'batch_scope_required', updated_at_ms = ? WHERE did = ? AND collection = ? AND state IN ('queued','running')",
             now,
@@ -688,6 +689,7 @@ class Run {
           outcome.kind === 'permanent' &&
           (outcome.code === 'batch_schema_required' || outcome.remoteError === 'InvalidRequest')
         ) {
+          this.keepRetryDelay(op, now);
           db.run(
             "UPDATE operations SET state = 'blocked', last_error = 'batch_schema_required', updated_at_ms = ? WHERE id = ? AND state = 'running'",
             now,
@@ -738,6 +740,14 @@ class Run {
       this.dids.set(state.did, { kind: 'blocked' });
     }
     if (batchScopeHold) state.blocked = false;
+  }
+
+  /** A hold of the batch lane keeps the due times of its operations, but a write that `op` sent sets its own. */
+  private keepRetryDelay(op: OperationRow, now: number): void {
+    const sent = this.sent.get(op.id);
+    if (sent === undefined) return;
+    const due = now + nextDelayMs(op.attempts, this.m.random, sent.retryAfterMs);
+    this.db.run("UPDATE operations SET due_at = ? WHERE id = ? AND state = 'running'", due, op.id);
   }
 
   /** Replace a definitely rejected batch with durable child containers atomically. */
