@@ -149,9 +149,9 @@ export interface SentWrite {
 export function sentWrite(result: XrpcResult): SentWrite | null {
   if (result.ok) return { code: 'remote_write_unconfirmed' };
   const { kind, code, status, retryAfterMs } = result.failure;
-  // A 5xx that says "already exists" (`ambiguous_create`) may answer a create that was carried out.
-  const refused = kind === 'reauth' || (status !== undefined && status >= 400 && status < 500);
-  if (refused && code !== 'upstream_rate_limited') return null;
+  // By the status: the body may be unreadable. A 5xx may answer a create that was carried out, also when it
+  // says "already exists" (`ambiguous_create`).
+  if (kind === 'reauth' || (status !== undefined && status >= 400 && status < 500 && status !== 429)) return null;
   return {
     code: kind === 'transient' ? code : 'remote_write_unconfirmed',
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),

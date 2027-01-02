@@ -130,6 +130,17 @@ const done = (say: () => Response) => async (forward: Forward) => {
 };
 const not = (say: () => Response) => async () => say();
 const DUPLICATE = 'there is already a value at key';
+/** The server asks for two minutes: with a whole answer, one that breaks off, and one too long to read. */
+const WAIT = { 'retry-after': '120' };
+const limit = (body: string | ReadableStream) => new Response(body, { status: 429, headers: WAIT });
+const LIMITS = [
+  { said: '429', answer: () => error(429, 'RateLimitExceeded', undefined, WAIT) },
+  {
+    said: '429, cut off',
+    answer: () => limit(new ReadableStream({ pull: (controller) => controller.error(new Error('reset')) })),
+  },
+  { said: '429, too long', answer: () => limit('x'.repeat(65_537)) },
+];
 
 const CREATES = ['listen', 'imported batch'] as const;
 const REMOVALS = ['removal of a record', 'removal of a listen of a batch'] as const;
@@ -164,14 +175,15 @@ const NO_SIGN_IN = () => error(401, 'AuthenticationRequired');
 /** Refuses only the record: the repository head is public. */
 const NO_SCOPE = () => error(403, 'InsufficientScope');
 
-/** The tenth attempt: its write gets `answer`, and the requests after it `refusal`. */
+/** The tenth attempt, or the one after `attempts`: its write gets `answer`, and the requests after it `refusal`. */
 async function refuseReadBack(
   h: Harness,
   c: { work: Work; answer: (forward: Forward) => Promise<Response>; connection: ConnectionState },
   refusal: () => Response,
+  attempts = 9,
 ) {
   const id = await WORK[c.work](h);
-  h.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', id);
+  h.db.run('UPDATE operations SET attempts = ? WHERE id = ?', attempts, id);
   let wrote = false;
   let refused = false;
   const report = await runWith(
@@ -233,6 +245,61 @@ it.each(on(REFUSED))(
       await h.runUntilIdle(5);
       expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
       expect(writes(h)).toBe(sent + 1);
+    });
+  },
+);
+
+it.each(on(LIMITS))(
+  'a tenth attempt answered $said whose read-back has no sign-in is the last one, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const { id } = await refuseReadBack(h, { ...c, work: REMOVALS[1], answer: not(c.answer) }, NO_SIGN_IN);
+      expect(h.op(id)).toMatchObject({ state: c.connection === 'replaced' ? 'queued' : 'blocked', attempts: 10 });
+      const sent = writes(h);
+      if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
+      h.kit.clock.advance(3_600_000);
+      await h.runUntilIdle(5);
+      expect(h.op(id)).toMatchObject({ state: 'failed', attempts: 10 });
+      expect(writes(h)).toBe(sent);
+    });
+  },
+);
+
+it.each(
+  on([
+    ...LIMITS.map((c) => ({ ...c, work: REMOVALS[1] })),
+    { said: '503', work: REMOVALS[1], answer: () => error(503, 'InternalServerError', undefined, WAIT) },
+    ...CREATES.map((work) => ({
+      said: '503, already there',
+      work,
+      answer: () => error(503, 'InternalServerError', DUPLICATE, WAIT),
+    })),
+  ]).flatMap((c) => [
+    { ...c, lacks: 'sign-in', refusal: NO_SIGN_IN },
+    // A single record fails for want of a scope while the connection is there, as it always did.
+    ...(c.work === 'listen' && c.connection === 'live' ? [] : [{ ...c, lacks: 'scope', refusal: NO_SCOPE }]),
+  ]),
+)(
+  'a write ($work) answered $said waits as long as the server asks when its read-back lacks the $lacks, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const { id } = await refuseReadBack(h, { ...c, answer: not(c.answer) }, c.refusal, 0);
+      const lane = c.lacks === 'scope' && c.connection === 'live';
+      expect(h.op(id)).toMatchObject({
+        state: c.connection === 'replaced' ? 'queued' : 'blocked',
+        attempts: 1,
+        due_at: T0 + 120_000,
+        last_error:
+          c.connection === 'replaced' ? expect.any(String) : lane ? 'batch_scope_required' : 'reauth_required',
+      });
+      const sent = writes(h);
+      if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
+      h.kit.clock.advance(119_999);
+      await h.runUntilIdle(5);
+      expect(writes(h)).toBe(sent);
+      h.kit.clock.advance(1);
+      await h.runUntilIdle(5);
+      expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 2 });
     });
   },
 );
