@@ -855,7 +855,12 @@ export function definitelyRejected(result: XrpcResult): boolean {
   return typeof status === 'number' && status >= 400 && status < 500;
 }
 
-/** Records that the pinned original send was definitely rejected: a new fenced send may follow. */
+/** The write changed nothing: the PDS refused it, or it never left because its connection had ended. */
+export function wroteNothing(result: XrpcResult): boolean {
+  return definitelyRejected(result) || (!result.ok && result.failure.unsent === true);
+}
+
+/** Records that the pinned original send wrote nothing (`wroteNothing`): a new fenced send may follow. */
 export function rejectSend(db: Db, id: string): void {
   db.run(
     `UPDATE operations SET removal_send_state = 'rejected', removal_send_json = NULL

@@ -332,6 +332,41 @@ it('a tenth attempt interrupted and then blocked is reconciled after sign-in wit
   );
 });
 
+it('a refusal of credentials that the owner replaces before it is settled blocks nothing and costs no attempt', async () => {
+  await withHarness(async (h) => {
+    const first = await enqueueOne(h, 0);
+    h.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', first.id);
+    const writerFor = h.writers.writerFor.bind(h.writers);
+    let asked = 0;
+    h.writers.writerFor = async (did) => {
+      const writer = await writerFor(did);
+      if (writer === null) return null;
+      let refused = false;
+      return {
+        ...writer,
+        fetchHandler: async () => {
+          refused = true;
+          return Response.json({ error: 'ExpiredToken' }, { status: 400 });
+        },
+        // Not yet when the refusal is read, but by the time its outcome is stored.
+        replaced: () => refused && ++asked > 1,
+      };
+    };
+    const second = await enqueueOne(h, 1);
+    h.db.run('UPDATE operations SET due_at = due_at + 1 WHERE id = ?', second.id);
+
+    expect(await h.run()).toMatchObject({ attempted: 1, blocked: 0, nextDueMs: h.kit.clock.nowMs() });
+    expect(h.op(first.id)).toMatchObject({ state: 'queued', attempts: 9 });
+    expect(h.op(second.id)).toMatchObject({ state: 'queued', attempts: 0 });
+
+    h.writers.writerFor = writerFor;
+    h.kit.clock.advance(1);
+    await h.runUntilIdle(5);
+    expect(h.op(first.id)).toMatchObject({ state: 'succeeded', attempts: 10 });
+    expect(h.op(second.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+  });
+});
+
 it('the outbox extension timer runs due work and reschedules itself at the next retry', async () => {
   await withHarness(
     async (h) => {

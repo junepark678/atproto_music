@@ -72,6 +72,7 @@ import {
   supersedeUncertain,
   type TargetRead,
   uncertainSend,
+  wroteNothing,
 } from './removal-fence';
 import type { ExecContext, Executor } from './runner';
 import { hasIdentity, validRkey } from './scrobble-ops';
@@ -438,8 +439,8 @@ async function deleteWithSwap(op: OperationRow, ctx: ExecContext, predecessors: 
     if (!gate.ok) return countedIfSent(sendDenied(ctx, op.id, gate), sent);
     sent = true;
     const result = await ctx.xrpc.procedure(request.method, request.body, 'delete');
-    // Only a received refusal of this very send proves it changed nothing.
-    if (gate.original && definitelyRejected(result)) rejectSend(ctx.m.db, op.id);
+    // Only a refusal of this very send, or proof that it never left, shows that it changed nothing.
+    if (gate.original && wroteNothing(result)) rejectSend(ctx.m.db, op.id);
     if (result.ok) {
       if (answersRemoval(result.body, { uri })) {
         const commit = reportedCommitRev(result.body, head.rev);

@@ -45,6 +45,7 @@ import { createLbToken } from '../../../src/credentials/lb-tokens';
 import { createBox, oauthStateAad } from '../../../src/crypto/box';
 import { hashTokenHex } from '../../../src/crypto/tokens';
 import type { Db } from '../../../src/do/db';
+import { applyRecordProof } from '../../../src/do/write/apply-record';
 import { saveLink } from '../../../src/forward/links';
 import { authFeature } from '../../../src/http/auth';
 import { credentialsFeature } from '../../../src/http/credentials';
@@ -58,6 +59,7 @@ import { TransportError } from '../../../src/node/pinned-transport';
 import { pullWriterAvailability } from '../../../src/node/pull-writer-availability';
 import type { Secrets } from '../../../src/node/secrets';
 import type { SqliteDb } from '../../../src/node/sqlite-db';
+import { enqueueBatchListenDelete } from '../../../src/outbox/batch-delete-ops';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
 import { PdsXrpc, sessionWriter } from '../../../src/outbox/pds-writer';
 import { outboxExtension, runOutbox } from '../../../src/outbox/runner';
@@ -65,6 +67,7 @@ import { enqueueScrobbleCreates } from '../../../src/outbox/scrobble-ops';
 import { stagePullPage } from '../../../src/sync/pull-staging';
 import { writePullSlice } from '../../../src/sync/pull-writer';
 import { checkResponse } from '../../acceptance/support/openapi';
+import { proofAt } from '../../write/support';
 import {
   closeApps,
   startApp,
@@ -449,6 +452,116 @@ function heldBody(value: string): { body: ReadableStream<Uint8Array>; reached: P
     },
   });
   return { body, reached: started, release };
+}
+
+/** Alice signed in, with an open namespace and two records to remove: a single one and a batch of two listens. */
+async function outboxWorld() {
+  const w = await world({
+    outbox: true,
+    env: {
+      LEXICON_PREFIX: OUTBOX_TEST_PREFIX,
+      NAMESPACE_OWNERSHIP_REF: 'test-only: fake authority proof',
+      NAMESPACE_PUBLICATION_REF: OUTBOX_TEST_PUBLICATION_REF,
+      NAMESPACE_BATCH_PUBLICATION_REF: `sha256:${'e'.repeat(64)}`,
+    },
+  });
+  const alice = await w.addUser(ALICE, 'alice');
+  let cookie = await w.signIn(alice);
+  return Object.assign(w, {
+    alice,
+    async signInAgain() {
+      cookie = await w.signIn(alice);
+    },
+    async disconnect() {
+      const response = await w.app.fetch('/api/v1/account/connection', {
+        method: 'DELETE',
+        headers: {
+          cookie: `${SESSION_COOKIE}=${cookie}`,
+          origin: TEST_PUBLIC_ORIGIN,
+          'x-csrf-token': await w.csrf(cookie),
+        },
+      });
+      expect(response.status).toBe(204);
+      await w.app.composed.app.auth.oauth.drainPendingRevocations();
+    },
+    /** The next answer to `nsid` arrives only after `release`; `answer` replaces what the PDS says. */
+    holdAnswer(nsid: string, answer: (req: Request) => Promise<Response> = w.state.forward) {
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      w.state.intercept = (req) => {
+        if (new URL(req.url).pathname !== `/xrpc/${nsid}`) return null;
+        return answer(req).then(async (response) => {
+          // The first answer may only name the nonce to use.
+          if (response.headers.get('www-authenticate')?.includes('use_dpop_nonce')) return response;
+          w.state.intercept = null;
+          reached.resolve();
+          await release.promise;
+          return response;
+        });
+      };
+      return { reached: reached.promise, release: release.resolve };
+    },
+    /** Answers of the PDS to `nsid`, without the ones that only name a nonce. */
+    answers: (nsid: string) =>
+      w.calls.entries.filter((entry) => entry.path === `/xrpc/${nsid}` && entry.status !== 401).length,
+    operation(id: string) {
+      const row = w.db.one<{
+        state: string;
+        attempts: number;
+        last_error: string | null;
+        removal_send_state: string | null;
+        removal_reached: string | null;
+      }>('SELECT state, attempts, last_error, removal_send_state, removal_reached FROM operations WHERE id = ?', id);
+      if (row === null) throw new Error(`no operation ${id}`);
+      return row;
+    },
+    async scrobble(track: string) {
+      const created = await enqueueScrobbleCreates(w.app.composed.core.deps, {
+        did: ALICE,
+        origin: 'web',
+        inputs: [{ artist: 'A', track, listenedAt: '2026-01-15T11:00:00Z' }],
+      });
+      if (!created.ok) throw new Error('enqueue failed');
+      return created.operations[0]!;
+    },
+  });
+}
+
+const HELD_RKEY = '3lb2heldansw2';
+const HELD_LISTEN = { artist: 'A', track: 'T', listenedAt: '2026-01-14T10:00:00Z', createdAt: '2026-01-15T12:00:00Z' };
+/** What a removal meets on the PDS: a whole record, or a batch that keeps one of its two listens. */
+const REMOVALS = [
+  {
+    kind: 'record',
+    collection: `${OUTBOX_TEST_PREFIX}.scrobble`,
+    record: { $type: `${OUTBOX_TEST_PREFIX}.scrobble`, ...HELD_LISTEN },
+    write: 'com.atproto.repo.deleteRecord',
+  },
+  {
+    kind: 'listen of a batch',
+    collection: `${OUTBOX_TEST_PREFIX}.scrobbleBatch`,
+    record: {
+      $type: `${OUTBOX_TEST_PREFIX}.scrobbleBatch`,
+      createdAt: '2026-01-15T12:00:00Z',
+      listens: [
+        { id: '3lb2batchidab', ...HELD_LISTEN },
+        { id: '3lb2batchidac', ...HELD_LISTEN, listenedAt: '2026-01-14T11:00:00Z' },
+      ],
+    },
+    write: 'com.atproto.repo.putRecord',
+  },
+] as const;
+
+/** The record is on the PDS and in the index, and its owner asked to remove it. */
+async function admitRemoval(w: Awaited<ReturnType<typeof outboxWorld>>, c: (typeof REMOVALS)[number]) {
+  const deps = w.app.composed.core.deps;
+  await w.alice.repo.put(c.collection, HELD_RKEY, c.record);
+  const uri = `at://${ALICE}/${c.collection}/${HELD_RKEY}`;
+  if (c.kind === 'record') return enqueueScrobbleDelete(deps, { did: ALICE, uri, origin: 'web' }).id;
+  const proof = await proofAt(w.alice.repo, c.collection, HELD_RKEY);
+  const at = { receiptNs: BigInt(T0) * 1_000_000n, nowNs: BigInt(T0) * 1_000_000n, prefix: OUTBOX_TEST_PREFIX };
+  expect(w.db.tx(() => applyRecordProof(w.db, proof, at)).outcome).toBe('applied');
+  return enqueueBatchListenDelete(deps, { did: ALICE, uri, listenIds: ['3lb2batchidab'], origin: 'web' }).id;
 }
 
 // ---------------------------------------------------------------------------
@@ -2810,7 +2923,7 @@ describe('the auth routes', () => {
     );
     const tokenCalls = w.as.count('/oauth/token');
     release();
-    await expect(write).rejects.toThrow();
+    expect((await write).status).toBe(401);
     await oauth.drainPendingRevocations();
     expect(w.as.count('/oauth/token')).toBe(tokenCalls);
     expect(
@@ -2983,6 +3096,139 @@ describe('the auth routes', () => {
     expect(operation()).toMatchObject({ state: 'succeeded', attempts: c.lost ? 2 : 1 });
     expect(await alice.repo.list(create.collection)).toHaveLength(c.lost ? 1 : 0);
     expect(w.accountStatus(ALICE)).toBe('active');
+  });
+
+  it.each(REMOVALS.flatMap((c) => [true, false].map((first) => ({ ...c, first, when: first ? 'after' : 'before' }))))(
+    'disconnect_effect: a $kind reported gone $when the next sign-in is never removed from a later record',
+    async (c) => {
+      const w = await outboxWorld();
+      const id = await admitRemoval(w, c);
+      await w.alice.repo.delete(c.collection, HELD_RKEY);
+      const held = w.holdAnswer('com.atproto.repo.getRecord');
+      const dispatch = w.runOutbox();
+      await held.reached;
+      await w.disconnect();
+      if (c.first) await w.signInAgain();
+      held.release();
+      await dispatch;
+      expect(w.operation(id)).toMatchObject({ removal_reached: 'absent' });
+
+      await w.alice.repo.put(c.collection, HELD_RKEY, c.record);
+      if (!c.first) await w.signInAgain();
+      w.advance(10 * 60 * 1000);
+      await w.runOutbox();
+      expect(w.operation(id)).toMatchObject({ state: 'succeeded' });
+      expect((await w.alice.repo.getRecord(c.collection, HELD_RKEY))?.value).toEqual(c.record);
+      expect(w.answers(c.write)).toBe(0);
+    },
+  );
+
+  it.each(REMOVALS.flatMap((c) => [true, false].map((first) => ({ ...c, first, when: first ? 'after' : 'before' }))))(
+    'disconnect_effect: removing a $kind goes on when its read is answered $when the next sign-in',
+    async (c) => {
+      const w = await outboxWorld();
+      const id = await admitRemoval(w, c);
+      const held = w.holdAnswer('com.atproto.repo.getRecord');
+      const dispatch = w.runOutbox();
+      await held.reached;
+      await w.disconnect();
+      if (c.first) await w.signInAgain();
+      // Another write moves the repository on, so a removal counted as sent could not be sent again.
+      await w.alice.repo.put(`${OUTBOX_TEST_PREFIX}.scrobble`, '3lb2otherrec2', REMOVALS[0].record);
+      held.release();
+      await dispatch;
+      expect(w.answers(c.write)).toBe(0);
+      expect(w.operation(id).removal_send_state).not.toBe('pending');
+
+      if (!c.first) await w.signInAgain();
+      await w.runOutbox();
+      expect(w.operation(id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+      expect(w.answers(c.write)).toBe(1);
+    },
+  );
+
+  it.each(REMOVALS.flatMap((c) => [true, false].map((first) => ({ ...c, first, when: first ? 'after' : 'before' }))))(
+    'disconnect_effect: removing a $kind goes on when its write is refused $when the next sign-in',
+    async (c) => {
+      const w = await outboxWorld();
+      const id = await admitRemoval(w, c);
+      const held = w.holdAnswer(c.write, async (req) => {
+        // Another write overtakes the removal, which the PDS then refuses with InvalidSwap.
+        await w.alice.repo.put(`${OUTBOX_TEST_PREFIX}.scrobble`, '3lb2otherrec2', REMOVALS[0].record);
+        return w.state.forward(req);
+      });
+      const dispatch = w.runOutbox();
+      await held.reached;
+      await w.disconnect();
+      if (c.first) await w.signInAgain();
+      held.release();
+      await dispatch;
+      expect(w.operation(id).removal_send_state).toBe('rejected');
+
+      if (!c.first) await w.signInAgain();
+      w.advance(10_000);
+      await w.runOutbox();
+      expect(w.operation(id)).toMatchObject({ state: 'succeeded' });
+      expect(w.answers(c.write)).toBe(2);
+    },
+  );
+
+  it.each([
+    { refusal: 'an expired token', status: 400, error: 'ExpiredToken' },
+    { refusal: 'a missing sign-in', status: 401, error: 'AuthenticationRequired' },
+    { refusal: 'a missing scope', status: 403, error: 'InsufficientScope' },
+  ])('disconnect_effect: $refusal of the old grant, read after the next sign-in, blocks nothing', async (c) => {
+    const w = await outboxWorld();
+    const first = await w.scrobble('First');
+    // Its tenth attempt: if the refusal counted, the operation would fail for good.
+    w.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', first.id);
+    const body = heldBody(JSON.stringify({ error: c.error }));
+    w.state.intercept = (req) => {
+      if (new URL(req.url).pathname !== '/xrpc/com.atproto.repo.createRecord') return null;
+      return w.state.forward(new Request(req.url, { headers: req.headers })).then((response) => {
+        if (response.headers.get('www-authenticate')?.includes('use_dpop_nonce')) return response;
+        w.state.intercept = null;
+        return new Response(body.body, { status: c.status, headers: { 'content-type': 'application/json' } });
+      });
+    };
+    const dispatch = w.runOutbox();
+    await body.reached;
+    await w.disconnect();
+    await w.signInAgain();
+    const second = await w.scrobble('Second');
+    body.release();
+    await dispatch;
+    expect(w.operation(first.id)).toMatchObject({ state: 'queued', attempts: 9 });
+    expect(w.operation(second.id)).toMatchObject({ state: 'queued', attempts: 0 });
+    expect(w.accountStatus(ALICE)).toBe('active');
+
+    await w.runOutbox();
+    expect(w.operation(first.id)).toMatchObject({ state: 'succeeded', attempts: 10 });
+    expect(w.operation(second.id)).toMatchObject({ state: 'succeeded', attempts: 1 });
+  });
+
+  it('disconnect_effect: a rate limit answered after the next sign-in still delays the write', async () => {
+    const w = await outboxWorld();
+    const { id } = await w.scrobble('Limited');
+    const held = w.holdAnswer('com.atproto.repo.createRecord', async (req) => {
+      const response = await w.state.forward(new Request(req.url, { headers: req.headers }));
+      if (response.headers.get('www-authenticate')?.includes('use_dpop_nonce')) return response;
+      return Response.json({ error: 'RateLimitExceeded' }, { status: 429, headers: { 'retry-after': '120' } });
+    });
+    const dispatch = w.runOutbox();
+    await held.reached;
+    await w.disconnect();
+    await w.signInAgain();
+    held.release();
+    await dispatch;
+    const before = w.answers('com.atproto.repo.createRecord');
+    w.advance(119_000);
+    await w.runOutbox();
+    expect(w.answers('com.atproto.repo.createRecord')).toBe(before);
+    expect(w.operation(id)).toMatchObject({ state: 'queued', attempts: 1, last_error: 'upstream_rate_limited' });
+    w.advance(1_000);
+    await w.runOutbox();
+    expect(w.operation(id)).toMatchObject({ state: 'succeeded', attempts: 2 });
   });
 
   it('disconnect_effect: an old held refresh cannot disturb a new grant publishing a scrobble', async () => {

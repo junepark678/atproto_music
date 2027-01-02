@@ -478,19 +478,13 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
       },
       getTokenSet: (refresh = 'auto') => call(() => getTokenSet(refresh)),
       getTokenInfo: (refresh) => call(() => session.getTokenInfo(refresh)),
-      // A request that has left can no longer be taken back. Its answer stays valid after a disconnect, or a
-      // record that was written would count as never sent. Only a refusal, which wrote nothing, is dropped.
+      // A request that has left can no longer be taken back, so whatever the PDS answers stays true after a
+      // disconnect: a record was written, is gone or was refused, or the account must wait. Only the writer
+      // knows what a refusal of the old credentials means for a newer connection.
       fetchHandler: (pathname, init) =>
-        withConnection(
-          session.did,
-          async () => {
-            const response = await session.fetchHandler(pathname, init);
-            if (response.status >= 400 && response.status < 500) assertLive(connection);
-            return response;
-          },
-          connection,
-        ).catch((error: unknown) => {
-          // The library wraps a network failure, after which nobody knows whether the PDS has written.
+        withConnection(session.did, () => session.fetchHandler(pathname, init), connection).catch((error: unknown) => {
+          // The library wraps a network failure, after which nobody knows whether the PDS has written. Any other
+          // failure comes before the request leaves or after the PDS refused it: nothing was written.
           if (connection.ended && findCause(error, (e) => e instanceof TransportError) === undefined) {
             throw new EndedOAuthFlowError();
           }
