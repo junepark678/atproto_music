@@ -243,7 +243,7 @@ Class `mb_tracks`, `mb_pacing` and `mb_seed_state` as non-derived. They are part
 
 **ADR 0005 §5.7:** “`DELETE /api/v1/account/connection` → 204” and “Records already on the PDS and the public index are not touched.”
 
-**Evidence that closes the case:** `worker/test/node/http/auth.test.ts` verifies the DELETE route removes the local sessions and credentials, journals revocations, cancels unsent operations, clears the cookie, and leaves PDS records untouched. The settings-operation test verifies the separate indexing action. The settings page only offers the indexing action so far; the page for both actions, each explained, is still to be built under #106 and #115.
+**Evidence that closes the case:** `worker/test/node/http/auth.test.ts` verifies the DELETE route removes the local sessions and credentials, journals revocations, cancels unsent operations, clears the cookie, and leaves PDS records untouched. The settings-operation test verifies the separate indexing action. The settings page offers both actions and explains each: `web/tests/settings.spec.ts › disconnect_text` and `web/tests/mvp.spec.ts › browser_journey`.
 
 ### Issue #107 `tag_version`
 
