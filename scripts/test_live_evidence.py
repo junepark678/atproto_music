@@ -430,6 +430,74 @@ class LiveEvidenceTests(unittest.TestCase):
         for name in ("oauth", "ssrfProbe", "socketSoak"):
             self.assertEqual(verdict.gates[name], "blocked", name)
 
+    def test_node_blocked_gate_names_the_missing_oauth_and_relay_evidence(self):
+        """blocked_gate: a valid Node inventory reports the exact missing live prerequisites"""
+        def blocked(name, missing):
+            return {
+                "schemaVersion": 3, "runtime": "node", "gate": name, "result": "blocked",
+                "fixtureOnly": False, "recordedAt": "2026-11-06T00:00:00Z",
+                "testCommand": f"npx tsx scripts/live/node_{name}_check.ts",
+                "commit": COMMIT, "bundleSha256": BUNDLE, "origin": ORIGIN,
+                "lexiconPrefix": PREFIX, "missing": missing,
+            }
+
+        inventory = self.node_inventory(gates={name: blocked(name, [f"{name} live evidence not run"])
+                                                for name in REQUIRED_GATES})
+        inventory["gates"]["oauth"] = blocked("oauth", ["live OAuth evidence for both PDS identities"])
+        result = run_cli(inventory, "--node", "--commit", COMMIT, "--bundle-sha256", BUNDLE)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("gates.oauth: blocked — live OAuth evidence for both PDS identities", result.stdout)
+        self.assertNotIn("gates.oauth.missing", result.stdout)
+        self.assertNotIn("independent --commit", result.stdout)
+
+        inventory["prerequisites"]["jetstreamCoverageVerified"] = False
+        inventory["gates"]["ingest"] = blocked("ingest", ["verified Jetstream coverage evidence"])
+        result = run_cli(inventory, "--node", "--commit", COMMIT, "--bundle-sha256", BUNDLE)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("prerequisites.jetstreamCoverageVerified", result.stdout)
+        self.assertIn("gates.ingest: blocked — verified Jetstream coverage evidence", result.stdout)
+        self.assertNotIn("prerequisites.identities", result.stdout)
+
+    def test_checked_in_node_inventory_is_schema_v3_and_every_gate_is_blocked(self):
+        """live_inventory: the checked-in inventory binds every required gate to a Node release"""
+        inventory = json.loads((ROOT / "docs/verification/live-evidence.json").read_text())
+        self.assertEqual((inventory["schemaVersion"], inventory["runtime"], inventory["fixtureOnly"]),
+                         (3, "node", False))
+        self.assertRegex(inventory["release"]["commit"], r"^[0-9a-f]{40}$")
+        self.assertRegex(inventory["release"]["bundleSha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(set(inventory["gates"]), set(REQUIRED_GATES))
+        for name, gate in inventory["gates"].items():
+            self.assertEqual((gate["gate"], gate["result"]), (name, "blocked"))
+            self.assertEqual((gate["commit"], gate["bundleSha256"]),
+                             (inventory["release"]["commit"], inventory["release"]["bundleSha256"]))
+            self.assertTrue(gate["missing"], name)
+        result = run_cli(inventory, "--node", "--commit", inventory["release"]["commit"],
+                         "--bundle-sha256", inventory["release"]["bundleSha256"])
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertTrue(result.stdout.startswith("BLOCKED:"))
+
+    def test_privacy_consistency_document_matches_public_api_and_ui_limits(self):
+        """privacy_consistency: document the public API boundary without an erasure claim"""
+        controls = (ROOT / "docs/account-controls.md").read_text()
+        settings = (ROOT / "web/src/routes/settings.tsx").read_text()
+        for public_item in ("listens", "follows", "loves", "signed indexing preferences", "public export for each account"):
+            self.assertIn(public_item, controls.lower())
+        self.assertIn("account disappears from public pages", controls)
+        self.assertIn("Turn indexing back on", controls)
+        self.assertIn("leaves your public records and this server's index as they are", controls)
+        self.assertIn("Neither action deletes records from your repository", controls)
+        self.assertIn("copies held by other servers", controls)
+        self.assertIn("existing backups", controls)
+        for private_item in ("browser sessions", "OAuth tokens", "app passwords", "linked-service credentials", "queued work"):
+            self.assertIn(private_item.lower(), controls.lower())
+        self.assertIn("deletes your sessions, tokens, app passwords", controls)
+        self.assertIn("cancelled changes, and import jobs with the listens they have collected, stay stored here", controls)
+        self.assertIn("deletes its stored OAuth grant immediately", controls)
+        self.assertIn("may not confirm revocation", controls)
+        self.assertNotRegex(controls + settings, r"(?i)(erase|delete)[^\n]{0,80}(your|user's) (pds|repository|public) records")
+        self.assertIn("available without a session", controls.lower())
+        self.assertIn("private", controls.lower())
+
     def test_node_oauth_grant_requires_all_twelve_actions_and_observed_exchange_crud_writes_and_revocation(self):
         grants = " ".join(f"repo:{PREFIX}.{name}" for name in ("scrobble", "follow", "settings", "love"))
         four_collection_grant = f"atproto {grants}"

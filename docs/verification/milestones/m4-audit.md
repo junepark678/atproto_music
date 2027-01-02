@@ -1,5 +1,7 @@
 # M4 milestone audit evidence record
 
+> **Historical record, as of 2026-10-29.** The issues on GitHub and [MILESTONE_STATUS.md](../../MILESTONE_STATUS.md) have the current state.
+
 ## Disposition and scope
 
 **M4 is substantially implemented and fixture-tested under the accepted Node/Jetstream architecture, but is not complete. Keep every issue in this record open.** Deterministic acceptance gaps, published-contract reconciliation, and genuine live federation evidence remain. Supplying credentials alone will not repair the stale live harness.

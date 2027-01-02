@@ -1,5 +1,7 @@
 # M2 audit evidence record — OAuth, identity, sessions, and interoperability
 
+> **Historical record, as of 2026-10-29.** The issues on GitHub and [MILESTONE_STATUS.md](../../MILESTONE_STATUS.md) have the current state.
+
 ## Disposition, scope, and provenance
 
 **M2 is substantially implemented, but is not ready for acceptance or closure. All 17 issues recorded here remain OPEN: #6–10 and #50–61.** This record neither closes issues nor amends their published acceptance contracts. Remaining work includes autonomous deterministic implementation/evidence work and contract reconciliation, not merely operator credentials.

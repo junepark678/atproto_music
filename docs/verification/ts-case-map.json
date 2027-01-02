@@ -1445,15 +1445,20 @@
     },
     {
       "case": "M6.4.3/live_inventory",
-      "target": "scripts/test_live_evidence.py › evidence missing version id or bundle hash is rejected"
+      "target": "scripts/test_live_evidence.py › live_inventory: the checked-in inventory binds every required gate to a Node release"
     },
     {
       "case": "M6.4.3/blocked_gate",
-      "target": "scripts/test_live_evidence.py › blocked result is distinguished from pass and fail"
+      "target": "scripts/test_live_evidence.py › blocked_gate: a valid Node inventory reports the exact missing live prerequisites"
     },
     {
       "case": "M6.4.3/privacy_consistency",
-      "target": "web/test/routes/settings.test.tsx › disconnect confirmation explains the public opt-out and sends the confirmed choice"
+      "target": "scripts/test_live_evidence.py › privacy_consistency: document the public API boundary without an erasure claim",
+      "also": [
+        "worker/test/read/export.test.ts › export contains only indexed public records, attachment header, 404 for inactive",
+        "worker/test/write/suppression.test.ts › disabled settings deletes local data and keeps only suppression marker; other owners' follows to DID hidden",
+        "worker/test/node/http/auth.test.ts › DELETE /api/v1/account/connection without CSRF is 403; with it the fake AS records a revocation, every web session, credential and link of the DID is gone and journaled, its queued operations are cancelled, the account is signed_out and the cookie is cleared"
+      ]
     },
     {
       "case": "M7.1.1/web_build",

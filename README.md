@@ -14,11 +14,12 @@ accepted production host is Cloudflare Workers.
 
 **Status:** the Node host, server-session browser, Node browser journeys, and
 Node acceptance tooling are implemented. The Workers runtime and test shims are
-retired. Deterministic acceptance and local benchmarks do not establish live
-OAuth interoperability, two-operator PDS coverage, production SSRF behavior, or
-the required soak; those gates and operator evidence remain open. No deployment
-or milestone closure is claimed. Rust crates remain a frozen regression and
-golden-vector oracle.
+retired. The release runs at https://music.214510.xyz. Its deterministic
+acceptance passes. The live tests with accounts on two independently operated
+PDSs were not run, by owner decision on 2027-01-02, so live OAuth
+interoperability, two-operator PDS coverage, production SSRF behavior and the
+soak are not established ([release evidence](docs/verification/backend-live.md)).
+Rust crates remain a frozen regression and golden-vector oracle.
 
 ## Deterministic checks
 
@@ -58,8 +59,8 @@ Read [local Node installation](docs/deploy/local-node.md),
 Build foundations use `npm run build:web` and
 `npx tsx scripts/build-server.ts --check`. The retired Workers deployment
 procedure and Rust release workflow are not Node release procedures.
-No live acceptance run is recorded. Publication remains fail-closed until
-reviewable namespace authority evidence is supplied.
+No live acceptance run is recorded. The Lexicon schemas are published, with
+[evidence of the namespace's ownership](docs/verification/lexicon-publication/README.md).
 
 ## Layout
 
@@ -80,11 +81,10 @@ reviewable namespace authority evidence is supplied.
   [case map](docs/verification/ts-case-map.json)
 - [Current and historical storage](docs/storage.md), [Rust schema](docs/storage-rust.md)
 - [Node wave plan](docs/planning/node-waves.json), [draft amendments](docs/planning/AMENDMENTS-node.md)
-- [Historical validation receipt](docs/VALIDATION.md), [historical milestone counts](docs/MILESTONE_STATUS.md)
-- [Live evidence inventory](docs/verification/live-evidence.json): empty/historical;
-  it is not accepted Node release evidence
+- [Milestone status](docs/MILESTONE_STATUS.md), [historical validation receipt](docs/VALIDATION.md)
+- [Release evidence](docs/verification/backend-live.md) and the
+  [live evidence inventory](docs/verification/live-evidence.json), whose gates are all blocked
 
-GitHub issue contracts still need explicit reconciliation with ADR 0005.
 Fixture passes, mapping existence and blocked/no-environment scripts never
 substitute for actual OAuth, lifecycle, federation, social/statistics or restore
 observations bound to the deployed Node commit and bundle.

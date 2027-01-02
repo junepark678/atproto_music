@@ -1,5 +1,7 @@
 # M3 issue-by-issue evidence record
 
+> **Historical record, as of 2026-10-29.** The issues on GitHub and [MILESTONE_STATUS.md](../../MILESTONE_STATUS.md) have the current state.
+
 **Scope:** M3 milestone/coordination issues #11–#15 and M3 leaf issues #62–#73 only. **M7 is explicitly excluded.** This is a read-only audit record: issue status is preserved as open; no production/test code or GitHub state was changed. The current working tree was already dirty and must not be described as clean.
 
 ## Evidence basis and limits

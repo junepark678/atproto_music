@@ -856,19 +856,15 @@ Amendment ids: A1–A20 are ADR 0004 §9.2, N1–N4 are §9.4, and D is the §9.
 | `packaged_recovery` | `worker/test/acceptance/restart.test.ts › eviction preserves byte-identical tables, pre-restart cursor continues, alarm resumes` |
 | `unrun_gate` | `scripts/test_validate_case_map.py › --check-tests reports a missing test file or name` (required wave amendment, W0-02); also `python3 scripts/validate_case_map.py --check-tests › every mapped test file and name exists; 258 cases covered` |
 
-### M6.4.3 Record live backend MVP gate and operational limits
+### M6.4.3 Record Node release evidence and operational limits
 
-**Amendment ids:** A6, A19
+ADR 0005 supersedes the Workers release model. The Node inventory uses schema v3 and binds evidence to a full source commit and bundle SHA-256. Missing OAuth and relay coverage remain named blocked prerequisites; the verifier does not infer deployed evidence. Public export and the two account actions are described in [account controls](../account-controls.md).
 
-**Demonstrated gap:** (A6) Full relay `subscribeRepos` verification is about 2k events/s, too much for one DO (ADR 0004 §2); Jetstream carries unsigned events, so every event is a hint and authority comes from a signed proof. (A19) A Worker has no executable artifact; a release is a Worker version id and the bundle SHA-256.
-
-**Amendment text:** Live evidence is keyed by Worker version id and bundle hash; Jetstream coverage replaces relay coverage as a prerequisite.
-
-| Case | Disposition |
+| Case | Current Node test |
 | --- | --- |
-| `live_inventory` | `scripts/test_live_evidence.py › evidence missing version id or bundle hash is rejected` |
-| `blocked_gate` | `scripts/test_live_evidence.py › blocked result is distinguished from pass and fail` |
-| `privacy_consistency` | `web/test/routes/settings.test.tsx › disconnect confirmation states that public PDS records and the opt-out record remain and claims no erasure` (required wave amendment, W3-06); also `web/test/routes/settings.test.tsx › disconnect requires confirmation and enqueues settings op` |
+| `live_inventory` | `scripts/test_live_evidence.py › live_inventory: the checked-in inventory binds every required gate to a Node release` |
+| `blocked_gate` | `scripts/test_live_evidence.py › blocked_gate: a valid Node inventory reports the exact missing live prerequisites` |
+| `privacy_consistency` | `scripts/test_live_evidence.py › privacy_consistency: document the public API boundary without an erasure claim` |
 
 ### M7.1.1 Scaffold Preact/TypeScript/Vite only after backend gate
 

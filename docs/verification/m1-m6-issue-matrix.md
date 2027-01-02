@@ -1,5 +1,7 @@
 # M1–M6 cross-milestone issue matrix
 
+> **Historical record, as of 2026-10-29.** The issues on GitHub and [MILESTONE_STATUS.md](../MILESTONE_STATUS.md) have the current state.
+
 **As of 2026-10-29: 104 issues, all OPEN in GitHub; no milestone is closure-ready. Production deployment/release is NO-GO. Never deploy with the write gate enabled while production schema publication is missing.** This is an evidence index and handoff, not an acceptance decision, contract amendment, or authorization to install or activate anything.
 
 ## Scope, sources, and evidence rules

@@ -1,7 +1,9 @@
 # Live external-PDS OAuth verification
 
-M2.4.3 remains **blocked**. No live account consent, public callback, external
-record write, refresh, or revocation was executed in this environment. The
+**Not run, by owner decision on 2027-01-02** ([what was proven
+instead](backend-live.md)). No live account consent, public callback, external
+record write, refresh, or revocation was recorded. The helper below still
+reports "blocked" without accounts, and the instructions stay for a later run. The
 controlled HTTP tests in [the fixture guide](../../tests/fixtures/oauth/README.md)
 exercise actual signatures and protocol checks; they do not close this gate.
 
