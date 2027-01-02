@@ -695,7 +695,7 @@ async function removeIds(op: OperationRow, ctx: ExecContext): Promise<Outcome> {
     const gate = pinSend(ctx.m.db, op, request, ctx.m.clock.nowMs());
     if (!gate.ok) return countedIfSent(sendDenied(ctx, op.id, gate), sent);
     sent = true;
-    const result = await ctx.xrpc.procedure(request.method, request.body, record === undefined ? 'delete' : 'put');
+    const result = await ctx.write([op], request.method, request.body, record === undefined ? 'delete' : 'put');
     // Only a refusal of this very send, or proof that it never left, shows
     // that it changed nothing (a re-send says nothing about the first one).
     if (gate.original && wroteNothing(result)) rejectSend(ctx.m.db, op.id);
@@ -723,10 +723,7 @@ async function removeIds(op: OperationRow, ctx: ExecContext): Promise<Outcome> {
       // lane); otherwise the read-back failure does.
       if (!result.ok && (result.failure.kind === 'reauth' || isBatchScopeDenial(result.failure)))
         return batchFailure(result.failure);
-      if (result.ok)
-        return afterSend(ctx.m.db, op.id, after.outcome, { kind: 'transient', code: 'remote_delete_unconfirmed' });
-      const unread = result.failure.kind === 'transient' ? batchFailure(result.failure) : undefined;
-      return afterSend(ctx.m.db, op.id, after.outcome, unread);
+      return afterSend(ctx.m.db, op.id, after.outcome);
     }
     if (after.kind === 'settled') return { kind: 'succeeded', uri, hints };
     // The targets are still there and nothing proves this write happened:

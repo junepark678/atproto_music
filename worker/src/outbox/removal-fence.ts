@@ -560,12 +560,9 @@ async function bracket<T>(
  * now known to be reached only holds read-only: its `waiting` keeps the
  * attempt counted (`counted`) and is never failed for attempts. Otherwise
  * `waiting` would uncount the attempt of a send, so it is a transient failure
- * (counted, retried) instead. `unread`: the conclusion when only a sign-in was
- * missing for the read-back of a write that may have been carried out or was
- * rate limited: it counts, and its own retry delay applies.
+ * (counted, retried) instead.
  */
-export function afterSend(db: Db, id: string, outcome: Outcome, unread?: Outcome): Outcome {
-  if (outcome.kind === 'reauth' && unread !== undefined && !removalReached(db, id)) return unread;
+export function afterSend(db: Db, id: string, outcome: Outcome): Outcome {
   if (outcome.kind !== 'waiting') return outcome;
   if (removalReached(db, id) || isUnknownHold(outcome)) return { ...outcome, counted: true };
   return { kind: 'transient', code: outcome.code ?? 'remote_state_unavailable' };
