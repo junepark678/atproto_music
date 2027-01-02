@@ -10471,7 +10471,7 @@
     },
     "headers": {
       "SessionDid": {
-        "description": "The DID whose session cookie authenticated this request. The browser discards an answer that names another account than the one that asked. Every answer that carries it is Cache-Control: no-store. Absent from a 401, from every answer that reads no session cookie (public routes and protocol credentials), and from a refusal made before the request reaches its route, such as a 413 or a 503 service_busy.",
+        "description": "The DID whose session cookie authenticated this request. The browser discards an answer that names another account than the one that asked. Every answer that carries it is Cache-Control: no-store. Absent from a 401, from every answer that reads no session cookie (public routes and protocol credentials), and from a refusal by the HTTP layer in front of the routes, such as a 413 payload_too_large or a 503 service_busy. The 429 of the per-account write limit carries it.",
         "schema": {
           "$ref": "#/components/schemas/Did"
         }

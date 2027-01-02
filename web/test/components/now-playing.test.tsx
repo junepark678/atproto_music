@@ -212,6 +212,45 @@ it('reads the listening feed again after a read that was out when the user retur
   root.remove();
 });
 
+it.each([
+  ['the card', 'while the tab is hidden', true],
+  ['the card', 'in sight', false],
+  ['the listening feed', 'while the tab is hidden', true],
+  ['the listening feed', 'in sight', false],
+])('%s does not show a track that ended before its answer arrived %s', async (screen, _where, hidden) => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-01-15T12:00:30Z'));
+  const ending = { ...item, shared: true, expiresAt: '2026-01-15T12:00:35Z' };
+  const serverTime = '2026-01-15T12:00:30Z';
+  const slow = deferred<unknown>();
+  const read = vi.fn().mockReturnValueOnce(slow.promise).mockRejectedValue(new Error('503'));
+  const api = { nowPlaying: read, nowPlayingFeed: read } as unknown as ApiClient;
+  const root = document.createElement('div');
+  document.body.append(root);
+  const card = screen === 'the card';
+  render(card ? <NowPlayingCard api={api} did={did} owner={false} /> : <ListeningNow api={api} viewer={did} />, root);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  if (hidden) {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
+  await act(async () => void (await vi.advanceTimersByTimeAsync(8_000)));
+  slow.resolve(
+    card ? { nowPlaying: ending, serverTime } : { items: [{ ...feedItem, nowPlaying: ending }], serverTime },
+  );
+  await act(async () => void (await vi.advanceTimersByTimeAsync(1_000)));
+  expect(root.textContent).toBe('');
+  if (hidden) {
+    delete (document as { hidden?: boolean }).hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1_000)));
+    expect(root.textContent).toBe('');
+  }
+  render(null, root);
+  root.remove();
+});
+
 it('clears listening feed state on API replacement and ignores old API responses', async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
