@@ -4,16 +4,21 @@
 //   the server-provided expiry and sign-out, which ends the cookie session.
 // - Export: a download of the public `GET /api/v1/users/{did}/export`
 //   attachment, saved as music-export.json.
-// - Disconnect / reconnect: a confirmed disconnect sends the signed opt-out
-//   record `<prefix>.settings/self {indexing: "disabled"}` through the server;
-//   reconnect writes `indexing: "enabled"`. The confirmation offers the export
-//   first and says plainly that the PDS records and the opt-out record stay
-//   public. Nothing here claims an erasure.
+// - Stop indexing / turn it back on: once confirmed, stopping sends the signed
+//   opt-out record `<prefix>.settings/self {indexing: "disabled"}` through the
+//   server; turning it back on writes `indexing: "enabled"`. The confirmation
+//   offers the export first and says plainly that the PDS records and the
+//   opt-out record stay public. Nothing here claims an erasure.
+// - Remove this server's access (#106): once confirmed, the server deletes the
+//   account's sessions, credentials and links, and cancels what it never began to send.
+//   Import jobs stay. It hides nothing and touches no record. The page is left
+//   for the feed, which says so once.
 
 import type { Did, RecordStatus } from '@atmusic/core/api-types';
 import { collectionsFor } from '@atmusic/core/namespace';
-import { useEffect, useState } from 'preact/hooks';
-import { getAccount, setShareNowPlaying } from '../api/account';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useLocation } from 'preact-iso';
+import { getAccount, removeServerAccess, setShareNowPlaying } from '../api/account';
 import { describeFailure, formatLocalTimeMs } from '../components/format';
 import { OperationStatus } from '../components/operation-status';
 import type { OutboxService } from '../components/outbox-service';
@@ -31,25 +36,27 @@ export const EXPORT_FILENAME = 'music-export.json';
 export default function Settings() {
   const state = useAppState();
   const session = state.session.value;
-  const [signedOut, setSignedOut] = useState(false);
+  const [ended, setEnded] = useState<'signed-out' | 'access-unconfirmed' | null>(null);
   useSessionHandle();
   useEffect(() => {
-    if (session !== null) setSignedOut(false);
+    if (session !== null) setEnded(null);
   }, [session]);
 
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Settings</h1>
       <SettingsNav />
-      {signedOut && session === null ? (
-        <p role="status" data-state="signed-out">
-          You have signed out. This browser no longer holds your server session.
+      {ended !== null && session === null ? (
+        <p role="status" data-state={ended}>
+          {ended === 'signed-out'
+            ? 'You have signed out. This browser no longer holds your server session.'
+            : 'Your session has ended, and it is not confirmed that this server’s access was removed. If you have not removed it before, sign in again and do so.'}
         </p>
       ) : null}
       {session === null ? (
         <SignInPrompt>Sign in to manage your settings.</SignInPrompt>
       ) : (
-        <SignedInSettings did={session.did} onSignedOut={() => setSignedOut(true)} />
+        <SignedInSettings did={session.did} onEnded={setEnded} />
       )}
       <TimeZoneSection />
     </section>
@@ -84,12 +91,12 @@ export function TimeZoneSection() {
   );
 }
 
-function SignedInSettings({ did, onSignedOut }: { did: Did; onSignedOut(): void }) {
+function SignedInSettings({ did, onEnded }: { did: Did; onEnded(how: 'signed-out' | 'access-unconfirmed'): void }) {
   const state = useAppState();
   const outboxState = useOutbox();
   return (
     <>
-      <AccountSection key={did} did={did} onSignedOut={onSignedOut} />
+      <AccountSection key={did} did={did} onSignedOut={() => onEnded('signed-out')} />
       <section aria-labelledby="export-title">
         <h2 id="export-title">Your data</h2>
         <p>
@@ -103,6 +110,7 @@ function SignedInSettings({ did, onSignedOut }: { did: Did; onSignedOut(): void 
       {outboxState.status === 'error' ? (
         <ErrorState title="Your outbox could not be opened." error={outboxState.error} />
       ) : null}
+      <AccessSection key={`access-${did}`} did={did} onUnconfirmed={() => onEnded('access-unconfirmed')} />
     </>
   );
 }
@@ -295,7 +303,9 @@ export function IndexingSection({ outbox }: { outbox: OutboxService }) {
       ) : null}
       {latest !== null ? (
         <p class="settings-op" data-op-id={latest.id}>
-          {latest.kind === 'settings_put' && latest.record?.indexing === 'disabled' ? 'Disconnect: ' : 'Reconnect: '}
+          {latest.kind === 'settings_put' && latest.record?.indexing === 'disabled'
+            ? 'Stop indexing: '
+            : 'Turn indexing back on: '}
           <OperationStatus
             op={{
               ...latest,
@@ -311,33 +321,33 @@ export function IndexingSection({ outbox }: { outbox: OutboxService }) {
       {current === 'disconnected' ? (
         <>
           <p data-indexing="disabled">
-            Indexing is turned off for your account: your public opt-out record tells this AppView not to index it.
+            Indexing is turned off for your account: your public opt-out record tells this server not to index it.
           </p>
           <p>
-            Reconnecting changes that public record to <code>indexing: "enabled"</code>. The index then reads your
+            Turning it back on changes that public record to <code>indexing: "enabled"</code>. The index then reads your
             repository again from its signed state.
           </p>
           <button type="button" disabled={sending} onClick={() => run(() => outbox.reconnect())}>
-            Reconnect
+            Turn indexing back on
           </button>
         </>
       ) : null}
       {current === 'connected' && !confirming ? (
         <>
-          <p data-indexing="enabled">Indexing is enabled; new public music records can be indexed by this AppView.</p>
+          <p data-indexing="enabled">Indexing is enabled; new public music records can be indexed by this server.</p>
           <button type="button" onClick={() => setConfirming(true)}>
-            Disconnect…
+            Stop indexing…
           </button>
         </>
       ) : null}
       {current === 'connected' && confirming ? (
-        <fieldset class="confirm" data-confirm="disconnect">
-          <legend>Disconnect from this AppView?</legend>
-          <p>You may want to download your data first:</p>
+        <fieldset class="confirm" data-confirm="stop-indexing">
+          <legend>Stop indexing your account?</legend>
+          <p>If you want a copy of your data, download it first. This only works while indexing is on:</p>
           <ExportLink href={state.api.exportUrl(outbox.did)} />
           <p>
-            Disconnecting publishes an opt-out record (<code>settings/self</code> with <code>indexing: "disabled"</code>
-            ) in your own repository. Once the index verifies it, this AppView stops showing your scrobbles, follows and
+            This publishes an opt-out record (<code>settings/self</code> with <code>indexing: "disabled"</code>) in your
+            own repository. Once the index verifies it, this server stops showing your scrobbles, follows and
             statistics.
           </p>
           <p>
@@ -346,11 +356,11 @@ export function IndexingSection({ outbox }: { outbox: OutboxService }) {
           </p>
           <p>
             The opt-out record is public too: anyone can see that you opted out. It stays in your repository until you
-            reconnect.
+            turn indexing back on.
           </p>
           <div class="actions">
             <button type="button" disabled={sending} onClick={() => run(() => outbox.disconnect())}>
-              Confirm disconnect
+              Stop indexing
             </button>
             <button type="button" disabled={sending} onClick={() => setConfirming(false)}>
               Cancel
@@ -358,6 +368,114 @@ export function IndexingSection({ outbox }: { outbox: OutboxService }) {
           </div>
         </fieldset>
       ) : null}
+    </section>
+  );
+}
+
+function AccessSection({ did, onUnconfirmed }: { did: Did; onUnconfirmed(): void }) {
+  const state = useAppState();
+  const services = useServices();
+  const { route } = useLocation();
+  const [confirming, setConfirming] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
+  const started = useRef(false);
+  const opened = useRef(false);
+  const openRef = useRef<HTMLButtonElement>(null);
+  const headingRef = useRef<HTMLLegendElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+
+  useLayoutEffect(() => {
+    if (confirming) headingRef.current?.focus();
+    else if (opened.current) openRef.current?.focus();
+    opened.current = confirming;
+  }, [confirming]);
+  // The button lost the focus while it was disabled.
+  useLayoutEffect(() => {
+    if (failure !== null) confirmRef.current?.focus();
+  }, [failure]);
+
+  const remove = async () => {
+    if (started.current) return;
+    started.current = true;
+    setSending(true);
+    setFailure(null);
+    try {
+      await removeServerAccess(did);
+      // As for a sign-out: another session may have taken over, with an outbox of its own.
+      if (state.session.value !== null) return;
+      await services.closeOutbox();
+      state.notice.value = {
+        path: '/feed',
+        text: 'This server’s access to your account was removed, and you are signed out. Your public records were not deleted.',
+      };
+      route('/feed');
+    } catch (error) {
+      if (state.session.value === null) onUnconfirmed();
+      else setFailure({ error });
+    } finally {
+      started.current = false;
+      setSending(false);
+    }
+  };
+
+  return (
+    <section aria-labelledby="access-title">
+      <h2 id="access-title">This server’s access</h2>
+      {confirming ? (
+        <fieldset class="confirm" data-confirm="remove-access">
+          <legend ref={headingRef} tabIndex={-1}>
+            Remove this server’s access to your account?
+          </legend>
+          <p>If you want a copy of your data, download it first. This only works while indexing is on:</p>
+          <ExportLink href={state.api.exportUrl(did)} />
+          <p>
+            This deletes your sign-ins on every device, this server’s permission to write to your repository, and your
+            app passwords, scrobbling tokens and API keys, so scrobblers that use them stop working. It also deletes
+            this server’s connections to Last.fm and ListenBrainz, but not your accounts there.
+          </p>
+          <p>
+            Changes that this server has not started to send to your repository, such as a queued scrobble, are dropped.
+            One that it has started can still finish if you sign in again. What is left of an unfinished import stays
+            stored here and can also continue then.
+          </p>
+          <p>
+            Your scrobbles, follows and loves remain in your repository as public records, and this site keeps showing
+            them unless you have stopped indexing. To hide them here as well, cancel, stop indexing and wait until that
+            is saved. Removing access signs you out and drops a change that has not been sent.
+          </p>
+          <p>Your account provider may still list this app afterwards; you can remove it there.</p>
+          {failure !== null ? (
+            <ErrorState title="It is not confirmed that access was removed." error={failure.error} />
+          ) : null}
+          <div class="actions">
+            <button ref={confirmRef} type="button" disabled={sending} onClick={() => void remove()}>
+              {sending ? 'Removing access…' : failure !== null ? 'Try again' : 'Remove access'}
+            </button>
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => {
+                setFailure(null);
+                setConfirming(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </fieldset>
+      ) : (
+        <>
+          <p>
+            Signing in let this server write to your repository. You can take that back, which also deletes the
+            sign-ins, passwords, tokens and keys it holds for you and its connections to Last.fm and ListenBrainz. Your
+            public records are not deleted.
+          </p>
+          <button ref={openRef} type="button" onClick={() => setConfirming(true)}>
+            Remove this server’s access…
+          </button>
+        </>
+      )}
     </section>
   );
 }

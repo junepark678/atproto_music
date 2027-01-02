@@ -559,9 +559,9 @@ test('signin, feed, profile, scrobble, settings/links, settings/imports, setting
   await settled(page, 'Settings');
   await expect(page.locator('[data-indexing="enabled"]')).toBeVisible({ timeout: 30_000 });
   await expectAccessible(page, 'signed-in /settings');
-  await page.getByRole('button', { name: 'Disconnect…' }).click();
-  await expect(page.locator('fieldset[data-confirm="disconnect"]')).toBeVisible();
-  await expectAccessible(page, 'signed-in /settings disconnect confirmation');
+  await page.getByRole('button', { name: 'Stop indexing…' }).click();
+  await expect(page.locator('fieldset[data-confirm="stop-indexing"]')).toBeVisible();
+  await expectAccessible(page, 'signed-in /settings stop-indexing confirmation');
   await page.getByRole('button', { name: 'Cancel' }).click();
 
   await page.goto('/signin');
@@ -734,4 +734,51 @@ test('keyboard-only journey reaches sign-in, scrobble submit, window tabs, follo
   await expect(page.locator('[data-state="signed-out"]')).toBeVisible({ timeout: 30_000 });
   await expect(nav(page).getByRole('link', { name: 'Sign in' })).toBeVisible();
   await expect(nav(page).getByRole('link', { name: 'My profile' })).toHaveCount(0);
+});
+
+test('removing access works from the keyboard, fits a narrow phone and passes axe in every state', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await signIn(page, request, carol);
+  await nav(page).getByRole('link', { name: 'Settings' }).click();
+  await settled(page, 'Settings');
+  const question = page.locator('fieldset[data-confirm="remove-access"]');
+  const open = page.getByRole('button', { name: 'Remove this server’s access…' });
+  const check = async (label: string) => {
+    const size = page.viewportSize()!;
+    for (const width of [size.width, 320]) {
+      await page.setViewportSize({ width, height: size.height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `${label} at ${width} px`).toBe(width);
+      await expectAccessible(page, `${label} at ${width} px`);
+    }
+    await page.setViewportSize(size);
+  };
+
+  await tabTo(page, open, 'remove-access button');
+  await page.keyboard.press('Enter');
+  await expect(question.locator('legend')).toBeFocused();
+  await check('the question');
+  await tabTo(page, question.getByRole('button', { name: 'Cancel' }), 'cancel button');
+  await page.keyboard.press('Enter');
+  await expect(question).toHaveCount(0);
+  await expect(open).toBeFocused();
+
+  await page.keyboard.press('Enter');
+  await page.route('**/api/v1/account/connection', (route) => route.abort('connectionreset'), { times: 1 });
+  await tabTo(page, question.getByRole('button', { name: 'Remove access' }), 'confirm button');
+  await page.keyboard.press('Enter');
+  await expect(question.getByRole('alert')).toContainText('It is not confirmed that access was removed.');
+  const retry = question.getByRole('button', { name: 'Try again' });
+  await expect(retry).toBeFocused();
+  await check('the failure');
+
+  await retry.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForURL((u) => u.pathname === '/feed');
+  await settled(page, 'Feed');
+  await expect(page.locator('.site-header [role="status"]')).toContainText('you are signed out');
+  expect(await page.evaluate(() => document.activeElement?.id)).toBe('main');
+  await check('the result');
 });

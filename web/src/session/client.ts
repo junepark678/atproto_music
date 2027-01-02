@@ -17,6 +17,11 @@ export type SessionChangeKind = 'authenticated' | 'anonymous' | 'reauth_required
 export type SessionLock = 'open' | 'checking' | 'failed';
 export type SessionChangeListener = (session: Session | null, reauthRequired: boolean, kind: SessionChangeKind) => void;
 
+const LOGOUT = '/api/v1/auth/logout';
+const CONNECTION = '/api/v1/account/connection';
+/** What an account that has to sign in again may still do. */
+const ENDS_SESSION: ReadonlySet<string> = new Set([LOGOUT, CONNECTION]);
+
 export class SessionClient {
   #current: Session | null = null;
   #reauthRequired = false;
@@ -53,6 +58,11 @@ export class SessionClient {
   subscribe(listener: SessionChangeListener): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+
+  /** A read of the cookie session is out, whose answer may be from before the latest change. */
+  get reading(): boolean {
+    return this.#check !== null;
   }
 
   /** The answer of the open check if there is one, then the published session, then a new read. */
@@ -148,6 +158,11 @@ export class SessionClient {
     return this.#known?.csrfToken === csrfToken && this.#end(false, 'signed_out');
   }
 
+  /** Another tab removed this server's access to `did`, which ended every session of that account. */
+  accessRemovedElsewhere(did: Did): boolean {
+    return this.#known?.did === did && this.#end(false, 'signed_out');
+  }
+
   /** A read that is out may still name the ended session, so whoever waits for it gets the answer of a new one. */
   #end(reauth: boolean, kind: SessionChangeKind): boolean {
     this.#publish(null, reauth, kind);
@@ -201,7 +216,7 @@ export class SessionClient {
     if (this.#trust.value === 'failed') throw new SessionCheckFailedError();
     const session = this.#current;
     if (session === null) throw new Error('Sign in to continue');
-    if (session.did === expectedDid && session.status !== 'active' && path !== '/api/v1/auth/logout')
+    if (session.did === expectedDid && session.status !== 'active' && !ENDS_SESSION.has(path))
       throw new SessionReauthenticationRequiredError();
     if (changes !== this.#changes) throw new SessionIdentityChangedError();
     const headers = new Headers(init.headers);
@@ -234,7 +249,7 @@ export class SessionClient {
     const ending = this.#current ?? (await this.getSession());
     if (ending === null) throw new Error('Sign in to continue');
     const response = await this.mutate(
-      '/api/v1/auth/logout',
+      LOGOUT,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -243,6 +258,33 @@ export class SessionClient {
       ending.did,
     );
     if (!response.ok && response.status !== 401) throw await refused('Sign out failed', response);
+    await this.#ended(ending, onEnded);
+  }
+
+  /**
+   * Removes this server's access to `did`, and with it every session of that
+   * account. Any answer but 204 confirms nothing and is thrown, also a 401,
+   * which only ends the session that sent the request. `onEnded` is as for
+   * `logout`.
+   */
+  async removeAccess(did: Did, onEnded: (ended: Session) => void = () => undefined): Promise<void> {
+    const send = async () => {
+      const response = await this.mutate(CONNECTION, { method: 'DELETE' }, did);
+      return response.status === 204 ? null : refused('Access removal failed', response);
+    };
+    let ending = this.#current;
+    let refusal = await send();
+    if (refusal?.code === 'csrf_failed') {
+      // Another session of the same account has replaced this one, so its token is asked for once.
+      await this.refresh().catch(() => undefined);
+      ending = this.#current;
+      refusal = await send();
+    }
+    if (refusal !== null) throw refusal;
+    if (ending !== null) await this.#ended(ending, onEnded);
+  }
+
+  async #ended(ending: Session, onEnded: (ended: Session) => void): Promise<void> {
     // A replacement session keeps its own state until the read below settles.
     if (this.#current === null || this.#current.csrfToken === ending.csrfToken)
       this.#publish(null, false, 'signed_out');

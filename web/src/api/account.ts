@@ -1,5 +1,8 @@
 import type { Did, Link as LinkDto } from '@atmusic/core/api-types';
 import { sessionClient, sessionFetch } from '../session/client';
+import { forgetAccount } from '../session/forget-account';
+import { announceAccessRemoved } from '../session/reauth-channel';
+import { ApiNetworkError } from './client';
 import { refused } from './refused';
 
 export type Link = LinkDto;
@@ -80,6 +83,18 @@ export const listCredentials = (did: Did) => get<Credentials>('/api/v1/account/c
 export const getAccount = (did: Did) => get<{ shareNowPlaying: boolean }>('/api/v1/account', did);
 export const setShareNowPlaying = (shareNowPlaying: boolean, expectedDid: Did) =>
   mutate<{ shareNowPlaying: boolean }>('/api/v1/account', 'PATCH', expectedDid, { shareNowPlaying });
+/** Removes this server's access to the account. Resolves only once the server has confirmed it. */
+export async function removeServerAccess(expectedDid: Did): Promise<void> {
+  try {
+    await sessionClient().removeAccess(expectedDid, (ended) => {
+      forgetAccount(ended.did);
+      announceAccessRemoved(ended);
+    });
+  } catch (error) {
+    // What fetch rejects with when no answer came.
+    throw error instanceof TypeError ? new ApiNetworkError('DELETE /api/v1/account/connection', error) : error;
+  }
+}
 export const createAppPassword = (label: string, expectedDid: Did) =>
   mutate<Extract<CreatedSecret, { password: string }>>('/api/v1/account/app-passwords', 'POST', expectedDid, { label });
 export const revokeAppPassword = (id: string, expectedDid: Did) =>

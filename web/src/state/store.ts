@@ -5,7 +5,7 @@
 // the current PDS session and its verified handle, and the server's meta.
 // Screen-local state stays in the screens; outbox state lives in IndexedDB.
 
-import type { Handle, Meta } from '@atmusic/core/api-types';
+import type { Did, Handle, Meta } from '@atmusic/core/api-types';
 import { computed, type ReadonlySignal, type Signal, signal } from '@preact/signals';
 import { createContext } from 'preact';
 import { useContext } from 'preact/hooks';
@@ -46,6 +46,8 @@ export interface AppState {
   /** `GET /api/v1/meta`, once loaded. */
   readonly meta: Signal<Meta | null>;
   readonly metaError: Signal<ApiFailure | null>;
+  /** Said once to a signed-out visitor, on the page at `path`. */
+  readonly notice: Signal<{ path: string; text: string } | null>;
   readonly signedIn: ReadonlySignal<boolean>;
   /**
    * The write UI is offered only when the deployment publishes under an owned
@@ -117,6 +119,11 @@ function writeStoredDraft(draft: ScrobbleDraft | null): void {
   }
 }
 
+/** Deletes the stored draft if it is this account's. A tab that knows no session has not loaded it. */
+export function forgetStoredDraft(did: Did): void {
+  if (readStoredDraft()?.did === did) writeStoredDraft(null);
+}
+
 export function createAppState(options: { api?: ApiClient } = {}): AppState {
   const session = signal<Session | null>(null);
   const meta = signal<Meta | null>(null);
@@ -128,6 +135,7 @@ export function createAppState(options: { api?: ApiClient } = {}): AppState {
     reauthRequired: signal(false),
     meta,
     metaError: signal<ApiFailure | null>(null),
+    notice: signal<{ path: string; text: string } | null>(null),
     signedIn: computed(() => session.value !== null),
     canPublish: computed(() => {
       const m = meta.value;

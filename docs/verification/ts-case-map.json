@@ -693,7 +693,7 @@
       "case": "M3.4.1/lifecycle",
       "target": "scripts/test/node-recovery.test.ts › packaged_recovery: SIGKILL after create and delete commits reconciles durable operations, views, cursor and checkpoint on the same database",
       "also": [
-        "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack"
+        "web/tests/mvp.spec.ts › browser_journey: sign-in through the fake AS, scrobble, feeds, profile and stats, follow and unfollow, delete, export and access removal pass against the Node stack"
       ]
     },
     {
@@ -1510,7 +1510,7 @@
     },
     {
       "case": "M7.2.1/signin_success",
-      "target": "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack",
+      "target": "web/tests/mvp.spec.ts › browser_journey: sign-in through the fake AS, scrobble, feeds, profile and stats, follow and unfollow, delete, export and access removal pass against the Node stack",
       "also": [
         "web/test/routes/signin.test.tsx › shows the handle of the session while the new account has no profile yet",
         "worker/test/node/http/auth.test.ts › a renamed account that signs in again has its new handle in the session at once, without a resolver read per session request",
@@ -1566,23 +1566,28 @@
     },
     {
       "case": "M7.2.3/delete_owner",
-      "target": "worker/test/node/http/writes.test.ts › DELETE /api/v1/scrobbles/{id} of another DID's record is 404 and of an own record is 202 scrobble.delete",
+      "target": "web/tests/settings.spec.ts › delete_owner: only the owner can delete a record, and another account’s forced attempt is refused and explained",
       "also": [
+        "web/test/routes/profile.test.tsx › shows delete controls only on the signed-in owner’s records",
+        "worker/test/node/http/writes.test.ts › DELETE /api/v1/scrobbles/{id} of another DID's record is 404 and of an own record is 202 scrobble.delete",
         "worker/test/node/outbox/delete.test.ts › delete uses swapRecord from record_state; InvalidSwap re-fetches and reconciles; a delete behind a pending create waits for it"
       ],
-      "note": "The forced Bob call is dropped with the server delete route (D)."
+      "note": "The forced call of another account is answered 404 not_found instead of 403, so the answer does not say whether the record exists."
     },
     {
       "case": "M7.2.3/export_download",
-      "target": "web/test/routes/settings.test.tsx › shows server session identity and the public export link without a local browser outbox",
+      "target": "web/tests/settings.spec.ts › export_download: the owner downloads valid JSON of their own public records, without any secret",
       "also": [
+        "web/test/routes/settings.test.tsx › shows server session identity and the public export link without a local browser outbox",
         "worker/test/read/export.test.ts › export contains only indexed public records, attachment header, 404 for inactive"
       ]
     },
     {
       "case": "M7.2.3/disconnect_text",
-      "target": "web/test/routes/settings.test.tsx › disconnect confirmation explains the public opt-out and sends the confirmed choice",
+      "target": "web/tests/settings.spec.ts › disconnect_text: removing access says that public records remain, signs every tab out and leaves the record in the PDS",
       "also": [
+        "web/test/routes/settings-access.test.tsx › removes access once however often it is confirmed, drops what the tab kept for the account, and says so once on the feed",
+        "web/test/routes/settings.test.tsx › disconnect confirmation explains the public opt-out and sends the confirmed choice",
         "worker/test/node/outbox/settings.test.ts › disable writes settings/self {indexing:disabled} then notifies; enable writes indexing:enabled at a newer revision"
       ]
     },
@@ -1625,7 +1630,7 @@
       "target": "web/test/routes/profile.test.tsx › following another person stays pending until the index confirms it, and a failed unfollow keeps the follow and can be retried",
       "also": [
         "web/tests/publishing.spec.ts › a follow waits for its confirmation, and a refused unfollow keeps it and can be retried",
-        "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack",
+        "web/tests/mvp.spec.ts › browser_journey: sign-in through the fake AS, scrobble, feeds, profile and stats, follow and unfollow, delete, export and access removal pass against the Node stack",
         "web/test/routes/profile.test.tsx › follow is confirmed only after indexing and a failed unfollow never claims removal",
         "worker/test/node/outbox/follows.test.ts › follow rkey is f+hex(sha256(subject)); unfollow deletes every matching listed record and keeps unrelated ones; PUT, DELETE, PUT run in order"
       ]
@@ -1662,11 +1667,11 @@
     },
     {
       "case": "M7.4.2/browser_journey",
-      "target": "web/tests/mvp.spec.ts › sign-in through the fake AS, scrobble, indexed, delete and follow journeys pass against the Node stack"
+      "target": "web/tests/mvp.spec.ts › browser_journey: sign-in through the fake AS, scrobble, feeds, profile and stats, follow and unfollow, delete, export and access removal pass against the Node stack"
     },
     {
       "case": "M7.4.2/browser_restart",
-      "target": "web/tests/restart.spec.ts › a Node process restart mid-journey keeps the browser session cookie and indexed data, and new writes still index",
+      "target": "web/tests/restart.spec.ts › browser_restart: a Node process restart mid-journey keeps the browser session cookie and indexed data, and new writes still index",
       "also": [
         "worker/test/acceptance/restart.test.ts › restart reopens the same database file: projection tables and responses are byte-identical, a pre-restart cursor continues and timers resume",
         "worker/test/node/outbox/recovery.test.ts › crash before send, after PDS commit before local ack, after local commit, and during delete (database reopened) each end with exactly one PDS outcome",
@@ -1676,8 +1681,9 @@
     },
     {
       "case": "M7.4.2/browser_network",
-      "target": "worker/test/node/bff/oauth-client.test.ts › invalid_grant on refresh deletes the session and marks the account reauth_required; a TransportError keeps the session",
+      "target": "web/tests/mvp.spec.ts › browser_network: a failed read offers a retry and an ended session a new sign-in, and neither leaves a loading state",
       "also": [
+        "worker/test/node/bff/oauth-client.test.ts › invalid_grant on refresh deletes the session and marks the account reauth_required; a TransportError keeps the session",
         "web/test/routes/feed.test.tsx › page two 503 keeps page one and retry appends page two once",
         "web/test/routes/feed.test.tsx › an empty feed shows an explicit empty state after loading completes",
         "web/test/routes/scrobble.test.tsx › restores the same-account draft after reauthentication and app recreation with a fresh write intent",

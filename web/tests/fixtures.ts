@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { type APIRequestContext, test as base, expect } from '@playwright/test';
-import { portsFromEnv } from '../../scripts/e2e/dev-env';
+import { type APIRequestContext, test as base, expect, type Page } from '@playwright/test';
+import { authorizeOnFixtureAs, type E2eAccount, portsFromEnv } from '../../scripts/e2e/dev-env';
 import { CONTROL_TOKEN_FILE } from '../../scripts/e2e/start-stack';
 
 function apiContextOptions() {
@@ -60,6 +60,15 @@ export async function restartNode(signal: 'SIGKILL' | 'SIGTERM' = 'SIGKILL'): Pr
   )
     throw new Error('Node e2e restart did not report a new process');
   return result as { generation: number; pid: number; previousPid: number };
+}
+
+/** Signs in and waits for the feed. */
+export async function signIn(page: Page, who: E2eAccount): Promise<void> {
+  await page.goto('/signin');
+  await page.getByLabel('Your handle').fill(who.handle);
+  await page.getByLabel('Your handle').press('Enter');
+  await authorizeOnFixtureAs(page, who);
+  await expect(page.locator('.session-identity .handle')).toHaveText(`@${who.handle}`);
 }
 
 /** An address of the test's own. The server limits sign-ins and anonymous reads per address. */

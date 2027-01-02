@@ -1,4 +1,6 @@
+import type { Did } from '@atmusic/core/api-types';
 import type { Session, SessionClient } from './client';
+import { forgetAccount } from './forget-account';
 
 const CHANNEL_NAME = 'atmusic-session';
 const MESSAGE = 'session-ready';
@@ -62,18 +64,26 @@ export function announceSignedOut(ended: Session): void {
   post({ signedOut: ended.csrfToken });
 }
 
+/** As announceSignedOut, for a session that ended together with all others of its account. */
+export function announceAccessRemoved(ended: Session): void {
+  post({ signedOut: ended.csrfToken, accessRemoved: ended.did });
+}
+
 /** Showing a tab also focuses it; a focus this soon after belongs to the same return. */
 const SAME_RETURN_MS = 1_000;
 
 /** Read the cookie session again whenever another same-origin context may have changed it. */
 export function listenForSessionReady(client: SessionClient): () => void {
   const onMessage = ({ data }: MessageEvent<unknown>) => {
-    const ended = (data as { signedOut?: unknown } | null)?.signedOut;
-    if (typeof ended === 'string') {
+    const { signedOut: ended, accessRemoved } = (data ?? {}) as { signedOut?: unknown; accessRemoved?: unknown };
+    if (typeof accessRemoved === 'string') {
+      forgetAccount(accessRemoved as Did);
+      if (client.accessRemovedElsewhere(accessRemoved as Did)) return;
+    } else if (typeof ended === 'string') {
       if (client.signedOutElsewhere(ended)) return;
     } else if (data !== MESSAGE) return;
-    // A hidden tab checks when it is shown.
-    if (!document.hidden) client.refresh({ hide: true }).catch(() => undefined);
+    // A hidden tab checks when it is shown, unless it would publish an older answer before that.
+    if (!document.hidden || client.reading) client.refresh({ hide: true }).catch(() => undefined);
   };
   const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL_NAME);
   channel?.addEventListener('message', onMessage);
