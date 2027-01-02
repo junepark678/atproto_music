@@ -1,10 +1,11 @@
 import type { Did } from '@atmusic/core/api-types';
 import { followRkey } from '@atmusic/core/record-key';
+import { refusedByHeaders } from '../api/refused';
 import { createWriteIntent, getOperation, type ServerOperation, type WriteIntent, writes } from '../api/writes';
 import type { OutboxOperation } from '../outbox/overlay';
 import type { Session } from '../session/client';
 import { sessionClient, sessionFetch } from '../session/client';
-import { mayRead, RefreshLane } from './refresh-lane';
+import { mayRead, notBefore, RefreshLane } from './refresh-lane';
 
 type Listener = () => void;
 function localKind(kind: ServerOperation['kind']): OutboxOperation['kind'] {
@@ -26,7 +27,8 @@ export class OutboxService {
   readonly prefix: string;
   readonly session: Session;
   #rows: OutboxOperation[] = [];
-  #listeners = new Set<Listener>();
+  /** What each subscriber does when a refresh starts. */
+  #listeners = new Map<Listener, Listener>();
   #controllers = new Set<AbortController>();
   #sequence = 0;
   #stopped = false;
@@ -54,8 +56,9 @@ export class OutboxService {
   async list(): Promise<OutboxOperation[]> {
     return [...this.#rows].sort((a, b) => a.seq - b.seq);
   }
-  subscribe(listener: Listener): () => void {
-    this.#listeners.add(listener);
+  /** `listener` hears of changed rows, and `onRefresh` of every refresh that starts. */
+  subscribe(listener: Listener, onRefresh: Listener = () => {}): () => void {
+    this.#listeners.set(listener, onRefresh);
     return () => {
       this.#listeners.delete(listener);
       // Nobody is left to hear a queued refresh. One in flight still serves a remount.
@@ -117,13 +120,25 @@ export class OutboxService {
     );
   }
 
+  /** Whether the server told the next refresh to wait. */
+  get paused(): boolean {
+    return this.#refreshes.paused;
+  }
+
   /** Joins the refresh in flight; `returned` asks for one that started since the user came back. */
   refresh(returned = false): Promise<void> {
     return returned ? this.#refreshes.catchUp() : this.#refreshes.poll();
   }
 
-  async #readOperations(): Promise<void> {
-    if (this.#stopped || !this.#isCurrent()) return;
+  /** Answers with the latest `notBefore` of its requests. */
+  async #readOperations(): Promise<number | null> {
+    if (this.#stopped || !this.#isCurrent()) return null;
+    for (const onRefresh of this.#listeners.values()) onRefresh();
+    const refusals: number[] = [];
+    const noteRefusal = (error: unknown) => {
+      const until = notBefore(error);
+      if (until !== null) refusals.push(until);
+    };
     const before = new Map(this.#rows.map((row) => [row.id, this.#refreshKey(row)]));
     const pending = this.#rows.filter(
       (row) => row.state === 'queued' || row.state === 'running' || row.state === 'published',
@@ -151,7 +166,7 @@ export class OutboxService {
               // the completion signal for these settings writes.
               row.state = 'indexed';
               row.dueAt = null;
-            } else if (row.uri && mayRead()) {
+            } else if (row.uri && mayRead() && refusals.length === 0) {
               try {
                 const status = await sessionFetch(`/api/v1/records/status?uri=${encodeURIComponent(row.uri)}`, {
                   credentials: 'same-origin',
@@ -174,14 +189,15 @@ export class OutboxService {
                     row.reason = record.reason;
                     row.dueAt = null;
                   }
-                }
+                } else noteRefusal(refusedByHeaders('Record status request failed', status));
               } catch {
                 /* keep published while the index catches up */
               }
             }
           }
-        } catch {
-          /* transient poll failure leaves the last server state visible */
+        } catch (error) {
+          // A failed poll leaves the last server state visible.
+          noteRefusal(error);
         } finally {
           this.#controllers.delete(controller);
         }
@@ -193,6 +209,7 @@ export class OutboxService {
       this.#persist();
       this.#notify();
     }
+    return refusals.length === 0 ? null : Math.max(...refusals);
   }
 
   /** Whether the session this outbox was opened in is still signed in. */
@@ -242,6 +259,6 @@ export class OutboxService {
     }
   }
   #notify(): void {
-    for (const listener of this.#listeners) listener();
+    for (const listener of this.#listeners.keys()) listener();
   }
 }

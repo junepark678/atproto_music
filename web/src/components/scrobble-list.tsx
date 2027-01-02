@@ -129,14 +129,24 @@ function DeleteControl({ scrobble, onDelete }: { scrobble: Scrobble; onDelete: (
   const name = `“${scrobble.track}” by ${scrobble.artist}`;
   if (phase === 'idle') {
     return (
-      <button type="button" class="delete" aria-label={`Delete ${name}`} onClick={() => setPhase('confirm')}>
-        Delete
-      </button>
+      <>
+        {error ? <p role="alert">{error}</p> : null}
+        <button
+          type="button"
+          class="delete"
+          aria-label={`Delete ${name}`}
+          onClick={() => {
+            setError(null);
+            setPhase('confirm');
+          }}
+        >
+          Delete
+        </button>
+      </>
     );
   }
   return (
     <fieldset class="confirm" aria-label={`Confirm deleting ${name}`}>
-      {error ? <p role="alert">{error}</p> : null}
       <p>
         Delete {name} from your PDS? It disappears from your view now and from public views once the index verifies the
         deletion.
@@ -146,7 +156,6 @@ function DeleteControl({ scrobble, onDelete }: { scrobble: Scrobble; onDelete: (
           type="button"
           disabled={phase === 'sending'}
           onClick={() => {
-            setError(null);
             setPhase('sending');
             onDelete(scrobble)
               .catch((failure: unknown) => setError(describeFailure(failure)))

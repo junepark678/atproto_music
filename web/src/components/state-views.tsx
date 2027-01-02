@@ -28,17 +28,23 @@ export interface ErrorStateProps {
   title: string;
   error: unknown;
   onRetry?: () => void;
-  retryLabel?: string;
+  onDismiss?: () => void;
 }
 
-export function ErrorState({ title, error, onRetry, retryLabel = 'Try again' }: ErrorStateProps) {
+export function ErrorState({ title, error, onRetry, onDismiss }: ErrorStateProps) {
   return (
     <div class="state state-error" role="alert" data-state="error">
       <p class="state-title">{title}</p>
       <p>{describeFailure(error)}</p>
       {onRetry ? (
         <button type="button" onClick={onRetry}>
-          {retryLabel}
+          Try again
+        </button>
+      ) : null}
+      {onRetry && onDismiss ? ' ' : null}
+      {onDismiss ? (
+        <button type="button" onClick={onDismiss}>
+          Dismiss
         </button>
       ) : null}
     </div>
@@ -46,8 +52,8 @@ export function ErrorState({ title, error, onRetry, retryLabel = 'Try again' }: 
 }
 
 /** Why the last action failed. It stays until the next action or until it is dismissed, whatever is read meanwhile. */
-export function ActionError({ onDismiss, ...props }: { title: string; error: unknown; onDismiss: () => void }) {
-  return <ErrorState {...props} onRetry={onDismiss} retryLabel="Dismiss" />;
+export function ActionError(props: ErrorStateProps & { onDismiss: () => void }) {
+  return <ErrorState {...props} />;
 }
 
 const STATE_TEXT: Record<Indexing['state'], string> = {

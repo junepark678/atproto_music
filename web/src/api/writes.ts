@@ -1,5 +1,6 @@
 import type { Did } from '@atmusic/core/api-types';
 import { sessionClient, sessionFetch } from '../session/client';
+import { refused, refusedByHeaders } from './refused';
 
 export interface ServerOperation {
   id: string;
@@ -66,17 +67,6 @@ function decodeAccepted(value: unknown): Accepted {
   return { operation: decodeOperation((value as { operation: unknown }).operation) };
 }
 
-export class WriteError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    readonly retryAfter: string | null,
-  ) {
-    super(code);
-    this.name = 'WriteError';
-  }
-}
-
 export interface WriteIntent {
   readonly key: string;
 }
@@ -106,14 +96,8 @@ async function send(
     expectedDid,
   );
   if (!response.ok) {
-    let code = 'request_failed';
-    try {
-      code = ((await response.json()) as { error?: { code?: string } }).error?.code ?? code;
-    } catch {
-      /* use status fallback */
-    }
     if (response.status === 409) removeIntent(intent);
-    throw new WriteError(response.status, code, response.headers.get('retry-after'));
+    throw await refused(path, response);
   }
   removeIntent(intent);
   return decodeAccepted(await response.json());
@@ -172,6 +156,6 @@ export async function getOperation(id: string, did: Did, signal?: AbortSignal): 
     { cache: 'no-store', signal },
     did,
   );
-  if (!response.ok) throw new Error(`Operation request failed (${response.status})`);
+  if (!response.ok) throw refusedByHeaders('Operation request failed', response);
   return decodeOperation(await response.json());
 }

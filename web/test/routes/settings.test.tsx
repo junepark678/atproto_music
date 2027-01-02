@@ -1,17 +1,19 @@
 import { render } from 'preact';
-import { describe, expect, it, vi } from 'vitest';
+import { act } from 'preact/test-utils';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ApiClient } from '../../src/api/client';
 import { App } from '../../src/app';
 import { OutboxService } from '../../src/components/outbox-service';
 import { type ScreenServices, ServicesProvider } from '../../src/components/services';
-import { IndexingSection } from '../../src/routes/settings';
+import Settings, { IndexingSection } from '../../src/routes/settings';
 import SettingsCredentials from '../../src/routes/settings-credentials';
 import SettingsImports from '../../src/routes/settings-imports';
 import SettingsLinks from '../../src/routes/settings-links';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
 import { refreshTimeZonePreference, TIME_ZONE_STORAGE_KEY } from '../../src/state/time-zone';
 import { signIn, stubServer } from '../cookie-session';
-import { META, mount, SESSION } from './support';
+import { settle } from '../settle';
+import { META, manualServices, mount, SESSION } from './support';
 
 async function accountRead(input: RequestInfo | URL) {
   if (String(input) === '/api/v1/account') return Response.json({ shareNowPlaying: false });
@@ -210,6 +212,75 @@ describe('web/test/routes/settings.test.tsx', () => {
     expect(root.textContent).not.toContain(`Signed in as @${SESSION.handle}`);
     render(null, root);
     root.remove();
+  });
+
+  it.each([
+    [429, 'rate_limited', 'Too many requests. Try again in 29 seconds.'],
+    [503, 'service_busy', 'The server is busy. Try again in 29 seconds.'],
+  ])('a sign-out refused with %i %s says when to try again, and the queue goes on', async (status, code, text) => {
+    onTestFinished(() => sessionStorage.clear());
+    const operation = {
+      id: 'op-1',
+      kind: 'scrobble.create',
+      origin: 'web',
+      state: 'queued',
+      attempts: 0,
+      createdAt: '2026-01-15T12:00:00Z',
+      updatedAt: '2026-01-15T12:00:00Z',
+    };
+    const row = {
+      id: 'op-1',
+      did: SESSION.did,
+      kind: 'scrobble_create',
+      uri: 'at://x',
+      state: 'queued',
+      seq: 1,
+      dueAt: 1,
+    };
+    sessionStorage.setItem(`atmusic:server-operations:${SESSION.did}`, JSON.stringify([row]));
+    let operationReads = 0;
+    stubServer(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === '/api/v1/account') return Response.json({ shareNowPlaying: false });
+      if (path === '/api/v1/operations/op-1') {
+        operationReads++;
+        return Response.json(operation);
+      }
+      if (path === '/api/v1/auth/logout')
+        return Response.json(
+          { error: { code, message: 'refused', requestId: 'r1' } },
+          { status, headers: { 'retry-after': '29' } },
+        );
+      throw new Error(`unexpected request ${path}`);
+    });
+    const { services, tick } = manualServices();
+    const state = createAppState({
+      api: new ApiClient({ fetch: async () => new Response(null, { status: 404 }) }),
+    });
+    state.meta.value = { ...META, capabilities: [...META.capabilities, 'publication'] };
+    await signIn(SESSION, state);
+    const root = document.createElement('div');
+    await act(() =>
+      render(
+        <AppStateContext.Provider value={state}>
+          <ServicesProvider value={services}>
+            <Settings />
+          </ServicesProvider>
+        </AppStateContext.Provider>,
+        root,
+      ),
+    );
+    await act(settle);
+    expect(operationReads).toBe(1);
+
+    [...root.querySelectorAll('button')].find((button) => button.textContent === 'Sign out')!.click();
+    await act(settle);
+    expect(root.querySelector('[role="alert"]')?.textContent).toBe(`Sign out did not complete. ${text}`);
+    expect(root.textContent).toContain('Signed in as');
+    tick();
+    await act(settle);
+    expect(operationReads).toBe(2);
+    await act(() => render(null, root));
   });
 
   it('does not show signed-out UI or erase a different account after a late sign-out', async () => {

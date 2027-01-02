@@ -2,6 +2,7 @@ import type { Did } from '@atmusic/core/api-types';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { cancelImport, type ImportJob, listImports, resumeImport, startImport, uploadImport } from '../api/account';
 import { scrubDids } from '../components/format';
+import { notBefore } from '../components/refresh-lane';
 import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
 import { ActionError, EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
@@ -45,7 +46,7 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
   const [fileSource, setFileSource] = useState<'lastfm_json' | 'listenbrainz_zip'>('lastfm_json');
   const [busy, setBusy] = useState(false);
   const [listError, setListError] = useState<unknown>(null);
-  const [actionError, setActionError] = useState<unknown>(null);
+  const [failed, setFailed] = useState<{ error: unknown; retry?: () => void } | null>(null);
   const canManage = session.status === 'active' && session.did === expectedDid;
   const polling = jobs?.some((job) => active(job) && job.state !== 'paused');
   const lane = usePolledRead(
@@ -53,8 +54,10 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
       try {
         setJobs((await listImports(session.did)).items);
         setListError(null);
+        return null;
       } catch (e) {
         setListError(e);
+        return notBefore(e);
       }
     },
     polling ? 2500 : null,
@@ -62,18 +65,19 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
   );
   /**
    * An action's outcome counts only on the page and in the session that
-   * started it. Says whether the action succeeded.
+   * started it. Says whether the action succeeded. `retry` is what "Try again"
+   * does after a failure.
    */
-  const run = async (fn: () => Promise<unknown>): Promise<boolean> => {
+  const run = async (fn: () => Promise<unknown>, retry?: () => void): Promise<boolean> => {
     if (!canManage) return false;
     setBusy(true);
-    setActionError(null);
+    setFailed(null);
     try {
       await fn();
       if (mounted.current && isCurrent()) await lane.next();
       return true;
     } catch (e) {
-      setActionError(e);
+      setFailed({ error: e, retry });
       return false;
     } finally {
       setBusy(false);
@@ -85,15 +89,22 @@ function SessionImports({ session, expectedDid }: { session: Session; expectedDi
     const input = form.elements.namedItem('import-file') as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    if (await run(() => uploadImport(fileSource, file, expectedDid))) form.reset();
+    // Sent again as the form then is, with the chosen file still in it.
+    const retry = () => form.requestSubmit();
+    if (await run(() => uploadImport(fileSource, file, expectedDid), retry)) form.reset();
   };
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Import listening history</h1>
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing imports.</p>}
-      {actionError && (
-        <ActionError title="Imports could not be updated." error={actionError} onDismiss={() => setActionError(null)} />
+      {failed && (
+        <ActionError
+          title="Imports could not be updated."
+          error={failed.error}
+          onRetry={canManage ? failed.retry : undefined}
+          onDismiss={() => setFailed(null)}
+        />
       )}
       {listError && (
         <ErrorState title="Imports could not be loaded." error={listError} onRetry={() => void lane.next()} />

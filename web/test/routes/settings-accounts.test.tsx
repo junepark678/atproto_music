@@ -424,6 +424,56 @@ it('reads once on return when a list read and an import both finished while hidd
   await h.stop();
 });
 
+it('keeps a refused upload in its form, says when to try again, and sends it again on request', async () => {
+  const uploads: { source: string | null; body: unknown }[] = [];
+  let lists = 0;
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url = new URL(String(input), 'https://music.test');
+    if (url.pathname === '/api/v1/imports') {
+      lists++;
+      return Response.json({ items: [] });
+    }
+    if (url.pathname !== '/api/v1/imports/upload') throw new Error(`unexpected request ${url.pathname}`);
+    uploads.push({ source: url.searchParams.get('source'), body: init.body });
+    if (uploads.length > 1) return Response.json(importJob('alice', 'done'), { status: 202 });
+    return Response.json(
+      { error: { code: 'service_busy', message: 'busy', requestId: 'r1' } },
+      { status: 503, headers: { 'retry-after': '5' } },
+    );
+  });
+  const root = await mount(SettingsImports);
+  await settle();
+  const type = root.querySelector<HTMLSelectElement>('#file-source')!;
+  type.value = 'listenbrainz_zip';
+  type.dispatchEvent(new Event('change', { bubbles: true }));
+  const input = root.querySelector<HTMLInputElement>('#import-file')!;
+  const file = new File(['listens'], 'listens.zip');
+  const chosen = new DataTransfer();
+  chosen.items.add(file);
+  input.files = chosen.files;
+  const reset = vi.spyOn(input.form!, 'reset');
+  await settle();
+  input.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await settle();
+  const alert = () => root.querySelector('[role="alert"]');
+  expect(alert()?.textContent).toContain('The server is busy. Try again in 5 seconds.');
+  expect(type.value).toBe('listenbrainz_zip');
+  expect(input.files?.[0]).toBe(file);
+  expect(reset).not.toHaveBeenCalled();
+
+  expect(lists).toBe(1);
+  [...alert()!.querySelectorAll('button')].find((button) => button.textContent === 'Try again')!.click();
+  await settle();
+  expect(uploads).toEqual([
+    { source: 'listenbrainz_zip', body: file },
+    { source: 'listenbrainz_zip', body: file },
+  ]);
+  expect(alert()).toBeNull();
+  expect(lists).toBe(2);
+  expect(reset).toHaveBeenCalledOnce();
+  await act(() => render(null, root));
+});
+
 it('keeps Start import disabled until the accepted job is listed', async () => {
   const h = await importsHarness();
   await settle();

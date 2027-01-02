@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { ApiClient } from '../api/client';
 import { formatLocalClock } from './format';
 import { isMbid, MusicBrainzLink, unambiguousMbid } from './musicbrainz-links';
+import { notBefore } from './refresh-lane';
 import { PrivatePart } from './session-gate';
 import { usePolledRead } from './use-refresh';
 
@@ -94,7 +95,7 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
       const asked = Date.now();
       try {
         const response = await api.nowPlaying(did);
-        if (!isLive()) return;
+        if (!isLive()) return null;
         const clientNow = Date.now();
         const skew = skewSince(asked, response.serverTime);
         setNow(clientNow);
@@ -107,10 +108,13 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
           nowPlaying: isUnexpired(response.nowPlaying, clientNow, skew) ? response.nowPlaying : null,
         });
         setError(false);
-      } catch {
-        if (!isLive()) return;
-        reevaluate();
-        setError(true);
+        return null;
+      } catch (cause) {
+        if (isLive()) {
+          reevaluate();
+          setError(true);
+        }
+        return notBefore(cause);
       }
     },
     30_000,
@@ -277,7 +281,7 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
       const asked = Date.now();
       try {
         const result = await api.nowPlayingFeed(viewer);
-        if (!isLive()) return;
+        if (!isLive()) return null;
         const clientNow = Date.now();
         setFeed(
           discardExpiredEntries(
@@ -286,11 +290,15 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
           ),
         );
         setNow(clientNow);
-      } catch {
-        if (!isLive()) return;
-        reevaluate();
+        setPollVersion((version) => version + 1);
+        return null;
+      } catch (cause) {
+        if (isLive()) {
+          reevaluate();
+          setPollVersion((version) => version + 1);
+        }
+        return notBefore(cause);
       }
-      setPollVersion((version) => version + 1);
     },
     30_000,
     [api, viewer],
