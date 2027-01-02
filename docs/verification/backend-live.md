@@ -6,7 +6,7 @@ This page answers #109: what is proven about the release, how, and what is not.
 
 On 2027-01-02 the owner decided not to run them: no dedicated test accounts on two independently operated PDSs will be provided. So nobody has recorded, with such accounts, a sign-in, a write, a record from another PDS, a delete, or an arrival time. The same decision covers [OAuth](oauth-live.md) (#61), [the scrobble lifecycle](scrobble-live.md) (#73), [federation](federation-live.md) (#85) and [the product](product-live.md) (#121).
 
-The gates were not weakened to fit this. The verifier still answers **BLOCKED** (exit 2) for the checked-in [inventory](live-evidence.json), which records all five gates as blocked and names what each one lacks. A blocked gate is neither a pass nor a production failure. `oauth`, `ingest` and `pdsCompat` can be run later with two accounts; `ssrfProbe` and `socketSoak` cannot pass yet, because their acceptance rules for Node are not defined.
+The gates were not weakened to fit this. The verifier still answers **BLOCKED** (exit 2) for the checked-in [inventory](live-evidence.json), which records all five gates as blocked, names what each one lacks, and lists the same seven capabilities as the table below. A blocked gate is neither a pass nor a production failure. `oauth`, `ingest` and `pdsCompat` can be run later with two accounts; `ssrfProbe` and `socketSoak` cannot pass yet, because their acceptance rules for Node are not defined.
 
 ```sh
 python3 scripts/verify_live_evidence.py --node --commit "$COMMIT" --bundle-sha256 "$BUNDLE_SHA256"

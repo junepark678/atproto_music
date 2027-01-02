@@ -19,9 +19,11 @@ tests passed, with 0 failed and 0 skipped:
 - Playwright: 47
 
 The 258 named cases ended with **243 passed, 0 failed, 9 blocked and 6 retired**.
-Every blocked case is a live case. The gates were not weakened: without accounts, each of
-the five refuses to run and makes no network request, and the verifier still answers
-"blocked".
+Every blocked case is a live case. The gates were not weakened: with no `ATMUSIC_LIVE_*`
+variable set, each of the five refused to run and made no network request, and the verifier
+still answers "blocked". Three of them (`oauth`, `ingest`, `pdsCompat`) need accounts on two
+PDSs. `ssrfProbe` and `socketSoak` need none, but what they would have to show on Node has
+not been agreed, so they can't pass yet.
 
 | Milestone | Passed | Failed | Blocked (live, not run) | Retired | Not run |
 | --- | --- | --- | --- | --- | --- |

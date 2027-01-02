@@ -2,8 +2,15 @@
 
 **Not run, by owner decision on 2027-01-02** ([what was proven
 instead](backend-live.md)). No live account consent, public callback, external
-record write, refresh, or revocation was recorded. The helper below still
-reports "blocked" without accounts, and the instructions stay for a later run. The
+record write, refresh, or revocation was recorded.
+
+For a later run against the Node release, use
+`npx tsx scripts/live/node_oauth_check.ts`; [node-live.md](node-live.md) lists
+what it needs and checks. **Everything below is historical.** The Python helper
+was written for the earlier Rust server: it expects a public OAuth client
+(`token_endpoint_auth_method: none`), the callback `/api/v1/auth/callback` and
+the cookie `atmusic_session`. The Node release is a confidential client with
+another callback and cookie, so the helper can't pass against it. The
 controlled HTTP tests in [the fixture guide](../../tests/fixtures/oauth/README.md)
 exercise actual signatures and protocol checks; they do not close this gate.
 

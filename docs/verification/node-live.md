@@ -4,9 +4,9 @@ Node evidence is separate from historical Workers evidence. An inventory and
 each gate document use `schemaVersion: 3`, `runtime: "node"`, and
 `fixtureOnly: false`. The checked-in [inventory](live-evidence.json) uses this
 schema and records every production gate as blocked. Its release identity is
-the last accepted packaged Node candidate; it does not identify or claim a
-production deployment. Operator evidence must replace that binding with the
-deployed commit and bundle before any live result can count.
+the commit and bundle of the last accepted acceptance run, and `recordedAt` is
+when that run asked each gate. Operator evidence must replace that binding with
+the deployed commit and bundle before any live result can count.
 
 ## Release identity and trust boundary
 

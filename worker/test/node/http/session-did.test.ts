@@ -148,6 +148,14 @@ it('names nobody on a public answer, whose caching a session cookie does not cha
   const nowPlaying = `/api/v1/users/${PARAMS.did}/now-playing`;
   expect(named(await w.send('GET', nowPlaying))).toEqual([null, 'no-store']);
   expect(named(await w.send('GET', nowPlaying, { as }))).toEqual([ALICE, 'no-store']);
+
+  // Without a DID in the path, this route answers before it reads the session; the follow routes read it first.
+  const noDid = await w.send('GET', '/api/v1/users/not-a-did/now-playing', { as });
+  expect([noDid.status, named(noDid)[0]]).toEqual([422, null]);
+  for (const method of ['PUT', 'DELETE']) {
+    const follow = await w.send(method, '/api/v1/follows/not-a-did', { as, body: {} });
+    expect([method, follow.status, named(follow)]).toEqual([method, 422, [ALICE, 'no-store']]);
+  }
 });
 
 it('names nobody on a protocol-credential answer, even beside a session cookie', async () => {

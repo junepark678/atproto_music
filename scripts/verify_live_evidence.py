@@ -837,6 +837,8 @@ def node_gate_status(name, entry, expected_commit, expected_bundle, prereq=None)
     where = f"gates.{name}"
     if name not in REQUIRED_GATES:
         return "blocked", [f"{where} (unknown gate)"]
+    if entry is None:
+        return "blocked", [f"{where}: blocked — no live evidence is recorded for this gate"]
     issues = _node_identity_problems(entry, expected_commit, expected_bundle, where)
     if not isinstance(entry, dict):
         return "blocked", issues
@@ -944,6 +946,13 @@ def problems(manifest, artifact_sha256=None):
     return evaluate(manifest, artifact_sha256).problems
 
 
+def _printable(line):
+    """Evidence text on one line that stdout can encode: a report never fails or gains lines because of it."""
+    text = "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in line)
+    encoding = sys.stdout.encoding or "utf-8"
+    return text.encode(encoding, "backslashreplace").decode(encoding)
+
+
 def _report(status, lines, subject):
     head = {
         "passed": (f"PASS: {subject} is complete for its independently expected release"
@@ -954,7 +963,7 @@ def _report(status, lines, subject):
     }[status]
     print(head)
     for line in lines:
-        print(f"- {line}")
+        print(f"- {_printable(line)}")
     if status == "passed":
         print("This validates recorded fields only; inspect the referenced independent verification evidence.")
     return EXIT_CODES[status]
