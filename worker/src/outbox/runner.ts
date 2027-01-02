@@ -86,7 +86,7 @@ import {
   persistRunning,
   unblockOperations,
 } from './operations';
-import { type HintTarget, type Outcome, type PdsWriterSource, PdsXrpc, REPLACED_CODE } from './pds-writer';
+import { type HintTarget, type Outcome, type PdsWriterSource, PdsXrpc } from './pds-writer';
 import { exhaustedUncertain, heldRemovalEdgeSql } from './removal-fence';
 import { scrobbleCreateExecutor } from './scrobble-ops';
 import { settingsPutExecutor } from './settings-ops';
@@ -226,15 +226,6 @@ function isBatchScopeHold(outcome: Outcome): boolean {
   return (
     (outcome.kind === 'reauth' && outcome.code === 'batch_scope_required') ||
     (outcome.kind === 'permanent' && outcome.code === 'forbidden_scope')
-  );
-}
-
-/** An outcome that only says the writer's credentials were refused, or could not be used. */
-function credentialsRefused(outcome: Outcome): boolean {
-  return (
-    outcome.kind === 'reauth' ||
-    isBatchScopeHold(outcome) ||
-    (outcome.kind === 'transient' && outcome.code === REPLACED_CODE)
   );
 }
 
@@ -422,7 +413,7 @@ class Run {
 
   /** The owner has signed in again since this run took its writer: what is left waits for a run with a new one. */
   private replaced(state: Extract<DidState, { kind: 'ok' }>): boolean {
-    if (!state.xrpc.replaced) return false;
+    if (state.xrpc.connection !== 'replaced') return false;
     this.deferred = true;
     return true;
   }
@@ -552,8 +543,7 @@ class Run {
         outcome.kind === 'succeeded' ||
         outcome.kind === 'permanent' ||
         outcome.kind === 'reauth' ||
-        outcome.kind === 'waiting' ||
-        (state.xrpc.replaced && credentialsRefused(outcome))
+        outcome.kind === 'waiting'
           ? outcome
           : { kind: 'permanent', code: reconciling.last_error ?? 'attempts_exhausted' };
       await this.settle(state, [[reconciling, final]], false);
@@ -631,8 +621,8 @@ class Run {
 
   /**
    * Persists outcomes and their hints in one transaction. `begun`: an attempt was counted for them now.
-   * Refused credentials that the owner has replaced meanwhile block nothing: as after any other sign-in, the
-   * operation is queued again and the attempt is not counted.
+   * Refused credentials of a connection that the owner has ended meanwhile never fail an operation: it waits
+   * for the next sign-in, or is queued again when that has happened, and the attempt is not counted.
    */
   private async settle(
     state: Extract<DidState, { kind: 'ok' }>,
@@ -654,9 +644,11 @@ class Run {
     }
     db.tx(() => {
       const hints: HintTarget[] = [];
-      const results = reached.map(([op, outcome]): [OperationRow, Outcome] =>
-        state.xrpc.replaced && credentialsRefused(outcome) ? [op, { kind: 'deferred', untilMs: now }] : [op, outcome],
-      );
+      const connection = state.xrpc.connection;
+      const results = reached.map(([op, outcome]): [OperationRow, Outcome] => {
+        if (connection === 'live' || !(outcome.kind === 'reauth' || isBatchScopeHold(outcome))) return [op, outcome];
+        return [op, connection === 'replaced' ? { kind: 'deferred', untilMs: now } : { kind: 'reauth' }];
+      });
       for (const [op, outcome] of results) {
         if (op.collection === this.collections.scrobbleBatch && isBatchScopeHold(outcome)) {
           batchScopeHold = true;

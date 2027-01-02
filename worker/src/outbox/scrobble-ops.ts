@@ -158,6 +158,20 @@ export async function lookupCreate(
 }
 
 /**
+ * After a 2xx without a usable body: look instead of guessing. The send may
+ * have been carried out, so it counts even when only a sign-in is missing for
+ * the look.
+ */
+export async function confirmWrite(
+  op: OperationRow,
+  ctx: ExecContext,
+  matches: (remote: unknown) => Promise<boolean>,
+): Promise<Outcome> {
+  const read = await lookupCreate(op, ctx, matches, 'remote_write_unconfirmed');
+  return read.kind === 'reauth' ? { kind: 'transient', code: 'remote_write_unconfirmed' } : read;
+}
+
+/**
  * createRecord at the persisted rkey, reconciling an ambiguous answer with
  * getRecord and `matches(remoteValue)`. Shared with follow and love creates.
  */
@@ -180,8 +194,7 @@ export async function createWithReconcile(
     if (body !== null && typeof body === 'object' && typeof body.cid === 'string' && body.uri === uri) {
       return { kind: 'succeeded', uri, cid: body.cid, hints: [{ collection: op.collection, rkey }] };
     }
-    // A 2xx without a usable body: look instead of guessing.
-    return lookupCreate(op, ctx, matches, 'remote_write_unconfirmed');
+    return confirmWrite(op, ctx, matches);
   }
   const failure = result.failure;
   if (failure.kind === 'ambiguous_create' || failure.kind === 'missing') {
