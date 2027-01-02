@@ -56,7 +56,7 @@
 // while one is in flight returns at once, `skipped`); the `outbox` extension
 // timer (outboxExtension) serializes them in production.
 
-import { nextDelayMs } from '@atmusic/core/write-policy';
+import { MAX_DELAY_MS, nextDelayMs } from '@atmusic/core/write-policy';
 import type { CoreExtension } from '../app/host';
 import type { OperationKind, OperationRow } from '../app/rows';
 import type { ModuleDeps } from '../do/contracts';
@@ -98,7 +98,7 @@ import {
   sentWrite,
   type XrpcResult,
 } from './pds-writer';
-import { exhaustedUncertain, heldRemovalEdgeSql, SEND_UNRESOLVED } from './removal-fence';
+import { exhaustedUncertain, heldRemovalEdgeSql } from './removal-fence';
 import { scrobbleCreateExecutor } from './scrobble-ops';
 import { settingsPutExecutor } from './settings-ops';
 
@@ -1096,14 +1096,14 @@ function finish(m: ModuleDeps, op: OperationRow, outcome: Outcome, now: number, 
         ).rowsWritten === 1
       );
     case 'waiting': {
-      // A hold that may send its request again waits at least its retry delay; the others only read.
-      const again = outcome.code === SEND_UNRESOLVED ? (dueAgain() ?? 0) : 0;
+      // While attempts are left it may send again, so it waits as long as the PDS asked; after the last it only reads.
+      const asked = op.attempts < MAX_ATTEMPTS && sent !== undefined ? Math.min(sent.untilMs, now + MAX_DELAY_MS) : 0;
       return (
         db.run(
           `UPDATE operations SET state='queued', attempts=attempts-?, due_at=?, last_error=?, updated_at_ms=?
          WHERE id=? AND state='running'`,
           outcome.counted === true ? 0 : refund,
-          Math.max(outcome.untilMs, again),
+          Math.max(outcome.untilMs, asked),
           outcome.code ?? 'remote_state_unavailable',
           now,
           op.id,

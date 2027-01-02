@@ -6,6 +6,7 @@
 import { nextDelayMs } from '@atmusic/core/write-policy';
 import { expect, it } from 'vitest';
 import { applyRecordProof } from '../../../src/do/write/apply-record';
+import { createJob } from '../../../src/imports/jobs';
 import { enqueueBatchListenDelete } from '../../../src/outbox/batch-delete-ops';
 import { chargePoints } from '../../../src/outbox/budget';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
@@ -347,30 +348,117 @@ it.each(
 it.each(
   [
     ...CREATES.map((work) => ({ work, answer: () => error(503, 'InternalServerError', DUPLICATE, WAIT) })),
-    ...REMOVALS.map((work) => ({ work, answer: () => error(503, 'InternalServerError', undefined, WAIT) })),
+    { work: REMOVALS[1], answer: () => error(503, 'InternalServerError', undefined, WAIT) },
   ].flatMap((c) => [
     { ...c, finds: 'nothing new', fails: () => false },
     { ...c, finds: 'an outage', fails: () => true },
-    // Of a removal, the repository head can still be read: the same request may go out again.
+    // The repository head can still be read, so a removal may send the same request again.
     { ...c, finds: 'an outage of the record only', fails: (nsid: string) => nsid === GET },
   ]),
 )('a write ($work) answered 503 waits as long as the server asks when its read-back finds $finds', async (c) => {
   await withHarness(async (h) => {
     const id = await WORK[c.work](h);
     let wrote = false;
+    let readBack = 0;
     await runWith(h, async (nsid) => {
-      if (!WRITES.has(nsid)) return wrote && c.fails(nsid) ? error(500, 'InternalServerError') : undefined;
-      wrote = true;
-      return c.answer();
+      if (WRITES.has(nsid)) {
+        wrote = true;
+        return c.answer();
+      }
+      if (wrote) readBack += 1;
+      return wrote && c.fails(nsid) ? error(500, 'InternalServerError') : undefined;
     });
-    expect(h.op(id)).toMatchObject({ state: 'queued', attempts: 1, due_at: T0 + 120_000 });
+    expect(readBack).toBeGreaterThan(0);
+    await expectDueAgain(h, id, 1);
+  });
+});
+
+/** Queued after `attempts`, and sent again only when the two minutes that the server asked for are over. */
+async function expectDueAgain(h: Harness, id: string, attempts: number): Promise<void> {
+  expect(h.op(id)).toMatchObject({ state: 'queued', attempts, due_at: h.kit.clock.nowMs() + 120_000 });
+  const sent = writes(h);
+  h.kit.clock.advance(119_999);
+  await h.runUntilIdle(5);
+  expect(writes(h)).toBe(sent);
+  h.kit.clock.advance(1);
+  await h.runUntilIdle(5);
+  expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: attempts + 1 });
+}
+
+/** A first send of the removal that stays unknown, then a repeat that is rate limited and cannot be read back. */
+async function limitedRepeat(h: Harness, work: (typeof REMOVALS)[number], attempts: number): Promise<string> {
+  const id = await WORK[work](h);
+  const outage = () => error(500, 'InternalServerError');
+  await runWith(h, async (nsid) => (WRITES.has(nsid) ? outage() : undefined));
+  expect(h.op(id)).toMatchObject({ state: 'queued', attempts: 1, removal_send_state: 'pending' });
+  h.db.run('UPDATE operations SET attempts = ? WHERE id = ?', attempts - 1, id);
+  h.kit.clock.advance(10_000);
+  let limited = false;
+  let unread = false;
+  await runWith(h, async (nsid) => {
+    if (WRITES.has(nsid)) {
+      limited = true;
+      return error(429, 'RateLimitExceeded', undefined, WAIT);
+    }
+    if (!limited || nsid !== GET) return undefined;
+    unread = true;
+    return outage();
+  });
+  expect(unread).toBe(true);
+  return id;
+}
+
+it.each(REMOVALS)(
+  'a repeated send (%s) that is rate limited and cannot be read back waits as long as the server asks',
+  async (work) => {
+    await withHarness(async (h) => {
+      const id = await limitedRepeat(h, work, 2);
+      expect(h.op(id)).toMatchObject({ last_error: 'removal_send_unresolved' });
+      await expectDueAgain(h, id, 2);
+    });
+  },
+);
+
+it.each(REMOVALS)('a tenth send (%s) that cannot be read back is looked at again soon', async (work) => {
+  await withHarness(async (h) => {
+    const id = await limitedRepeat(h, work, 10);
+    expect(h.op(id)).toMatchObject({ state: 'queued', attempts: 10 });
+    expect(h.op(id).due_at - h.kit.clock.nowMs()).toBeLessThanOrEqual(10_000);
     const sent = writes(h);
-    h.kit.clock.advance(119_999);
+    h.kit.clock.advance(400_000);
     await h.runUntilIdle(5);
     expect(writes(h)).toBe(sent);
-    h.kit.clock.advance(1);
-    await h.runUntilIdle(5);
-    expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 2 });
+  });
+});
+
+it('imported listens of a split batch that cannot be read before their own send wait as long as the server asks', async () => {
+  await withHarness(async (h) => {
+    const ids = await listens(h, 2);
+    createJob(h.db, { id: 'job', did: h.alice, source: 'lastfm_json', remoteUser: null, now: T0 });
+    for (const [seq, id] of ids.entries()) {
+      h.db.run("UPDATE operations SET origin = 'import', import_job_id = 'job' WHERE id = ?", id);
+      h.db.run(
+        `INSERT INTO import_items(job_id, seq, dedupe_key, listened_at, record_json, state, operation_id)
+         VALUES ('job', ?, ?, '2026-01-14T10:00:00.000000000Z', '{}', 'queued', ?)`,
+        seq,
+        `key${seq}`,
+        id,
+      );
+      // A chained removal keeps the listen out of the import batches, so it is sent by itself.
+      const { rkey } = h.op(id);
+      const removal = { did: h.alice, kind: 'scrobble.delete', origin: 'web', collection: SCROBBLE, rkey } as const;
+      insertOperation(h.db, { ...removal, id: newOperationId(h.m.random), dueAt: T0, predecessors: [id] }, T0);
+    }
+    let split = false;
+    await runWith(h, async (nsid) => {
+      if (nsid === APPLY) {
+        split = true;
+        return error(503, 'InternalServerError', DUPLICATE, WAIT);
+      }
+      return split && nsid === GET ? error(500, 'InternalServerError') : undefined;
+    });
+    expect(h.writers.count(CREATE)).toBe(0);
+    for (const id of ids) expect(h.op(id)).toMatchObject({ state: 'queued', attempts: 1, due_at: T0 + 120_000 });
   });
 });
 
