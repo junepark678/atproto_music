@@ -15,7 +15,8 @@
 // attempt (ADR §5.8 Re-authentication). A token that cannot be refreshed
 // during a request (`ReauthRequiredError`, or the OAuth client's
 // TokenRefreshError / TokenRevokedError / TokenInvalidError) and a PDS 401 /
-// InvalidToken / ExpiredToken have the same effect.
+// InvalidToken / ExpiredToken have the same effect, unless the owner has
+// signed in again since (`PdsWriter.replaced`): then the work is queued again.
 //
 // `PdsXrpc` ports web/src/outbox/runner.ts `PdsXrpc`: every failure is
 // classified with @atmusic/core/write-policy (crates/atproto/src/pds/write.rs
@@ -43,6 +44,14 @@ export interface PdsWriter {
   readonly scope?: string;
   /** `OAuthSession.fetchHandler`: `pathname` is resolved against the session's PDS. */
   fetchHandler(pathname: string, init?: RequestInit): Promise<Response>;
+  /** Throws when nothing can be sent any more, as `fetchHandler` would. */
+  check?(): void;
+  /**
+   * The owner has disconnected and signed in again since this writer was made.
+   * It sends nothing more, and a refusal of its credentials says nothing about
+   * the new ones.
+   */
+  replaced?(): boolean;
 }
 
 export interface PdsWriterSource {
@@ -52,8 +61,8 @@ export interface PdsWriterSource {
 
 /** The session cannot be used without a new sign-in. */
 export class ReauthRequiredError extends Error {
-  constructor(message = 'sign-in required') {
-    super(message);
+  constructor(message = 'sign-in required', options?: { cause?: unknown }) {
+    super(message, options);
     this.name = 'ReauthRequiredError';
   }
 }
@@ -67,14 +76,17 @@ function isReauthError(error: unknown): boolean {
   );
 }
 
+/** The failure code of a writer whose connection the owner has replaced. */
+export const REPLACED_CODE = 'transport_connect';
+
 /**
  * The owner disconnected and signed in again while this writer was held, so its
  * request was not sent, or was refused. Transient, because asking for another
  * sign-in would block the new connection's work; the next run takes a writer
  * from that connection.
  */
-function superseded(): TransportError {
-  return new TransportError('connect', 'this writer belongs to an earlier connection');
+function superseded(cause?: unknown): TransportError {
+  return new TransportError('connect', 'this writer belongs to an earlier connection', { cause });
 }
 
 /** Adapts an OAuth session (`{did, fetchHandler}`) to PdsWriter. */
@@ -87,21 +99,25 @@ export function sessionWriter(
   connected: () => boolean = () => true,
 ): PdsWriter {
   const token = session.connection;
+  const replaced = () => token?.ended === true && connected();
+  /** With this cause (`unsent`), the failure proves that the request wrote nothing. */
+  const ended = (cause: EndedOAuthFlowError) =>
+    connected() ? superseded(cause) : new ReauthRequiredError(undefined, { cause });
+  const check = () => {
+    if (token?.ended || !connected()) throw ended(new EndedOAuthFlowError());
+  };
   return {
     did: session.did,
+    check,
+    replaced,
     fetchHandler: async (pathname, init) => {
-      if (!connected()) throw new ReauthRequiredError();
-      if (token?.ended) throw superseded();
-      const signInRequired = () => (token?.ended && connected() ? superseded() : new ReauthRequiredError());
+      check();
       try {
-        const response = await oauthConnectionFlow.run(token, () => session.fetchHandler(pathname, init));
-        // The old grant was refused after the request left; the record was not written.
-        if (response.status === 401 && token?.ended) throw signInRequired();
-        return response;
+        return await oauthConnectionFlow.run(token, () => session.fetchHandler(pathname, init));
       } catch (error) {
         // A live writer can join the refresh of an ended connection.
-        if (error instanceof EndedOAuthFlowError) throw connected() ? superseded() : new ReauthRequiredError();
-        if (isReauthError(error)) throw signInRequired();
+        if (error instanceof EndedOAuthFlowError) throw ended(error);
+        if (isReauthError(error)) throw replaced() ? superseded() : new ReauthRequiredError();
         throw error;
       }
     },
@@ -116,6 +132,8 @@ export interface Failure {
   code: string;
   /** HTTP status of the answer, when there was one. */
   status?: number;
+  /** The connection had ended before the request left: nothing was written. */
+  unsent?: true;
   retryAfterMs?: number;
   error?: string;
   message?: string;
@@ -225,6 +243,11 @@ export class PdsXrpc {
     return this.writer.scope;
   }
 
+  /** The owner has signed in again since this writer was made (`PdsWriter.replaced`). */
+  get replaced(): boolean {
+    return this.writer.replaced?.() ?? false;
+  }
+
   /** POST a procedure. `operation` decides whether "already exists" is ambiguous. */
   procedure(
     nsid: string,
@@ -232,7 +255,6 @@ export class PdsXrpc {
     operation: WriteOperation,
     encoded?: string,
   ): Promise<XrpcResult> {
-    this.hooks.beforeWrite?.(writePoints(nsid, body));
     return this.send(
       `/xrpc/${nsid}`,
       {
@@ -241,7 +263,7 @@ export class PdsXrpc {
         body: encoded ?? JSON.stringify(body),
       },
       operation,
-      true,
+      writePoints(nsid, body),
     );
   }
 
@@ -251,29 +273,52 @@ export class PdsXrpc {
       `/xrpc/${nsid}?${search}`,
       { method: 'GET', headers: { accept: 'application/json' } },
       'put',
-      false,
+      null,
     );
   }
 
-  private async send(path: string, init: RequestInit, operation: WriteOperation, write: boolean): Promise<XrpcResult> {
+  /** A request that got no answer. */
+  private unanswered(error: unknown, operation: WriteOperation): XrpcResult {
+    const unsent =
+      error instanceof Error && error.cause instanceof EndedOAuthFlowError ? { unsent: true as const } : {};
+    if (isReauthError(error)) return { ok: false, failure: { kind: 'reauth', code: 'reauth_required', ...unsent } };
+    const code = transportCode(error);
+    if (code !== null) return { ok: false, failure: { kind: 'transient', code, ...unsent } };
+    const c = classify(error, { operation, clock: this.clock });
+    return { ok: false, failure: { ...c } };
+  }
+
+  /** `points`: what a write costs; null for a read. Nothing is awaited before the request is handed over. */
+  private async send(
+    path: string,
+    init: RequestInit,
+    operation: WriteOperation,
+    points: number | null,
+  ): Promise<XrpcResult> {
+    try {
+      this.writer.check?.();
+    } catch (error) {
+      return this.unanswered(error, operation);
+    }
+    if (points !== null) this.hooks.beforeWrite?.(points);
     let response: Response;
     try {
       response = await this.writer.fetchHandler(path, init);
     } catch (error) {
-      if (isReauthError(error)) return { ok: false, failure: { kind: 'reauth', code: 'reauth_required' } };
-      const code = transportCode(error);
-      if (code !== null) return { ok: false, failure: { kind: 'transient', code } };
-      const c = classify(error, { operation, clock: this.clock });
-      return { ok: false, failure: { ...c } };
+      return this.unanswered(error, operation);
     }
     if (response.status < 200 || response.status > 299) {
       const c = await classifyResponse(response, { operation, clock: this.clock });
-      if (write) this.hooks.afterWrite?.(response, c.retryAfterMs);
+      if (points !== null) this.hooks.afterWrite?.(response, c.retryAfterMs);
       const failure: Failure = { ...c, status: response.status };
-      if (c.code === 'sign_in_required') failure.kind = 'reauth';
+      if (c.code === 'sign_in_required') {
+        // Decided after the body was read: the owner may have signed in again meanwhile.
+        if (this.replaced) Object.assign(failure, { kind: 'transient', code: REPLACED_CODE });
+        else failure.kind = 'reauth';
+      }
       return { ok: false, failure };
     }
-    if (write) this.hooks.afterWrite?.(response);
+    if (points !== null) this.hooks.afterWrite?.(response);
     let text: string;
     try {
       text = await response.text();
