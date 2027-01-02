@@ -107,12 +107,16 @@ test('returning by focus or visibility after the cookie changed never shows both
 /** Holds the session checks that follow, until the returned function answers them: truly, or with `status`. */
 async function holdSessionChecks(page: Page) {
   const gate = Promise.withResolvers<number | undefined>();
+  const intercepted = Promise.withResolvers<void>();
   let holding = true;
   await page.route('**/api/v1/auth/session', async (route) => {
+    intercepted.resolve();
     const status = holding ? await gate.promise : undefined;
     await (status === undefined ? route.fallback() : route.fulfill({ status }));
   });
-  return (status?: number) => {
+  return async (status?: number) => {
+    // The request may still be on its way here; answered too early, it would get the true answer.
+    await intercepted.promise;
     holding = false;
     gate.resolve(status);
   };
@@ -163,7 +167,7 @@ test('a return to the tab hides private content in place, and the same session g
   await page.locator('#credential-label').evaluate((input: HTMLInputElement) => input.focus());
   await expect(page.locator('#credential-label')).not.toBeFocused();
 
-  answer();
+  await answer();
   await expect(secret).toBeVisible();
   await expect(page.locator('#credential-label')).toBeFocused();
   await expect(page.locator('#credential-label')).toHaveValue(DRAFT);
@@ -185,7 +189,7 @@ test('a failed check keeps private content hidden, and a retry shows only the ac
   await context.addCookies(cookies);
   const answer = await holdSessionChecks(page);
   await comeBack(page);
-  answer(503);
+  await answer(503);
   await expect(page.getByText('Your sign-in could not be checked.')).toBeInViewport();
   await expect(page.getByLabel('App password', { exact: true })).toBeHidden();
   await expect(page.locator('#credential-label')).toBeHidden();
@@ -415,12 +419,12 @@ for (const [name, path, mine] of [
     await expect(page.locator('.session-identity')).toBeHidden();
     await expectPublicOnly();
     expect(await publicLayout(page)).toEqual(before.layout);
-    answer();
+    await answer();
     await expectBack();
 
     answer = await holdSessionChecks(page);
     await watchReturn();
-    answer(503);
+    await answer(503);
     const retry = page.getByRole('button', { name: 'Try again' });
     await expect(retry).toBeInViewport();
     await expectPublicOnly(RETRY);
@@ -431,7 +435,7 @@ for (const [name, path, mine] of [
     await context.addCookies(carol);
     viewer.name = 'carol';
     await watchReturn();
-    answer();
+    await answer();
     await expect(page.locator('.session-identity')).toHaveText('Signed in as @carol.test');
     await page.waitForTimeout(300);
     expect(await drawn()).toEqual([]);
@@ -459,7 +463,7 @@ for (const [name, path] of [
     await comeBack(page);
     await expect(page.locator('.scrobble-row')).toBeVisible();
     expect((await exposed(page)).main).toBe(everyone);
-    answer();
+    await answer();
     await expect(page.getByText('No scrobbles yet.')).toBeVisible();
     await expect(page.locator('.scrobble-row')).toHaveCount(0);
   });
@@ -494,7 +498,7 @@ test('the sign-in form goes with the session it was typed in, and a locked page 
   await expect(ended).toBeHidden();
   await expect(cancelled).toBeVisible();
   await expect(retry).toHaveCount(0);
-  answer(503);
+  await answer(503);
   await expect(page.getByText('Your sign-in could not be checked.')).toBeVisible();
   await expect(retry).toHaveCount(1);
   await expect(handle).toBeHidden();
@@ -517,7 +521,7 @@ test('the sign-in form goes with the session it was typed in, and a locked page 
   await context.addCookies(carol);
   answer = await holdSessionChecks(page);
   await comeBack(page);
-  answer();
+  await answer();
   await expect(page.locator('.session-identity')).toHaveText('Signed in as @carol.test');
   await expect(handle).toBeVisible();
   await expect(handle).toHaveValue('');
@@ -540,7 +544,7 @@ test('the sign-in form goes with the session it was typed in, and a locked page 
   answer = await holdSessionChecks(page);
   await comeBack(page);
   await expect(handle).toBeVisible();
-  answer();
+  await answer();
   await page.waitForTimeout(300);
   await expect(handle).toHaveValue('half.ty');
 });
@@ -569,7 +573,7 @@ test('a return reads what is polled once: after the check beside a session, at o
   const answer = await holdSessionChecks(page);
   await comeBack(page);
   await expect.poll(() => reads).toHaveLength(1);
-  answer();
+  await answer();
   await settle();
   expect(reads).toHaveLength(1);
 
@@ -588,7 +592,7 @@ test('a return reads what is polled once: after the check beside a session, at o
       await comeBack(page);
       await settle();
       expect(reads, `${path} while ${next} is checked`).toEqual([]);
-      release();
+      await release();
       await expect.poll(() => reads, `${path} after ${next}`).toHaveLength(1);
       await settle();
       expect(reads, `${path} after ${next}`).toHaveLength(1);
@@ -624,7 +628,7 @@ test('the click that focuses a window in sight is kept, and sent only once its s
   let answer = await holdSessionChecks(page);
   await focusByClick();
   expect(writes).toEqual([]);
-  answer();
+  await answer();
   await expect(create).toBeDisabled();
   await expect.poll(() => writes).toEqual([201]);
 
@@ -632,7 +636,7 @@ test('the click that focuses a window in sight is kept, and sent only once its s
   answer = await holdSessionChecks(page);
   await context.addCookies(cookies);
   await focusByClick();
-  answer();
+  await answer();
   await expect(page.locator('#credential-label')).toHaveCount(0);
   await page.waitForTimeout(300);
   expect(writes).toEqual([201]);
