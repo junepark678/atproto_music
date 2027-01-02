@@ -1,5 +1,7 @@
 # M6 artifact-bound deployment plan (NO-GO)
 
+> **Historical record, as of 2026-10-29.** The release has been deployed since then. [Deployment](../../deployment.md) and [operations](../../operations.md) describe how it runs now.
+
 **Disposition: NO-GO. This is a gated plan, not an authorization, deployment receipt, or instruction to mutate production now.** The recorded preflight found no local `atmusic.service`/`atmusic.socket`, no listener on port 8888, no default database under the inspected state path, and no release under the inspected default install path; alternate hosts/paths were not inventoried. Public `/health/ready` returned HTTP 502. The latest recorded route-content observation (2026-10-28T23:17Z) is `music.214510.xyz` → `http://127.2.0.1:8888`, which matches the Node unit's configured listen address; a limited 2026-10-29 unit-state probe found the tunnel service active but did not recheck its route contents. This does not prove effective end-to-end ingress, TLS, or proxy-header behavior. Do not change the tunnel or activate a service as part of this plan.
 
 The latest recorded read-only production audit also found the four production Lexicon records unavailable, missing Jetstream/relay configuration, and no valid reviewed publication reference. Writes must remain fail-closed. Production credentials, config values, DB contents, and tunnel authentication were not copied into this plan.
