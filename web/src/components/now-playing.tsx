@@ -20,6 +20,13 @@ type FeedSnapshot = {
   items: Array<{ did: Did; handle: string | null; nowPlaying: NowPlaying }>;
   skew: number;
 };
+/**
+ * How far the server's clock is ahead, measured from when the question was asked. An answer can arrive long
+ * after the server wrote it, so measured from its arrival an ended track would still seem to play.
+ */
+function skewSince(asked: number, serverTime: string): number {
+  return Date.parse(serverTime) - asked;
+}
 function isUnexpired(item: NowPlaying | null | undefined, clientNow: number, skew: number): boolean {
   const expiry = item == null ? Number.NaN : Date.parse(item.expiresAt);
   return Number.isFinite(skew) && Number.isFinite(expiry) && expiry > clientNow + skew;
@@ -84,11 +91,12 @@ export function NowPlayingCard({ api, did, owner }: { api: ApiClient; did: Did; 
   }, [reevaluate]);
   usePolledRead(
     async (isLive) => {
+      const asked = Date.now();
       try {
         const response = await api.nowPlaying(did);
         if (!isLive()) return;
         const clientNow = Date.now();
-        const skew = Date.parse(response.serverTime) - clientNow;
+        const skew = skewSince(asked, response.serverTime);
         setNow(clientNow);
         setSnapshot({
           api,
@@ -266,13 +274,14 @@ export function ListeningNow({ api, viewer }: { api: ApiClient; viewer: Did }) {
   }, [reevaluate]);
   usePolledRead(
     async (isLive) => {
+      const asked = Date.now();
       try {
         const result = await api.nowPlayingFeed(viewer);
         if (!isLive()) return;
         const clientNow = Date.now();
         setFeed(
           discardExpiredEntries(
-            { api, viewer, items: result.items, skew: Date.parse(result.serverTime) - clientNow },
+            { api, viewer, items: result.items, skew: skewSince(asked, result.serverTime) },
             clientNow,
           ),
         );
