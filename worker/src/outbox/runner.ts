@@ -931,7 +931,8 @@ interface Sent {
 
 /**
  * When an operation is due again after an attempt: its retry delay, raised by every wait that it was asked for.
- * After the last attempt only reads follow, so nothing holds the next look (and a removal behind it) back.
+ * After the last attempt only reads follow. A removal keeps looking until it knows, so it starts soon and holds no
+ * removal behind it back; anything else looks once, and that look would end it for good during an outage.
  */
 function retryAt(
   op: OperationRow,
@@ -940,7 +941,7 @@ function retryAt(
   sent: Sent | undefined,
   retryAfterMs = 0,
 ): number {
-  if (op.attempts >= MAX_ATTEMPTS) return now + HEAD_RETRY_MS;
+  if (op.attempts >= MAX_ATTEMPTS && op.kind === 'scrobble.delete') return now + HEAD_RETRY_MS;
   return now + nextDelayMs(op.attempts, random, Math.max(retryAfterMs, (sent?.untilMs ?? now) - now));
 }
 

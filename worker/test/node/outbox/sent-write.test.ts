@@ -3,12 +3,15 @@
 // budget (`ExecContext.write`, ADR 0005 §5.8). Whether the account or the batch
 // lane has to wait is decided on its own. Fakes only, a frozen clock.
 
+import { nextDelayMs } from '@atmusic/core/write-policy';
 import { expect, it } from 'vitest';
 import { applyRecordProof } from '../../../src/do/write/apply-record';
 import { createJob } from '../../../src/imports/jobs';
 import { enqueueBatchListenDelete } from '../../../src/outbox/batch-delete-ops';
 import { chargePoints } from '../../../src/outbox/budget';
 import { enqueueScrobbleDelete } from '../../../src/outbox/delete-ops';
+import { enqueueFollow } from '../../../src/outbox/follow-ops';
+import { enqueueLove } from '../../../src/outbox/love-ops';
 import { insertOperation, newOperationId, prepare } from '../../../src/outbox/operations';
 import type { ConnectionState } from '../../../src/outbox/pds-writer';
 import { HEAD_RETRY_MS } from '../../../src/outbox/removal-fence';
@@ -78,6 +81,16 @@ const WORK = {
     const set = await enqueueSettings(h.m, { did: h.alice, indexing: 'enabled', origin: 'web' });
     if (!set.ok) throw new Error('enqueue failed');
     return set.operation.id;
+  },
+  follow: async (h: Harness) => {
+    const follow = await enqueueFollow(h.m, { did: h.alice, subject: h.bob, origin: 'web' });
+    if (!follow.ok) throw new Error('enqueue failed');
+    return follow.operation.id;
+  },
+  love: async (h: Harness) => {
+    const love = await enqueueLove(h.m, { did: h.alice, input: { artist: 'A', track: 'T' }, origin: 'web' });
+    if (!love.ok) throw new Error('enqueue failed');
+    return love.operation.id;
   },
   'removal of a record': async (h: Harness) => {
     await h.kit.externalPut('Alice', SCROBBLE, RKEY, { $type: SCROBBLE, ...LISTEN });
@@ -205,6 +218,10 @@ async function refuseReadBack(
   return { id, report };
 }
 
+/** After the last attempt: a removal looks until it knows, anything else once. */
+const lastLook = (h: Harness, work: Work) =>
+  (REMOVALS as readonly Work[]).includes(work) ? HEAD_RETRY_MS : nextDelayMs(10, h.m.random);
+
 const writes = (h: Harness) => h.writers.sent.filter((request) => WRITES.has(request.nsid)).length;
 
 it.each(on(SENT))(
@@ -216,19 +233,36 @@ it.each(on(SENT))(
         expect(h.op(id)).toMatchObject({
           state: c.connection === 'replaced' ? 'queued' : 'blocked',
           attempts: 10,
-          due_at: T0 + HEAD_RETRY_MS,
+          due_at: T0 + lastLook(h, c.work),
         });
 
         // Nothing is sent an eleventh time: the next run only looks, and finds the write carried out.
         const sent = writes(h);
         if (c.connection !== 'replaced') expect(resumeAfterSignIn(h.m, h.alice)).toBe(1);
-        h.kit.clock.advance(HEAD_RETRY_MS);
+        h.kit.clock.advance(lastLook(h, c.work));
         await h.runUntilIdle(5);
         expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
         expect(writes(h)).toBe(sent);
       },
       { random: zeroJitter() },
     );
+  },
+);
+
+it.each(on(SENT))(
+  'a tenth attempt ($work) answered $said and then an outage of four minutes still succeeds, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const { id } = await refuseReadBack(h, c, NO_SIGN_IN);
+      if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
+      const sent = writes(h);
+      for (let waited = 0; waited < 900_000; waited += 5_000) {
+        await runWith(h, async () => (waited < 240_000 ? error(503, 'InternalServerError') : undefined));
+        h.kit.clock.advance(5_000);
+      }
+      expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
+      expect(writes(h)).toBe(sent);
+    });
   },
 );
 
