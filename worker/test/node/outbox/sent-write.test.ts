@@ -132,12 +132,13 @@ const not = (say: () => Response) => async () => say();
 const DUPLICATE = 'there is already a value at key';
 /** The server asks for two minutes: with a whole answer, one that breaks off, and one too long to read. */
 const WAIT = { 'retry-after': '120' };
+const BREAKS_OFF = () => new ReadableStream({ pull: (controller) => controller.error(new Error('reset')) });
 const limit = (body: string | ReadableStream) => new Response(body, { status: 429, headers: WAIT });
 const LIMITS = [
   { said: '429', answer: () => error(429, 'RateLimitExceeded', undefined, WAIT) },
   {
     said: '429, cut off',
-    answer: () => limit(new ReadableStream({ pull: (controller) => controller.error(new Error('reset')) })),
+    answer: () => limit(BREAKS_OFF()),
   },
   { said: '429, too long', answer: () => limit('x'.repeat(65_537)) },
 ];
@@ -300,6 +301,100 @@ it.each(
       h.kit.clock.advance(1);
       await h.runUntilIdle(5);
       expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 2 });
+    });
+  },
+);
+
+it.each(
+  on([
+    { asks: 'nothing', headers: undefined, due: 120_000 },
+    { asks: 'less', headers: { 'retry-after': '25' }, due: 120_000 },
+    { asks: 'more', headers: { 'retry-after': '200' }, due: 200_000 },
+  ]),
+)(
+  'a listen whose batch was answered 503 with a wait keeps it when its own write asks for $asks, connection $connection',
+  async (c) => {
+    await withHarness(async (h) => {
+      const [first, second] = (await listens(h, 2)) as [string, string];
+      let refused = false;
+      await runWith(
+        h,
+        async (nsid) => {
+          if (nsid === APPLY) return error(503, 'InternalServerError', DUPLICATE, WAIT);
+          if (nsid === CREATE) return error(500, 'InternalServerError', DUPLICATE, c.headers);
+          if (nsid !== GET) return undefined;
+          refused = true;
+          return NO_SIGN_IN();
+        },
+        () => (refused ? c.connection : 'live'),
+      );
+      const state = c.connection === 'replaced' ? 'queued' : 'blocked';
+      expect(h.op(first)).toMatchObject({ state, attempts: 1, due_at: T0 + c.due });
+      expect(h.op(second)).toMatchObject({ state, attempts: 1, due_at: T0 + 120_000 });
+
+      const sent = writes(h);
+      if (c.connection !== 'replaced') resumeAfterSignIn(h.m, h.alice);
+      h.kit.clock.advance(119_999);
+      await h.runUntilIdle(5);
+      expect(writes(h)).toBe(sent);
+      h.kit.clock.advance(c.due - 119_999);
+      await h.runUntilIdle(5);
+      for (const id of [first, second]) expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 2 });
+    });
+  },
+);
+
+it.each(
+  [
+    ...CREATES.map((work) => ({ work, answer: () => error(503, 'InternalServerError', DUPLICATE, WAIT) })),
+    { work: REMOVALS[1], answer: () => error(503, 'InternalServerError', undefined, WAIT) },
+  ].flatMap((c) => [
+    { ...c, finds: 'nothing new', read: undefined },
+    { ...c, finds: 'an outage', read: () => error(500, 'InternalServerError') },
+  ]),
+)('a write ($work) answered 503 waits as long as the server asks when its read-back finds $finds', async (c) => {
+  await withHarness(async (h) => {
+    const id = await WORK[c.work](h);
+    let wrote = false;
+    await runWith(h, async (nsid) => {
+      if (!WRITES.has(nsid)) return wrote ? c.read?.() : undefined;
+      wrote = true;
+      return c.answer();
+    });
+    expect(h.op(id)).toMatchObject({ state: 'queued', attempts: 1, due_at: T0 + 120_000 });
+    const sent = writes(h);
+    h.kit.clock.advance(119_999);
+    await h.runUntilIdle(5);
+    expect(writes(h)).toBe(sent);
+    h.kit.clock.advance(1);
+    await h.runUntilIdle(5);
+    expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 2 });
+  });
+});
+
+it.each(on((Object.keys(WORK) as Work[]).flatMap((work) => [401, 403].map((status) => ({ work, status })))))(
+  'a tenth attempt ($work) refused with a $status that breaks off is repeated unless the connection ($connection) is there',
+  async (c) => {
+    await withHarness(async (h) => {
+      const id = await WORK[c.work](h);
+      h.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', id);
+      let refused = false;
+      await runWith(
+        h,
+        async (nsid) => {
+          if (!WRITES.has(nsid)) return undefined;
+          refused = true;
+          return new Response(BREAKS_OFF(), { status: c.status });
+        },
+        () => (refused ? c.connection : 'live'),
+      );
+      const state = { live: 'failed', ended: 'blocked', replaced: 'queued' }[c.connection];
+      expect(h.op(id)).toMatchObject({ state, attempts: c.connection === 'live' ? 10 : 9 });
+      if (c.connection === 'live') return;
+
+      if (c.connection === 'ended') resumeAfterSignIn(h.m, h.alice);
+      await h.runUntilIdle(5);
+      expect(h.op(id)).toMatchObject({ state: 'succeeded', attempts: 10 });
     });
   },
 );

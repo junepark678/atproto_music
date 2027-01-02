@@ -268,7 +268,7 @@ class Run {
   private hinted = false;
   private readonly memos = new Map<string, unknown>();
   /** What the attempts under way have sent, by operation (`ExecContext.write`). */
-  private readonly sent = new Map<string, SentWrite>();
+  private readonly sent = new Map<string, Sent>();
   private readonly dids = new Map<string, DidState>();
   private readonly collections: OutboxCollections;
   private readonly eligibility: string;
@@ -500,7 +500,7 @@ class Run {
       write: async (ops, ...request) => {
         const result = await state.xrpc.procedure(...request);
         const sent = sentWrite(result);
-        if (sent !== null) for (const { id } of ops) this.sent.set(id, sent);
+        if (sent !== null) this.noteSent(ops, sent);
         return result;
       },
       persist: (patch) => persistRunning(db, op.id, patch, clock.nowMs()),
@@ -517,6 +517,12 @@ class Run {
         return this.memos.get(key) as T;
       },
     };
+  }
+
+  /** An attempt may send several writes (a batch, then its halves): it waits for the longest time any of them asked. */
+  private noteSent(ops: readonly { id: string }[], { code, retryAfterMs = 0 }: SentWrite): void {
+    const asked = this.m.clock.nowMs() + retryAfterMs;
+    for (const { id } of ops) this.sent.set(id, { code, untilMs: Math.max(asked, this.sent.get(id)?.untilMs ?? 0) });
   }
 
   private async safely(run: () => Promise<Outcome>): Promise<Outcome> {
@@ -746,7 +752,7 @@ class Run {
   private keepRetryDelay(op: OperationRow, now: number): void {
     const sent = this.sent.get(op.id);
     if (sent === undefined) return;
-    const due = now + nextDelayMs(op.attempts, this.m.random, sent.retryAfterMs);
+    const due = retryAt(op, now, this.m.random, sent);
     this.db.run("UPDATE operations SET due_at = ? WHERE id = ? AND state = 'running'", due, op.id);
   }
 
@@ -917,6 +923,23 @@ class Run {
   }
 }
 
+/** What an attempt has sent: why it is not settled, and until when the PDS asked to wait. */
+interface Sent {
+  code: string;
+  untilMs: number;
+}
+
+/** When an operation is due again after an attempt: its retry delay, raised by every wait that it was asked for. */
+function retryAt(
+  op: OperationRow,
+  now: number,
+  random: ModuleDeps['random'],
+  sent: Sent | undefined,
+  retryAfterMs = 0,
+): number {
+  return now + nextDelayMs(op.attempts, random, Math.max(retryAfterMs, (sent?.untilMs ?? now) - now));
+}
+
 /**
  * Persists one outcome on a running operation (synchronous; inside the
  * caller's tx). Answers whether it was persisted: an operation that is no
@@ -927,17 +950,10 @@ class Run {
  * costs no attempt takes that back, unless the attempt `sent` a write: then it
  * counts, and the operation is due again only after its retry delay.
  */
-function finish(
-  m: ModuleDeps,
-  op: OperationRow,
-  outcome: Outcome,
-  now: number,
-  begun: boolean,
-  sent?: SentWrite,
-): boolean {
+function finish(m: ModuleDeps, op: OperationRow, outcome: Outcome, now: number, begun: boolean, sent?: Sent): boolean {
   const db = m.db;
   const refund = begun && sent === undefined ? 1 : 0;
-  const retryAt = () => (sent === undefined ? null : now + nextDelayMs(op.attempts, m.random, sent.retryAfterMs));
+  const dueAgain = () => (sent === undefined ? null : retryAt(op, now, m.random, sent));
   switch (outcome.kind) {
     case 'succeeded': {
       const settled = db.run(
@@ -1052,7 +1068,7 @@ function finish(
              updated_at_ms = ? WHERE id = ? AND state = 'running'`,
           outcome.code,
           outcome.swapCid ?? null,
-          now + nextDelayMs(op.attempts, m.random, outcome.retryAfterMs),
+          retryAt(op, now, m.random, sent, outcome.retryAfterMs),
           now,
           op.id,
         ).rowsWritten === 1
@@ -1073,7 +1089,7 @@ function finish(
           `UPDATE operations SET state = 'queued', attempts = attempts - ?, due_at = coalesce(?, due_at),
              last_error = coalesce(?, last_error), updated_at_ms = ? WHERE id = ? AND state = 'running'`,
           refund,
-          retryAt(),
+          dueAgain(),
           sent?.code ?? null,
           now,
           op.id,
@@ -1098,7 +1114,7 @@ function finish(
           `UPDATE operations SET state = 'blocked', attempts = attempts - ?, due_at = coalesce(?, due_at), last_error = ?,
            updated_at_ms = ? WHERE id = ? AND state = 'running'`,
           refund,
-          retryAt(),
+          dueAgain(),
           outcome.code ?? 'reauth_required',
           now,
           op.id,

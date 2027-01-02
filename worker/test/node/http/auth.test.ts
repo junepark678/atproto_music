@@ -436,7 +436,8 @@ function databaseSnapshot(w: World): Record<string, unknown[]> {
   );
 }
 
-function heldBody(value: string): { body: ReadableStream<Uint8Array>; reached: Promise<void>; release(): void } {
+/** A body that arrives only when it is released; null: it breaks off then. */
+function heldBody(value: string | null): { body: ReadableStream<Uint8Array>; reached: Promise<void>; release(): void } {
   let reached!: () => void;
   const started = new Promise<void>((resolve) => (reached = resolve));
   let release!: () => void;
@@ -448,6 +449,7 @@ function heldBody(value: string): { body: ReadableStream<Uint8Array>; reached: P
       pulled = true;
       reached();
       await held;
+      if (value === null) return controller.error(new TransportError('connect', 'reset'));
       controller.enqueue(new TextEncoder().encode(value));
       controller.close();
     },
@@ -3220,6 +3222,8 @@ describe('the auth routes', () => {
         { ...c, refusal: 'an expired token', status: 400, error: 'ExpiredToken' },
         { ...c, refusal: 'a missing sign-in', status: 401, error: 'AuthenticationRequired' },
         { ...c, refusal: 'a missing scope', status: 403, error: 'InsufficientScope' },
+        { ...c, refusal: 'a 401 that breaks off', status: 401, error: null },
+        { ...c, refusal: 'a 403 that breaks off', status: 403, error: null },
       ]),
     ),
   )('disconnect_effect: $refusal of the old grant, read $when the next sign-in, costs $work nothing', async (c) => {
@@ -3227,7 +3231,7 @@ describe('the auth routes', () => {
     const id = await c.admit(w);
     // Its tenth attempt: if the refusal counted, the operation would fail for good.
     w.db.run('UPDATE operations SET attempts = 9 WHERE id = ?', id);
-    const body = heldBody(JSON.stringify({ error: c.error }));
+    const body = heldBody(c.error === null ? null : JSON.stringify({ error: c.error }));
     const held = w.holdAnswer(
       c.write,
       w.instead(() => new Response(body.body, { status: c.status, headers: { 'content-type': 'application/json' } })),
