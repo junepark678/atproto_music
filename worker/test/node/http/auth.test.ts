@@ -1644,6 +1644,27 @@ describe('the auth routes', () => {
 
     const first = await w.signIn(alice);
     const token = await w.signIn(alice); // a second browser: two web sessions
+    w.db.run(
+      `INSERT INTO scrobbles (uri, cid, did, rkey, revision, artist, track, listened_at, created_at,
+                             indexed_at, artist_key, track_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `at://${ALICE}/${SCROBBLE}/public-before-disconnect`,
+      'bafy-public-record',
+      ALICE,
+      'public-before-disconnect',
+      '3jzfcijpj2z2a',
+      'Public artist',
+      'Public track',
+      '2026-01-15T11:00:00.000000000Z',
+      '2026-01-15T11:00:00.000000000Z',
+      '2026-01-15T12:00:00.000Z',
+      'public artist',
+      'public track',
+    );
+    const publicScrobblesBefore = w.db.all(
+      'SELECT uri, cid, did, artist, track FROM scrobbles WHERE did = ? ORDER BY uri',
+      ALICE,
+    );
     const password = createAppPassword(deps, { did: ALICE, label: 'phone' });
     const lb = createLbToken(deps, { did: ALICE, label: 'navidrome' });
     const issued = createLastfmApp(
@@ -1735,6 +1756,9 @@ describe('the auth routes', () => {
     ]) {
       expect([table, w.count(table, 'did = ?', ALICE)]).toEqual([table, 0]);
     }
+    expect(w.db.all('SELECT uri, cid, did, artist, track FROM scrobbles WHERE did = ? ORDER BY uri', ALICE)).toEqual(
+      publicScrobblesBefore,
+    );
     // ...and each deletion is journaled.
     const journal = w.revocations.entries().slice(journalBefore);
     expect(journal.map((e) => e.kind).sort()).toEqual(

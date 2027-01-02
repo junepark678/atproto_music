@@ -1,8 +1,8 @@
 # Federation live acceptance (M4.4.3 / #85)
 
-Status: **BLOCKED; no live M4 acceptance has run.** The active implementation is the Node host with Jetstream commit hints and signed-record proof in ADR 0005. This file supersedes the operational instructions in the former Rust/Workers-era section below; historical commands and requirements are retained only to explain prior evidence and are not a current-Node live gate.
+Status: **not run, by owner decision on 2027-01-02** ([what was proven instead](backend-live.md)). The live checks still report "blocked" without accounts. The active implementation is the Node host with Jetstream commit hints and signed-record proof in ADR 0005. This file supersedes the operational instructions in the former Rust/Workers-era section below; historical commands and requirements are retained only to explain prior evidence and are not a current-Node live gate.
 
-No live mutation, deployment, external-PDS write, or Jetstream interruption was attempted for this record. Production remains independently gated: the public tunnel currently returns 502 because no application service/release/database is installed; production Lexicon records are missing; Jetstream configuration is absent. Do not use production as an acceptance target until the separate deployment safety preflight and owner authorization pass.
+No live mutation, external-PDS write, or Jetstream interruption was attempted for this record. Production runs this service, but it is not an acceptance target: a live run needs the owner's authorization and a disposable deployment.
 
 ## Required live evidence
 
@@ -24,7 +24,7 @@ A controlled per-DID omission test additionally demonstrates a current architect
 
 ## Current live tooling state
 
-**There is no current-Node release-bound federation live runner.** In particular:
+**No current-Node live runner covers the whole matrix above.** `scripts/live/node_ingest_check.ts` covers an independent write, its indexing and its deletion, but not an external update or an interrupted consumer. In particular:
 
 - `scripts/live/federation_check.py --live` is a legacy Rust relay gate that blocks around the old disabled-relay design. Its output is not a live failure or pass for the active Node service.
 - `scripts/live/pds_compat_check.ts` and `scripts/live/live-gate.ts` use the older Workers-oriented evidence model and PDS compatibility checks; they do not execute the required Node direct-writer create/update/delete/reconnect matrix. A missing-environment refusal or a syntactically valid inventory is only fail-closed preflight/validator evidence.

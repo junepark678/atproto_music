@@ -1,5 +1,7 @@
 # M5 issue-by-issue evidence record
 
+> **Historical record, as of 2026-10-29.** The issues on GitHub and [MILESTONE_STATUS.md](../../MILESTONE_STATUS.md) have the current state.
+
 **Scope:** M5 coordination issues **#21–#25** and leaves **#86–#97** (17 issues total). This record preserves their **OPEN** status; it is evidence accounting, not acceptance, closure, or a contract amendment. **M7 is explicitly excluded.**
 
 ## Evidence posture

@@ -1875,6 +1875,7 @@
      "scripts/test/cookie-jar.test.ts",
      "scripts/test/scrobbler-e2e.test.ts",
      "scripts/test/scrobbler-harness.test.ts",
+     "scripts/test_live_evidence.py",
      "docs/verification/backend-node.md",
      "docs/verification/ts-case-map.json",
      "docs/MILESTONE_STATUS.md",
@@ -1900,7 +1901,10 @@
      "scripts/e2e/scrobbler-e2e.ts › five replays of one POST /api/v1/scrobbles with the same Idempotency-Key against the e2e bundle produce one operation and one PDS record",
      "scripts/e2e/scrobbler-e2e.ts › Pano-shaped unsigned GET reads with sk and api_key (user.getRecentTracks, user.getInfo) succeed against the e2e bundle and parse with zero-, one- and many-item pages",
      "scripts/e2e/scrobbler-e2e.ts › a Web Scrobbler ListenBrainz batch with one over-long artist name answers 200, the other listens become indexed records, and the ignored listen is listed by GET /api/v1/account/ignored-listens",
-     "scripts/test/scrobbler-harness.test.ts › the pinned Last.fm client waits for parent-side app approval and reports no credentials"
+     "scripts/test/scrobbler-harness.test.ts › the pinned Last.fm client waits for parent-side app approval and reports no credentials",
+     "scripts/test_live_evidence.py › live_inventory: the checked-in inventory binds every required gate to a Node release",
+     "scripts/test_live_evidence.py › blocked_gate: a valid Node inventory reports the exact missing live prerequisites",
+     "scripts/test_live_evidence.py › privacy_consistency: document the public API boundary without an erasure claim"
     ]
    }
   ]

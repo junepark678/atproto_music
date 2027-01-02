@@ -1,15 +1,179 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 3,
+  "runtime": "node",
   "fixtureOnly": false,
-  "artifactSha256": "89ec2297963533f98b8fefde4e300b9f196e6e22ea5c5148133c75b2190f0777",
-  "prerequisites": {
-    "dedicatedIdentities": [],
-    "ownedLexiconPrefix": null,
-    "publicHttpsOrigin": null,
-    "pdsEndpoints": [],
-    "independentPdsOperatorsVerified": false,
-    "relayUrl": null,
-    "relayCoverageVerified": false
+  "release": {
+    "commit": "97377e445f63b034568f1de94d4d928cb96d9fe4",
+    "bundleSha256": "df2e610275a20340d6620e80b5f551ba55a7dd57fb3df650762524876d49192c",
+    "committedAt": "2027-01-02T15:51:04Z"
   },
-  "evidence": {}
+  "decision": {
+    "date": "2027-01-02",
+    "by": "owner",
+    "text": "The live tests are not run: no dedicated test accounts on two independently operated PDSs will be provided."
+  },
+  "prerequisites": {
+    "ownedLexiconPrefix": "dev.pythonplayer123.music",
+    "publicHttpsOrigin": "https://music.214510.xyz",
+    "identities": [],
+    "independentPdsOperatorsVerified": false,
+    "jetstreamCoverageVerified": false
+  },
+  "gates": {
+    "oauth": {
+      "schemaVersion": 3,
+      "runtime": "node",
+      "fixtureOnly": false,
+      "gate": "oauth",
+      "result": "blocked",
+      "commit": "97377e445f63b034568f1de94d4d928cb96d9fe4",
+      "bundleSha256": "df2e610275a20340d6620e80b5f551ba55a7dd57fb3df650762524876d49192c",
+      "recordedAt": "2027-01-02T19:58:10.838Z",
+      "testCommand": "npx tsx scripts/live/node_oauth_check.ts",
+      "origin": "https://music.214510.xyz",
+      "lexiconPrefix": "dev.pythonplayer123.music",
+      "missing": [
+        "live OAuth evidence for two dedicated identities on independent PDSs"
+      ],
+      "cleanup": "Nothing to clean up: no live request was made.",
+      "source": "Refusal of this gate in the acceptance run https://github.com/junepark678/atproto_music/actions/runs/53346916502, with no ATMUSIC_LIVE_* variable set. \"missing\" sums up what it lacks."
+    },
+    "ingest": {
+      "schemaVersion": 3,
+      "runtime": "node",
+      "fixtureOnly": false,
+      "gate": "ingest",
+      "result": "blocked",
+      "commit": "97377e445f63b034568f1de94d4d928cb96d9fe4",
+      "bundleSha256": "df2e610275a20340d6620e80b5f551ba55a7dd57fb3df650762524876d49192c",
+      "recordedAt": "2027-01-02T19:58:10.488Z",
+      "testCommand": "npx tsx scripts/live/node_ingest_check.ts",
+      "origin": "https://music.214510.xyz",
+      "lexiconPrefix": "dev.pythonplayer123.music",
+      "missing": [
+        "verified Jetstream coverage evidence for both PDSs",
+        "two dedicated PDS identities"
+      ],
+      "cleanup": "Nothing to clean up: no live request was made.",
+      "source": "Refusal of this gate in the acceptance run https://github.com/junepark678/atproto_music/actions/runs/53346916502, with no ATMUSIC_LIVE_* variable set. \"missing\" sums up what it lacks."
+    },
+    "pdsCompat": {
+      "schemaVersion": 3,
+      "runtime": "node",
+      "fixtureOnly": false,
+      "gate": "pdsCompat",
+      "result": "blocked",
+      "commit": "97377e445f63b034568f1de94d4d928cb96d9fe4",
+      "bundleSha256": "df2e610275a20340d6620e80b5f551ba55a7dd57fb3df650762524876d49192c",
+      "recordedAt": "2027-01-02T19:58:11.127Z",
+      "testCommand": "npx tsx scripts/live/node_pds_compat_check.ts",
+      "origin": "https://music.214510.xyz",
+      "lexiconPrefix": "dev.pythonplayer123.music",
+      "missing": [
+        "two dedicated identities on independently operated PDSs"
+      ],
+      "cleanup": "Nothing to clean up: no live request was made.",
+      "source": "Refusal of this gate in the acceptance run https://github.com/junepark678/atproto_music/actions/runs/53346916502, with no ATMUSIC_LIVE_* variable set. \"missing\" sums up what it lacks."
+    },
+    "ssrfProbe": {
+      "schemaVersion": 3,
+      "runtime": "node",
+      "fixtureOnly": false,
+      "gate": "ssrfProbe",
+      "result": "blocked",
+      "commit": "97377e445f63b034568f1de94d4d928cb96d9fe4",
+      "bundleSha256": "df2e610275a20340d6620e80b5f551ba55a7dd57fb3df650762524876d49192c",
+      "recordedAt": "2027-01-02T19:58:12.126Z",
+      "testCommand": "npx tsx scripts/live/ssrf_probe.ts",
+      "origin": "https://music.214510.xyz",
+      "lexiconPrefix": "dev.pythonplayer123.music",
+      "missing": [
+        "approved Node SSRF probe provenance and acceptance contract"
+      ],
+      "cleanup": "Nothing to clean up: no live request was made.",
+      "source": "Refusal of this gate in the acceptance run https://github.com/junepark678/atproto_music/actions/runs/53346916502, with no ATMUSIC_LIVE_* variable set. \"missing\" sums up what it lacks."
+    },
+    "socketSoak": {
+      "schemaVersion": 3,
+      "runtime": "node",
+      "fixtureOnly": false,
+      "gate": "socketSoak",
+      "result": "blocked",
+      "commit": "97377e445f63b034568f1de94d4d928cb96d9fe4",
+      "bundleSha256": "df2e610275a20340d6620e80b5f551ba55a7dd57fb3df650762524876d49192c",
+      "recordedAt": "2027-01-02T19:58:11.460Z",
+      "testCommand": "npx tsx scripts/live/node_socket_soak.ts",
+      "origin": "https://music.214510.xyz",
+      "lexiconPrefix": "dev.pythonplayer123.music",
+      "missing": [
+        "accepted Node metrics, thresholds, and restart/reconnect semantics"
+      ],
+      "cleanup": "Nothing to clean up: no live request was made.",
+      "source": "Refusal of this gate in the acceptance run https://github.com/junepark678/atproto_music/actions/runs/53346916502, with no ATMUSIC_LIVE_* variable set. \"missing\" sums up what it lacks."
+    }
+  },
+  "capabilities": {
+    "oauth": {
+      "live": "blocked",
+      "packaged": [
+        "worker/test/node/bff/devenv-oauth.test.ts",
+        "worker/test/node/bff/oauth-client.test.ts"
+      ],
+      "production": "The client metadata and public keys are served: a confidential client (private_key_jwt) with DPoP-bound tokens, and no private key in the key set. A sign-in was not observed.",
+      "recordedAt": "2027-01-02T19:32:43Z"
+    },
+    "localWrite": {
+      "live": "blocked",
+      "packaged": [
+        "scripts/test/node-recovery.test.ts",
+        "scripts/e2e/scrobbler-e2e.ts"
+      ],
+      "production": "The newest listen names the scrobbling app that submitted it. The submission itself was not watched.",
+      "recordedAt": "2027-01-02T19:32:43Z"
+    },
+    "externalWrite": {
+      "live": "blocked",
+      "packaged": [
+        "worker/test/acceptance/federation.test.ts",
+        "scripts/test/node-recovery.test.ts"
+      ],
+      "production": "Not observed. The index reported that it was current and caught up.",
+      "recordedAt": "2027-01-02T19:32:43Z"
+    },
+    "follow": {
+      "live": "blocked",
+      "packaged": [
+        "worker/test/node/journey/follow-journey.test.ts",
+        "worker/test/acceptance/federation.test.ts"
+      ],
+      "production": "The public feed and both follow lists answered. The account that was read has no follows, so a follow was not observed.",
+      "recordedAt": "2027-01-02T19:32:43Z"
+    },
+    "stats": {
+      "live": "blocked",
+      "packaged": [
+        "worker/test/read/stats.test.ts",
+        "scripts/test/node-recovery.test.ts"
+      ],
+      "production": "The all-time statistics answered: 122,502 listens, the same number as on the profile, by 201 artists.",
+      "recordedAt": "2027-01-02T19:32:43Z"
+    },
+    "delete": {
+      "live": "blocked",
+      "packaged": [
+        "worker/test/acceptance/federation.test.ts",
+        "scripts/test/node-recovery.test.ts"
+      ],
+      "production": "Not observed: it needs a write.",
+      "recordedAt": "2027-01-02T19:32:43Z"
+    },
+    "restore": {
+      "live": "blocked",
+      "packaged": [
+        "scripts/test/restore.test.ts"
+      ],
+      "production": "Not observed: no restore was run on the production database.",
+      "recordedAt": "2027-01-02T19:32:43Z"
+    }
+  }
 }

@@ -1,6 +1,7 @@
 # M7 Node product-live acceptance
 
-**Status: BLOCKED — no production Node run is recorded.** The repository's
+**Status: NOT RUN, by owner decision on 2027-01-02** ([what was proven
+instead](backend-live.md)). No production Node run is recorded. The repository's
 fixture-backed Playwright journeys and accessibility tests are deterministic
 evidence only. They do not prove production OAuth, independent PDS writes,
 Jetstream coverage, or browser behavior on the deployed origin.
@@ -33,7 +34,7 @@ cookies, app passwords, tokens, or private endpoint access details.
 
 | Field | Value |
 | --- | --- |
-| Result | BLOCKED — not run |
+| Result | Not run, by owner decision on 2027-01-02 |
 | Recorded at | — |
 | Source commit | — |
 | Production bundle SHA-256 | — |
@@ -46,6 +47,6 @@ cookies, app passwords, tokens, or private endpoint access details.
 | Deployed browser-feed observation | — |
 | Verifier result | — |
 
-No live product evidence is currently available. M7 remains open until these
-fields are backed by a passing, release-bound Node inventory and the deployed
-browser-feed observation.
+No live product evidence is available. The two other cases of #121 pass against
+the fixture stack: `a11y_screens` and `keyboard_journey` in
+`web/tests/accessibility.spec.ts`.

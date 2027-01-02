@@ -1,46 +1,42 @@
-# Backend live acceptance: blocked
+# Node release evidence
 
-M6.4.3 remains open. No accepted live backend run exists, and M6.4.2's complete packaged journeys remain unexecuted. Controlled fixtures, packaged startup/smoke, benchmarks and dependency checks support a backend candidate; they do not establish external interoperability or a completed MVP.
+This page answers #109: what is proven about the release, how, and what is not.
 
-Use the [candidate receipt](backend-candidate.json), [production input digests](backend-production-inputs.json) and [validation report](../VALIDATION.md) for the artifact and source actually checked. The [live inventory](live-evidence.json) currently has no accepted evidence. This document introduces no new executed result or artifact checksum.
+## The live tests were not run
 
-## Unfinished code and acceptance work
+On 2027-01-02 the owner decided not to run them: no dedicated test accounts on two independently operated PDSs will be provided. So nobody has recorded, with such accounts, a sign-in, a write, a record from another PDS, a delete, or an arrival time. The same decision covers [OAuth](oauth-live.md) (#61), [the scrobble lifecycle](scrobble-live.md) (#73), [federation](federation-live.md) (#85) and [the product](product-live.md) (#121).
 
-| Area | Current boundary | Work still required |
-| --- | --- | --- |
-| Publication and snapshots | An owned configured namespace enables outbox delivery and account-checked backfills. Fresh DID/PDS discovery authenticates the exact current revision and CID; signatures, CAR hashes and MST membership remain mandatory. | Execute the required flow against the packaged artifact and external dedicated accounts. Current-head proof does not establish historical key intervals. |
-| Relay ingestion | The bounded WSS/TLS adapter exists, but production startup does not run the relay worker. Restored connections are marked disconnected; global indexing remains recovering with `caughtUp=false`. | Implement safe subscription-first coverage, recovery barriers and verified progress, using authenticated historical-event trust or safe current-head recovery. An older rejected event must not advance its checkpoint. |
-| Packaged journeys | The [backend runner](../../scripts/acceptance/backend.py) executes host fixtures and smoke against the supplied executable. It explicitly lists `packaged_flow` and `packaged_recovery` as unexecuted. | Implement and execute both complete journeys described in [packaged acceptance](backend.md). Its default blocked result cannot become a pass merely by supplying credentials. |
-| Live drivers | The [OAuth helper](../../scripts/live/oauth_check.py) collects bounded phase observations. The [federation command](../../scripts/live/federation_check.py) explicitly reports unimplemented live execution. | Implement the complete live federation/backend matrix and obtain independently reviewed evidence. OAuth phase success alone does not close the backend gate. |
-
-These are implementation gaps, distinct from missing operator inputs. An operator-configured driver needs a defined upstream control contract, not only endpoint strings. The packaged recovery case requires a controlled upstream to persist a signed remote commit, hold the response before acknowledgement, expose independently observable state, and release the barrier after the harness kills only its own child. Independent-writer mutations and cleanup must also be controllable and attributable.
-
-The release CLI uses production public-DNS checks, pinned addresses and validated HTTPS/TLS. It has no injected DNS/transport or certificate bypass. Port-zero host fixtures inject the upstream boundary in-process and cannot substitute for the supplied static executable. Full packaged fixtures therefore require reachable controlled public infrastructure with valid TLS and identity/OAuth metadata. Defining and testing that controller is autonomous code work; validating the actual packaged journey requires its deployed infrastructure.
-
-## Missing operator inputs
-
-- An owned production lexicon prefix with reviewable domain ownership evidence.
-- A public HTTPS application/callback origin and an operator-controlled deployment of the candidate executable.
-- Dedicated identities on two independently operated external PDSs, with authenticated identity/PDS metadata and privately supplied authorization material.
-- A supported relay and independently established coverage of both PDSs; a connection or one observed event does not prove complete coverage.
-- Controlled public fixture endpoints and the agreed fault/barrier interface for deterministic packaged kill/restart acceptance.
-
-Local artifact paths, source commits and evidence directories can be supplied from repository receipts; they are not external credential blockers. Tokens, cookies, encryption keys and private signing keys belong in operator-only configuration, not committed evidence.
-
-## Evidence required to close the gate
-
-An independent observer must verify OAuth/session behavior, local and independently authored external writes, follow/feed visibility, exact statistics, deletion, export/disconnect and backup/restore. Fetch remote repository evidence independently of the application's responses and validate identity, signatures, URI/CID/payload and required absence at the verified head. Prove exactly one original record after kill/restart, correct operation/read-model/checkpoint state, and verified restore with the original encryption key. Preserve the public-record and local-disconnect limits described in [account controls](../account-controls.md); local removal is not public repository erasure.
-
-Every accepted inventory entry must name the same packaged SHA256 and exact source commit, timezone-qualified date, executed command, passed result, sanitized dedicated IDs/AT URIs, independent evidence reference and cleanup outcome, with `fixtureOnly:false`. Bind those inputs to the [production digest receipt](backend-production-inputs.json). Follow the [inventory instructions](README.md) and [test contract](../planning/TESTING.md).
+The gates were not weakened to fit this. The verifier still answers **BLOCKED** (exit 2) for the checked-in [inventory](live-evidence.json), which records all five gates as blocked, names what each one lacks, and lists the same seven capabilities as the table below. A blocked gate is neither a pass nor a production failure. `oauth`, `ingest` and `pdsCompat` can be run later with two accounts; `ssrfProbe` and `socketSoak` cannot pass yet, because their acceptance rules for Node are not defined.
 
 ```sh
-python3 scripts/verify_live_evidence.py --artifact <candidate-binary>
-python3 scripts/live/oauth_check.py --phase <requested-phase>
-python3 scripts/live/federation_check.py --live
+python3 scripts/verify_live_evidence.py --node --commit "$COMMIT" --bundle-sha256 "$BUNDLE_SHA256"
 ```
 
-The inventory reader checks metadata and artifact binding; it does not execute or authenticate the referenced live observations. Missing prerequisites must report blocked/nonzero. Do not replace an unexecuted journey with a skipped test, a host fixture result or completed inventory fields.
+Exit 0 means supported evidence is complete, 1 means an attributable recorded live failure, and 2 means evidence or prerequisites are missing. The verifier makes no network request. See the [Node evidence schema](node-live.md).
 
-## Frontend start gate
+## What was proven instead
 
-[MVP.md](../planning/MVP.md) explicitly says, “Do not start frontend implementation before M6.4.” M7.1.1 depends on M6.4.3 and requires `gate_enforcement` to keep an unresolved required live gate blocked. Preact screens, typed client, browser journey and accessibility remain unstarted under that dependency. This is a planning gate, not a claim that frontend code is technically impossible. Do not declare M7 or any milestone complete from this candidate handoff.
+Release: commit `97377e445f63b034568f1de94d4d928cb96d9fe4`, bundle SHA-256 `df2e6102…192c` (in full in the receipt). The bundle installed in production on 2027-01-03 has the same hash.
+
+- **Packaged evidence:** the acceptance gate ran on this commit on 2027-01-03 and passed ([receipt](receipts/node-backend-97377e4-summary.json), [details](backend-node.md)). It uses the repository's own fake PDSs, relay and sign-in server.
+- **Production reads:** on 2027-01-03 the same commit was serving https://music.214510.xyz, and the public pages were read without signing in. This shows what production serves. It does not show who wrote a record or how long it took to arrive.
+
+| Capability named by #109 | Packaged evidence, passed on 2027-01-03 | Production, read on 2027-01-03 |
+| --- | --- | --- |
+| OAuth sign-in | `worker/test/node/bff/devenv-oauth.test.ts`, `worker/test/node/bff/oauth-client.test.ts` | The client metadata and public keys are served: a confidential client (`private_key_jwt`) with DPoP-bound tokens, and no private key in the key set. A sign-in was not observed. |
+| Local write | `scripts/test/node-recovery.test.ts`, `scripts/e2e/scrobbler-e2e.ts` | The newest listen names the scrobbling app that submitted it. The submission itself was not watched. |
+| External write | `worker/test/acceptance/federation.test.ts`, `scripts/test/node-recovery.test.ts` | Not observed. The index reported that it was current and caught up. |
+| Follow and feed | `worker/test/node/journey/follow-journey.test.ts`, `worker/test/acceptance/federation.test.ts` | The public feed and both follow lists answered. The account that was read has no follows, so a follow was not observed. |
+| Statistics | `worker/test/read/stats.test.ts`, `scripts/test/node-recovery.test.ts` | The all-time statistics answered: 122,502 listens, the same number as on the profile, by 201 artists. |
+| Delete and verified absence | `worker/test/acceptance/federation.test.ts`, `scripts/test/node-recovery.test.ts` | Not observed: it needs a write. |
+| Backup and restore | `scripts/test/restore.test.ts` | Not observed: no restore was run on the production database. |
+
+## Operational limits
+
+- **One instance.** The service is one process with one SQLite database. It cannot run as several instances.
+- **The database disk must keep answering.** Database reads block the one process. If it can't report to systemd for 60 seconds, the watchdog kills and restarts it. On 2027-01-03 the disk of the production host was overloaded, and this happened 52 times between 01:01 and 04:55 KST, with the site down in between: 28 of them on the release on this page.
+- **Who can sign in.** Sign-in is restricted by the operator's DID allowlist. Public pages need no sign-in.
+- **Request limits.** An account can make 60 application mutations per minute, and a client IP 120 anonymous public reads per minute, both in fixed one-minute windows. At most 1,024 unacknowledged writes are admitted process-wide, and 128 per client; the next one gets `503 service_busy` with `Retry-After`. See the [API plan](../planning/API.md) and [ADR 0005 §3.6, §5.7 and §8.7](../adr/0005-local-node-host-and-compat-apis.md).
+- **Index coverage.** The index holds the accounts it discovered through the configured Jetstream and relay, and through sign-in. A connected socket or one observed event does not prove that a PDS is covered or that its history is complete. If Jetstream silently leaves an account out, the service gets no signal. An hourly snapshot limits this, but only for accounts that are signed in here.
+- **Public data.** Listens, follows, loves, signed indexing preferences and the export for each account can be read by anyone and copied by other servers. Local actions cannot erase repository records or those copies; see [account controls](../account-controls.md).
+- **Namespace.** The owned namespace is `dev.pythonplayer123.music`. Ownership evidence is the `_lexicon.music.pythonplayer123.dev` TXT record; the schema publication receipt is in [lexicon-publication/README.md](lexicon-publication/README.md). It proves the publication of the namespace, not a working application.

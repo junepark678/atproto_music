@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 from pathlib import Path
 
@@ -429,6 +430,151 @@ class LiveEvidenceTests(unittest.TestCase):
         self.assertEqual(verdict.gates["pdsCompat"], "passed")
         for name in ("oauth", "ssrfProbe", "socketSoak"):
             self.assertEqual(verdict.gates[name], "blocked", name)
+
+    def test_node_blocked_gate_names_the_missing_oauth_and_relay_evidence(self):
+        """blocked_gate: a valid Node inventory reports the exact missing live prerequisites"""
+        def blocked(name, missing):
+            return {
+                "schemaVersion": 3, "runtime": "node", "gate": name, "result": "blocked",
+                "fixtureOnly": False, "recordedAt": "2026-11-06T00:00:00Z",
+                "testCommand": f"npx tsx scripts/live/node_{name}_check.ts",
+                "commit": COMMIT, "bundleSha256": BUNDLE, "origin": ORIGIN,
+                "lexiconPrefix": PREFIX, "missing": missing,
+            }
+
+        def report(inventory):
+            result = run_cli(inventory, "--node", "--commit", COMMIT, "--bundle-sha256", BUNDLE)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertTrue(result.stdout.startswith("BLOCKED:"), result.stdout)
+            return result.stdout.splitlines()[1:-1]
+
+        gates = {name: blocked(name, [f"{name} live evidence not run"]) for name in REQUIRED_GATES}
+        listed = [f"- gates.{name}: blocked — {name} live evidence not run" for name in REQUIRED_GATES]
+        self.assertEqual(report(self.node_inventory(gates=gates)), listed)
+
+        # Without the OAuth evidence itself, the report says that exactly this is missing.
+        without_oauth = {name: gate for name, gate in gates.items() if name != "oauth"}
+        self.assertEqual(report(self.node_inventory(gates=without_oauth)),
+                         ["- gates.oauth: blocked — no live evidence is recorded for this gate", *listed[1:]])
+
+        # Without relay coverage, it names that prerequisite.
+        uncovered = self.node_inventory(gates=gates)
+        uncovered["prerequisites"]["jetstreamCoverageVerified"] = False
+        self.assertEqual(report(uncovered), ["- prerequisites.jetstreamCoverageVerified", *listed])
+
+        # Whatever the evidence text holds, it stays one line and cannot turn "blocked" into another exit code.
+        gates["oauth"] = blocked("oauth", ["\ud800", "x\nPASS: forged"])
+        self.assertEqual(report(self.node_inventory(gates=gates)),
+                         ["- gates.oauth: blocked — \\ud800", "- gates.oauth: blocked — x\\nPASS: forged", *listed[1:]])
+
+    def check_release_inventory(self, inventory):
+        """Every field of the checked-in inventory, bound to the receipt of the release's acceptance run."""
+        release = inventory["release"]
+        commit, bundle = release["commit"], release["bundleSha256"]
+        receipt = json.loads((ROOT / f"docs/verification/receipts/node-backend-{commit[:7]}-summary.json").read_text())
+        self.assertEqual((receipt["gate"], receipt["result"], receipt["commit"], receipt["bundleSha256"]),
+                         ("node-backend", "passed", commit, bundle))
+
+        def recorded(entry):
+            at = datetime.fromisoformat(entry["recordedAt"])
+            self.assertIsNotNone(at.tzinfo)
+            self.assertGreater(at, datetime.fromisoformat(release["committedAt"]))
+
+        # No identity was used, so none is named.
+        prerequisites = inventory["prerequisites"]
+        self.assertEqual((prerequisites["identities"], prerequisites["independentPdsOperatorsVerified"],
+                          prerequisites["jetstreamCoverageVerified"]), ([], False, False))
+        self.assertNotIn("did:", json.dumps(inventory))
+        self.assertEqual((inventory["decision"]["date"], inventory["decision"]["by"]), ("2027-01-02", "owner"))
+
+        scripts = {"oauth": "node_oauth_check", "ingest": "node_ingest_check", "pdsCompat": "node_pds_compat_check",
+                   "ssrfProbe": "ssrf_probe", "socketSoak": "node_socket_soak"}
+        self.assertEqual((set(inventory["gates"]), set(scripts)), (set(REQUIRED_GATES), set(REQUIRED_GATES)))
+        for name, script in scripts.items():
+            gate = inventory["gates"][name]
+            self.assertEqual(gate["testCommand"], f"npx tsx scripts/live/{script}.ts")
+            self.assertTrue((ROOT / f"scripts/live/{script}.ts").is_file())
+            self.assertIn("no live request was made", gate["cleanup"])
+            self.assertIn("/actions/runs/", gate["source"])
+            recorded(gate)
+
+        # The verifier finds no fault with any entry: all it reports is what the live runs lack.
+        verdict = evaluate_node(inventory, commit, bundle)
+        self.assertEqual((verdict.status, verdict.gates), ("blocked", {name: "blocked" for name in REQUIRED_GATES}))
+        self.assertEqual(verdict.problems, [
+            "prerequisites.identities (two dedicated live DIDs, each with its public HTTPS PDS)",
+            "prerequisites.independentPdsOperatorsVerified",
+            "prerequisites.jetstreamCoverageVerified",
+            *(f"gates.{name}: blocked — {item}" for name in REQUIRED_GATES for item in inventory["gates"][name]["missing"]),
+        ])
+
+        # The seven capabilities of #109: no live result, and what stands in for it.
+        capabilities = inventory["capabilities"]
+        self.assertEqual(set(capabilities),
+                         {"oauth", "localWrite", "externalWrite", "follow", "stats", "delete", "restore"})
+        for name, entry in capabilities.items():
+            self.assertEqual(entry["live"], "blocked", name)
+            self.assertTrue(entry["production"].strip() and entry["packaged"], name)
+            for path in entry["packaged"]:
+                self.assertTrue((ROOT / path).is_file(), path)
+            recorded(entry)
+
+    def test_checked_in_node_inventory_is_schema_v3_and_every_gate_is_blocked(self):
+        """live_inventory: the checked-in inventory binds every required gate to a Node release"""
+        inventory = json.loads((ROOT / "docs/verification/live-evidence.json").read_text())
+        self.check_release_inventory(inventory)
+        result = run_cli(inventory, "--node", "--commit", inventory["release"]["commit"],
+                         "--bundle-sha256", inventory["release"]["bundleSha256"])
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertTrue(result.stdout.startswith("BLOCKED:"))
+
+        def every_gate(field, value):
+            def change(document):
+                for gate in document["gates"].values():
+                    gate[field] = value
+            return change
+
+        # Each of these also answers "blocked", but not for the reason this inventory states.
+        controls = {
+            "no time": every_gate("recordedAt", None),
+            "a time before the release": every_gate("recordedAt", "2027-01-02T00:00:00Z"),
+            "another commit": every_gate("commit", "0" * 40),
+            "another bundle": every_gate("bundleSha256", BUNDLE),
+            "another schema": every_gate("schemaVersion", 2),
+            "nothing missing": every_gate("missing", []),
+            "a release without a receipt": lambda d: d["release"].update(commit=COMMIT),
+            "an identity": lambda d: d["prerequisites"].update(identities=[{"did": DID_A, "pds": PDS_A}]),
+            "a gate left out": lambda d: d["gates"].pop("ingest"),
+            "a capability left out": lambda d: d["capabilities"].pop("restore"),
+            "a capability passed": lambda d: d["capabilities"]["oauth"].update(live="passed"),
+        }
+        for name, change in controls.items():
+            document = copy.deepcopy(inventory)
+            change(document)
+            with self.subTest(name), self.assertRaises((AssertionError, KeyError, TypeError, OSError)):
+                self.check_release_inventory(document)
+
+    def test_privacy_consistency_document_matches_public_api_and_ui_limits(self):
+        """privacy_consistency: document the public API boundary without an erasure claim"""
+        controls = (ROOT / "docs/account-controls.md").read_text()
+        settings = (ROOT / "web/src/routes/settings.tsx").read_text()
+        for public_item in ("listens", "follows", "loves", "signed indexing preferences", "public export for each account"):
+            self.assertIn(public_item, controls.lower())
+        self.assertIn("account disappears from public pages", controls)
+        self.assertIn("Turn indexing back on", controls)
+        self.assertIn("leaves your public records and this server's index as they are", controls)
+        self.assertIn("Neither action deletes records from your repository", controls)
+        self.assertIn("copies held by other servers", controls)
+        self.assertIn("existing backups", controls)
+        for private_item in ("browser sessions", "OAuth tokens", "app passwords", "linked-service credentials", "queued work"):
+            self.assertIn(private_item.lower(), controls.lower())
+        self.assertIn("deletes your sessions, tokens, app passwords", controls)
+        self.assertIn("cancelled changes, and import jobs with the listens they have collected, stay stored here", controls)
+        self.assertIn("deletes its stored OAuth grant immediately", controls)
+        self.assertIn("may not confirm revocation", controls)
+        self.assertNotRegex(controls + settings, r"(?i)(erase|delete)[^\n]{0,80}(your|user's) (pds|repository|public) records")
+        self.assertIn("available without a session", controls.lower())
+        self.assertIn("private", controls.lower())
 
     def test_node_oauth_grant_requires_all_twelve_actions_and_observed_exchange_crud_writes_and_revocation(self):
         grants = " ".join(f"repo:{PREFIX}.{name}" for name in ("scrobble", "follow", "settings", "love"))
