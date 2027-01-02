@@ -8,16 +8,17 @@ import { type ScreenServices, ServicesProvider } from '../../src/components/serv
 import type { OutboxOperation } from '../../src/outbox/overlay';
 import { type Session, sessionClient } from '../../src/session/client';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { signIn, stubServer } from '../cookie-session';
 import { DID, example, META, manualServices, mountOwned, ownTest, SESSION, settleRouteImport } from './support';
 
 /** The owner's profile page with every profile read held until the test answers it with a handle. */
 async function mountOwnProfile(signal: AbortSignal) {
-  const held: Array<(handle: string | null) => Promise<void>> = [];
+  const held: Array<(handle: string | null, status?: number) => Promise<void>> = [];
   const app = mountOwned(ownTest(signal), `/u/${DID}`, async (input) => {
     if (!new URL(String(input), 'https://music.test').pathname.endsWith('/profile')) return undefined;
     return new Promise<Response>((resolve) => {
-      held.push(async (handle) => {
-        resolve(Response.json({ ...example<Record<string, unknown>>('profile'), did: DID, handle }));
+      held.push(async (handle, status = 200) => {
+        resolve(Response.json({ ...example<Record<string, unknown>>('profile'), did: DID, handle }, { status }));
         await new Promise((done) => setTimeout(done, 20));
       });
     });
@@ -143,6 +144,21 @@ describe('web/test/routes/profile.test.tsx', () => {
     expect(root.textContent).not.toContain('former.test');
     await held[2]!('current.test');
     expect(heading()).toBe('@current.test');
+    cleanup();
+  });
+
+  it('the owner’s heading is neutral after a session replacement until a current answer arrives', async ({
+    signal,
+  }) => {
+    const { state, held, heading, cleanup } = await mountOwnProfile(signal);
+    await held[0]!('former.test');
+    await held[1]!('former.test');
+    expect(heading()).toBe('@former.test');
+    setSession(state, { ...SESSION, handle: null, csrfToken: 'csrf-refreshed' });
+    await vi.waitFor(() => expect(held).toHaveLength(3));
+    expect(heading()).toBe('Profile');
+    await held[2]!(null, 503);
+    expect(heading()).toBe('Profile');
     cleanup();
   });
 
@@ -351,9 +367,8 @@ describe('web/test/routes/profile.test.tsx', () => {
     const owner = ownTest(signal);
     sessionStorage.clear();
     sessionClient().unauthorized();
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const path = decodeURIComponent(new URL(String(input), 'https://music.test').pathname);
-      if (path === '/api/v1/auth/session') return Response.json(SESSION);
       if (path === `/api/v1/follows/${bob}`) {
         writes.push({ method: init.method ?? '', key: new Headers(init.headers).get('Idempotency-Key') ?? '' });
         recordState = 'unknown';
@@ -392,7 +407,7 @@ describe('web/test/routes/profile.test.tsx', () => {
       },
       services,
     );
-    app.state.session.value = SESSION;
+    await signIn(SESSION, app.state);
     await settleRouteImport();
     const status = () => app.root.querySelector('.follow-status')?.textContent;
     const buttons = () => [...app.root.querySelectorAll<HTMLButtonElement>('.follow-control button')];

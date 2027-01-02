@@ -4,6 +4,7 @@ import type { Credentials } from '../../src/api/account';
 import SettingsCredentials from '../../src/routes/settings-credentials';
 import type { Session } from '../../src/session/client';
 import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { signIn, stubServer } from '../cookie-session';
 
 const alice: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -55,7 +56,7 @@ const KINDS = [
 ];
 
 /** Holds every credentials read and every mutation until the test settles it. */
-function mount() {
+async function mount() {
   const reads: Array<(response: Response) => Promise<void>> = [];
   const creates: typeof reads = [];
   const revokes: typeof reads = [];
@@ -66,16 +67,15 @@ function mount() {
         await new Promise((done) => setTimeout(done, 20));
       });
     });
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(alice);
     if (path === '/api/v1/account/credentials') return hold(reads);
     if (/^\/api\/v1\/account\/(app-passwords|listenbrainz-tokens|lastfm-apps)$/.test(path)) return hold(creates);
     if (/^\/api\/v1\/account\/(app-passwords|listenbrainz-tokens|lastfm-sessions)\//.test(path)) return hold(revokes);
     throw new Error(`unexpected request ${path}`);
   });
   const state = createAppState();
-  setSession(state, alice);
+  await signIn(alice, state);
   const root = document.createElement('div');
   render(
     <AppStateContext.Provider value={state}>
@@ -114,13 +114,13 @@ function mount() {
 afterEach(() => vi.unstubAllGlobals());
 
 it('hides the previous account’s credentials when the replacement account’s request fails', async () => {
-  const { root, state, reads, loading, alert, unmount } = mount();
+  const { root, state, reads, loading, alert, unmount } = await mount();
   await vi.waitFor(() => expect(reads).toHaveLength(1));
   await reads[0]!(Response.json(credentials('alice')));
   for (const label of ['alice-password', 'alice-token', 'alice-app', 'alice-client'])
     expect(root.textContent).toContain(label);
 
-  setSession(state, bob);
+  await signIn(bob, state);
   await vi.waitFor(() => expect(reads).toHaveLength(2));
   expect(root.textContent).not.toContain('alice-');
   expect(loading()).not.toBeNull();
@@ -133,9 +133,9 @@ it('hides the previous account’s credentials when the replacement account’s 
 
 it('ignores credentials responses and failures that belong to an earlier session', async () => {
   for (const late of [() => Response.json(credentials('alice')), unavailable]) {
-    const { root, state, reads, alert, unmount } = mount();
+    const { root, state, reads, alert, unmount } = await mount();
     await vi.waitFor(() => expect(reads).toHaveLength(1));
-    setSession(state, bob);
+    await signIn(bob, state);
     await vi.waitFor(() => expect(reads).toHaveLength(2));
     await reads[1]!(Response.json(credentials('bob')));
     await reads[0]!(late());
@@ -148,7 +148,7 @@ it('ignores credentials responses and failures that belong to an earlier session
 
 it('keeps a failed action of the previous account away from the next account’s own result', async () => {
   for (const nextRead of [() => Response.json(credentials('bob')), unavailable]) {
-    const { root, state, reads, creates, alert, loading, unmount } = mount();
+    const { root, state, reads, creates, alert, loading, unmount } = await mount();
     await vi.waitFor(() => expect(reads).toHaveLength(1));
     await reads[0]!(Response.json(credentials('alice')));
     const input = root.querySelector<HTMLInputElement>('#credential-label')!;
@@ -158,7 +158,7 @@ it('keeps a failed action of the previous account away from the next account’s
     root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await vi.waitFor(() => expect(creates).toHaveLength(1));
 
-    setSession(state, bob);
+    await signIn(bob, state);
     await vi.waitFor(() => expect(reads).toHaveLength(2));
     await reads[1]!(nextRead());
     const loadFailed = alert() !== null;
@@ -171,7 +171,7 @@ it('keeps a failed action of the previous account away from the next account’s
 });
 
 it('shows loading only while a credentials request is pending', async () => {
-  const { root, reads, loading, alert, retry, unmount } = mount();
+  const { root, reads, loading, alert, retry, unmount } = await mount();
   expect(loading()).not.toBeNull();
   await vi.waitFor(() => expect(reads).toHaveLength(1));
   await reads[0]!(unavailable());
@@ -194,20 +194,20 @@ it('shows loading only while a credentials request is pending', async () => {
 });
 
 /** Publishes a session, waits for the page to ask for its credentials and answers with them. */
-async function enter(page: ReturnType<typeof mount>, session: Session) {
+async function enter(page: Awaited<ReturnType<typeof mount>>, session: Session) {
   const before = page.reads.length;
-  setSession(page.state, session);
+  await signIn(session, page.state);
   await vi.waitFor(() => expect(page.reads).toHaveLength(before + 1));
   await page.reads[before]!(Response.json(credentials(session.username)));
   expect(page.root.textContent).toContain(`${session.username}-password`);
 }
 
-const signedOut = (page: ReturnType<typeof mount>) =>
+const signedOut = (page: Awaited<ReturnType<typeof mount>>) =>
   vi.waitFor(() => expect(page.root.textContent).toContain('Sign in to manage credentials.'));
 
 for (const { kind, input, created } of KINDS) {
   const showSecret = async () => {
-    const page = mount();
+    const page = await mount();
     await vi.waitFor(() => expect(page.reads).toHaveLength(1));
     await page.reads[0]!(Response.json(credentials('alice')));
     await page.submit(input);
@@ -220,7 +220,7 @@ for (const { kind, input, created } of KINDS) {
   };
 
   it(`drops a shown ${kind} for good when its session ends or is replaced`, async () => {
-    const departures: Array<(page: ReturnType<typeof mount>) => Promise<void>> = [
+    const departures: Array<(page: Awaited<ReturnType<typeof mount>>) => Promise<void>> = [
       (page) => enter(page, bob),
       async (page) => {
         setSession(page.state, null);
@@ -247,7 +247,7 @@ for (const { kind, input, created } of KINDS) {
   it(`never shows a ${kind} whose create finishes after its session`, async () => {
     for (const away of [null, bob])
       for (const finish of ['away', 'back'] as const) {
-        const page = mount();
+        const page = await mount();
         await vi.waitFor(() => expect(page.reads).toHaveLength(1));
         await page.reads[0]!(Response.json(credentials('alice')));
         await page.submit(input);
@@ -268,7 +268,7 @@ for (const { kind, input, created } of KINDS) {
   });
 
   it(`keeps a ${kind}, its pending create and the list when the same session is published again`, async () => {
-    const page = mount();
+    const page = await mount();
     await vi.waitFor(() => expect(page.reads).toHaveLength(1));
     await page.reads[0]!(Response.json(credentials('alice')));
     const republish = async (expiresAt: string) => {
@@ -293,7 +293,7 @@ for (const { kind, input, created } of KINDS) {
 }
 
 it('a late create of the previous account neither reads credentials for the next account nor reports an error', async () => {
-  const page = mount();
+  const page = await mount();
   await vi.waitFor(() => expect(page.reads).toHaveLength(1));
   await page.reads[0]!(Response.json(credentials('alice')));
   await page.submit('#credential-label');
@@ -307,7 +307,7 @@ it('a late create of the previous account neither reads credentials for the next
 });
 
 it('a pending action disables only its own session’s buttons, and its end does not enable another session’s', async () => {
-  const page = mount();
+  const page = await mount();
   const allDisabled = () => page.revokeButtons().map((button) => button.disabled);
   await vi.waitFor(() => expect(page.reads).toHaveLength(1));
   await page.reads[0]!(Response.json(credentials('alice')));
@@ -331,24 +331,24 @@ it('a pending action disables only its own session’s buttons, and its end does
 });
 
 it('a failed action’s error ends with its session and does not return with the account', async () => {
-  const page = mount();
+  const page = await mount();
   await vi.waitFor(() => expect(page.reads).toHaveLength(1));
   await page.reads[0]!(Response.json(credentials('alice')));
   await page.submit('#credential-label');
   await vi.waitFor(() => expect(page.creates).toHaveLength(1));
   await page.creates[0]!(unavailable());
   expect(page.alert()).not.toBeNull();
-  setSession(page.state, bob);
+  await signIn(bob, page.state);
   await vi.waitFor(() => expect(page.reads).toHaveLength(2));
   expect(page.alert()).toBeNull();
-  setSession(page.state, alice);
+  await signIn(alice, page.state);
   await vi.waitFor(() => expect(page.reads).toHaveLength(3));
   expect(page.alert()).toBeNull();
   page.unmount();
 });
 
 it('a credentials read that was already pending does not clear a failed action’s error', async () => {
-  const page = mount();
+  const page = await mount();
   await vi.waitFor(() => expect(page.reads).toHaveLength(1));
   await page.submit('#credential-label');
   await vi.waitFor(() => expect(page.creates).toHaveLength(1));
@@ -361,7 +361,7 @@ it('a credentials read that was already pending does not clear a failed action�
 });
 
 it('starts one action at a time, so no secret is replaced before it is shown', async () => {
-  const page = mount();
+  const page = await mount();
   await vi.waitFor(() => expect(page.reads).toHaveLength(1));
   await page.reads[0]!(Response.json(credentials('alice')));
   await page.submit('#credential-label');

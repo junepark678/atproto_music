@@ -14,6 +14,7 @@
 // MVP journey never uses; bob (pds2.test, one seeded scrobble) is the
 // account she follows. Each test has its own browser context.
 
+import { SESSION_DID_HEADER } from '@atmusic/core/api-types';
 import AxeBuilder from '@axe-core/playwright';
 import type { APIRequestContext, Locator, Page } from '@playwright/test';
 import profile from '../../api/examples/profile.json' with { type: 'json' };
@@ -246,10 +247,12 @@ test('long verified handles fit signed-in screens on a narrow phone', async ({ p
 
 /** Serves populated settings subpages whose user-chosen names are `name`, one unbroken word. */
 async function populateSettings(page: Page, name: string): Promise<void> {
+  const headers = { [SESSION_DID_HEADER]: carol.did };
   const createdAt = '2026-01-15T12:00:00Z';
   const credential = { id: 'credential-1', label: name, createdAt, lastUsedAt: null };
   await page.route('**/api/v1/account/credentials', (route) =>
     route.fulfill({
+      headers,
       json: {
         appPasswords: [credential],
         listenbrainzTokens: [credential],
@@ -260,6 +263,7 @@ async function populateSettings(page: Page, name: string): Promise<void> {
   );
   await page.route('**/api/v1/links', (route) =>
     route.fulfill({
+      headers,
       json: {
         items: [
           {
@@ -279,6 +283,7 @@ async function populateSettings(page: Page, name: string): Promise<void> {
   );
   await page.route('**/api/v1/imports', (route) =>
     route.fulfill({
+      headers,
       json: {
         items: [
           {

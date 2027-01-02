@@ -874,9 +874,16 @@ export class ApiClient {
     );
   }
 
-  nowPlayingFeed(o?: CallOptions): Promise<NowPlayingFeed> {
+  nowPlayingFeed(expectedDid: Did, o?: CallOptions): Promise<NowPlayingFeed> {
     return this.#call(
-      { method: 'GET', path: '/api/v1/feed/now-playing', expect: 200, decode: nowPlayingFeed, noStore: true },
+      {
+        method: 'GET',
+        path: '/api/v1/feed/now-playing',
+        expect: 200,
+        decode: nowPlayingFeed,
+        noStore: true,
+        expectedDid,
+      },
       o,
     );
   }
@@ -1091,7 +1098,7 @@ export class ApiClient {
     );
   }
 
-  operation(id: string, o?: CallOptions): Promise<ServerOperationDto> {
+  operation(id: string, expectedDid: Did, o?: CallOptions): Promise<ServerOperationDto> {
     return this.#call(
       {
         method: 'GET',
@@ -1100,6 +1107,7 @@ export class ApiClient {
         decode: serverOperation,
         credentials: 'same-origin',
         noStore: true,
+        expectedDid,
       },
       o,
     );

@@ -3,7 +3,8 @@ import { followRkey } from '@atmusic/core/record-key';
 import { createWriteIntent, getOperation, type ServerOperation, type WriteIntent, writes } from '../api/writes';
 import type { OutboxOperation } from '../outbox/overlay';
 import type { Session } from '../session/client';
-import { sessionFetch } from '../session/client';
+import { sessionClient, sessionFetch } from '../session/client';
+import { mayRead, RefreshLane } from './refresh-lane';
 
 type Listener = () => void;
 function localKind(kind: ServerOperation['kind']): OutboxOperation['kind'] {
@@ -29,6 +30,8 @@ export class OutboxService {
   #controllers = new Set<AbortController>();
   #sequence = 0;
   #stopped = false;
+  // Screens come and go while the service stays, so the service owns the overlap guard.
+  #refreshes = new RefreshLane(() => this.#readOperations());
   #pendingScrobble: { body: string; intent: WriteIntent } | null = null;
 
   constructor(session: Session, prefix: string) {
@@ -53,10 +56,15 @@ export class OutboxService {
   }
   subscribe(listener: Listener): () => void {
     this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+    return () => {
+      this.#listeners.delete(listener);
+      // Nobody is left to hear a queued refresh. One in flight still serves a remount.
+      if (this.#listeners.size === 0) this.#refreshes.cancel();
+    };
   }
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#refreshes.cancel();
     for (const controller of this.#controllers) controller.abort();
     this.#controllers.clear();
   }
@@ -109,8 +117,13 @@ export class OutboxService {
     );
   }
 
-  async refresh(): Promise<void> {
-    if (this.#stopped) return;
+  /** Joins the refresh in flight; `returned` asks for one that started since the user came back. */
+  refresh(returned = false): Promise<void> {
+    return returned ? this.#refreshes.catchUp() : this.#refreshes.poll();
+  }
+
+  async #readOperations(): Promise<void> {
+    if (this.#stopped || !this.#isCurrent()) return;
     const before = new Map(this.#rows.map((row) => [row.id, this.#refreshKey(row)]));
     const pending = this.#rows.filter(
       (row) => row.state === 'queued' || row.state === 'running' || row.state === 'published',
@@ -120,7 +133,8 @@ export class OutboxService {
         const controller = new AbortController();
         this.#controllers.add(controller);
         try {
-          const server = await getOperation(row.id, controller.signal);
+          const server = await getOperation(row.id, this.did, controller.signal);
+          if (!this.#isCurrent()) return;
           if (server.state === 'failed' || server.state === 'blocked' || server.state === 'cancelled') {
             row.state = 'failed';
             row.failureCode = server.error ?? server.state;
@@ -137,7 +151,7 @@ export class OutboxService {
               // the completion signal for these settings writes.
               row.state = 'indexed';
               row.dueAt = null;
-            } else if (row.uri) {
+            } else if (row.uri && mayRead()) {
               try {
                 const status = await sessionFetch(`/api/v1/records/status?uri=${encodeURIComponent(row.uri)}`, {
                   credentials: 'same-origin',
@@ -146,6 +160,7 @@ export class OutboxService {
                 });
                 if (status.ok) {
                   const record = (await status.json()) as { state: string; reason?: string };
+                  if (!this.#isCurrent()) return;
                   if (
                     row.kind === 'scrobble_delete' || row.kind === 'follow_delete' || row.kind === 'settings_delete'
                       ? record.state === 'absent'
@@ -178,6 +193,11 @@ export class OutboxService {
       this.#persist();
       this.#notify();
     }
+  }
+
+  /** Whether the session this outbox was opened in is still signed in. */
+  #isCurrent(): boolean {
+    return sessionClient().current()?.csrfToken === this.session.csrfToken;
   }
 
   #refreshKey(row: OutboxOperation): string {

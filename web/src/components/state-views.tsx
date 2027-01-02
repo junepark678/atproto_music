@@ -45,6 +45,11 @@ export function ErrorState({ title, error, onRetry, retryLabel = 'Try again' }: 
   );
 }
 
+/** Why the last action failed. It stays until the next action or until it is dismissed, whatever is read meanwhile. */
+export function ActionError({ onDismiss, ...props }: { title: string; error: unknown; onDismiss: () => void }) {
+  return <ErrorState {...props} onRetry={onDismiss} retryLabel="Dismiss" />;
+}
+
 const STATE_TEXT: Record<Indexing['state'], string> = {
   current: 'The index is catching up',
   recovering: 'The index is recovering',

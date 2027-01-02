@@ -21,6 +21,35 @@
   margin: 0 0 0.25rem;
 }
 
+[inert] {
+  visibility: hidden;
+}
+
+.private-part {
+  display: contents;
+}
+
+/* Takes its own space above the public content, and stays in view wherever the page was scrolled to. */
+.public-screen-notice {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+}
+
+/* Takes no space, and stays in view wherever the page was scrolled to. */
+.session-gate-notice {
+  position: sticky;
+  z-index: 1;
+  top: 1rem;
+  height: 0;
+}
+
+.session-gate-notice > * {
+  position: absolute;
+  right: 0;
+  left: 0;
+}
+
 .tabs {
   display: flex;
   flex-wrap: wrap;

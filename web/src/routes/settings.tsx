@@ -33,12 +33,15 @@ export default function Settings() {
   const session = state.session.value;
   const [signedOut, setSignedOut] = useState(false);
   useSessionHandle();
+  useEffect(() => {
+    if (session !== null) setSignedOut(false);
+  }, [session]);
 
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Settings</h1>
       <SettingsNav />
-      {signedOut ? (
+      {signedOut && session === null ? (
         <p role="status" data-state="signed-out">
           You have signed out. This browser no longer holds your server session.
         </p>
@@ -127,7 +130,7 @@ function AccountSection({ did, onSignedOut }: { did: Did; onSignedOut(): void })
 
   useEffect(() => {
     let live = true;
-    getAccount().then(
+    getAccount(did).then(
       (account) => {
         if (live) setShareNowPlayingState(account.shareNowPlaying);
       },
@@ -146,8 +149,8 @@ function AccountSection({ did, onSignedOut }: { did: Did; onSignedOut(): void })
     try {
       const result = await setShareNowPlaying(enabled, did);
       setShareNowPlayingState(result.shareNowPlaying);
-    } catch {
-      setShareError('Your sharing setting could not be saved.');
+    } catch (error) {
+      setShareError(`Your sharing setting could not be saved. ${describeFailure(error)}`);
     } finally {
       setSavingShare(false);
     }
@@ -175,10 +178,12 @@ function AccountSection({ did, onSignedOut }: { did: Did; onSignedOut(): void })
     setSigningOut(true);
     setSignOutError(null);
     try {
-      await services.closeOutbox();
       const port = await services.session();
       await port.signOut();
-      if (state.session.value === null) onSignedOut();
+      // Another account may have signed in meanwhile, and the open outbox is then its own.
+      if (state.session.value !== null) return;
+      onSignedOut();
+      await services.closeOutbox();
     } catch (error) {
       setSignOutError(describeFailure(error));
     } finally {

@@ -104,13 +104,14 @@ function hides(op: OutboxOperation): boolean {
 /**
  * Merges `owner`'s outbox over a page of scrobbles (a history page or a feed
  * page). `includePending` (default true) adds the local creates; pass false
- * on pages after the first.
+ * on pages after the first. `showHidden` keeps the rows that a delete hides,
+ * for the page as everyone else sees it.
  */
 export function overlayScrobbles(
   page: readonly Scrobble[],
   ops: readonly OutboxOperation[],
   owner: Did,
-  options: { includePending?: boolean } = {},
+  options: { includePending?: boolean; showHidden?: boolean } = {},
 ): ScrobbleOverlay {
   const latest = latestByUri(ops, owner);
   const items: OverlaidScrobble[] = [];
@@ -119,7 +120,7 @@ export function overlayScrobbles(
   for (const scrobble of page) {
     onPage.add(scrobble.uri);
     const op = scrobble.did === owner ? latest.get(scrobble.uri) : undefined;
-    if (op !== undefined && hides(op)) {
+    if (op !== undefined && hides(op) && !options.showHidden) {
       hidden.push(scrobble.uri);
       continue;
     }

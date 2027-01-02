@@ -5,7 +5,9 @@ import type { Link } from '../../src/api/account';
 import { formatLocalTime } from '../../src/components/format';
 import SettingsLinks from '../../src/routes/settings-links';
 import type { Session } from '../../src/session/client';
-import { AppStateContext, createAppState, setSession } from '../../src/state/store';
+import { AppStateContext, createAppState } from '../../src/state/store';
+import { signIn, stubServer, watchReturns } from '../cookie-session';
+import { settle } from '../settle';
 
 const session: Session = {
   did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa',
@@ -31,9 +33,10 @@ function link(overrides: Partial<Link> = {}): Link {
   };
 }
 
-function mount() {
+async function mount() {
   const state = createAppState();
-  setSession(state, session);
+  await signIn(session, state);
+  watchReturns();
   const root = document.createElement('div');
   render(
     <AppStateContext.Provider value={state}>
@@ -47,12 +50,11 @@ function mount() {
 function stubLinks(initial: Link[], options: { failPatch?: boolean } = {}) {
   const requests: Array<{ path: string; method: string; body?: unknown }> = [];
   let links = initial;
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     const method = init.method ?? 'GET';
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
     requests.push({ path, method, ...(body === undefined ? {} : { body }) });
-    if (path === '/api/v1/auth/session' && method === 'GET') return Response.json(session);
     if (path === '/api/v1/links' && method === 'GET') return Response.json({ items: links });
     const patchMatch = /^\/api\/v1\/links\/([^/]+)$/.exec(path);
     if (patchMatch && method === 'PATCH') {
@@ -100,7 +102,7 @@ it('renders sync state, backfill progress, local time and PATCHes each setting t
       },
     }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.textContent).toContain('Sending history: 1,240 of 3,000'));
 
   expect(root.textContent).toContain('Active');
@@ -153,7 +155,7 @@ it('shows reconnect guidance and scrubs DIDs from the server error', async () =>
       },
     }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.textContent).toContain('Reconnect your account to keep importing.'));
   expect(root.textContent).toContain('Needs reconnect');
   expect(root.textContent).toContain('Syncing with ListenBrainz stopped after an error.');
@@ -174,7 +176,7 @@ it('shows known sync-error advice in plain words for each service', async () => 
       lastError: 'Unable to sync alice@example.test with token=hidden',
     }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(5));
   expect(root.textContent).toContain('Last.fm disconnected this app. Reconnect to resume syncing.');
   expect(root.textContent).toContain('ListenBrainz disconnected this app. Reconnect to resume syncing.');
@@ -193,7 +195,7 @@ it('uses fixed service guidance for unsupported errors without exposing their co
     link({ id: 'quoted-token', lastError: 'Unable to sync {"token":"example-secret-1234567890"}' }),
     link({ id: 'unknown-code', lastError: 'E_UPSTREAM_UNKNOWN' }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(2));
   expect(root.textContent).toContain('Syncing with ListenBrainz stopped after an error.');
   expect(root.textContent).not.toContain('example-secret');
@@ -208,7 +210,7 @@ it('treats terminal forward failures on active DTOs as errors, while retaining r
     link({ id: 'permanent', service: 'lastfm', lastError: 'lastfm_error_6' }),
     link({ id: 'temporary', service: 'lastfm', lastError: 'lastfm_error_11' }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(3));
   const cards = [...root.querySelectorAll('.link-card')];
   expect(cards[0]!.querySelector('.link-status-pill')?.textContent).toBe('Error');
@@ -250,7 +252,7 @@ it('describes app authorization, service sync reset, and skipped history recover
       },
     }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(3));
   expect(root.textContent).toContain('This app needs permission to write to your account. Sign in again');
   expect(root.textContent).toContain('turn importing off and on to restart sync');
@@ -262,17 +264,16 @@ it('describes app authorization, service sync reset, and skipped history recover
 it('does not let failed PATCH recovery restore an error after a newer successful PATCH', async () => {
   const pendingLists: Array<(response: Response) => void> = [];
   const pendingPatches: Array<(response: Response) => void> = [];
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     const method = init.method ?? 'GET';
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links' && method === 'GET')
       return await new Promise<Response>((resolve) => pendingLists.push(resolve));
     if (path === '/api/v1/links/link-1' && method === 'PATCH')
       return await new Promise<Response>((resolve) => pendingPatches.push(resolve));
     throw new Error(`unexpected request ${method} ${path}`);
   });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(pendingLists).toHaveLength(1));
   pendingLists[0]!(Response.json({ items: [link()] }));
   await vi.waitFor(() => expect(root.querySelector('.link-card')).not.toBeNull());
@@ -288,11 +289,12 @@ it('does not let failed PATCH recovery restore an error after a newer successful
   toggle();
   await vi.waitFor(() => expect(pendingPatches).toHaveLength(2));
   pendingPatches[1]!(Response.json(link({ forwardScrobbles: true })));
-  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
-  pendingLists[2]!(Response.json({ items: [link()] }));
   await vi.waitFor(() => expect(root.querySelector('[role="alert"]')).toBeNull());
-  pendingLists[1]!(Response.json({ items: [link()] }));
-  await Promise.resolve();
+  pendingLists[1]!(Response.json({ items: [link({ remoteUser: 'before the newer PATCH' })] }));
+  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
+  expect(root.textContent).not.toContain('before the newer PATCH');
+  pendingLists[2]!(Response.json({ items: [link()] }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
   expect(root.querySelector('[role="alert"]')).toBeNull();
   expect(root.textContent).toContain('sync settings updated.');
   unmount();
@@ -304,10 +306,9 @@ it('keeps failed add and unlink errors after authoritative reconciliation', asyn
     let reconciled = false;
     let finishReconcile!: (response: Response) => void;
     vi.stubGlobal('confirm', () => true);
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const path = new URL(String(input), 'https://music.test').pathname;
       const method = init.method ?? 'GET';
-      if (path === '/api/v1/auth/session') return Response.json(session);
       if (path === '/api/v1/links' && method === 'GET') {
         lists++;
         if (lists > 1)
@@ -325,7 +326,7 @@ it('keeps failed add and unlink errors after authoritative reconciliation', asyn
         return Response.json({ error: 'failed' }, { status: 502 });
       throw new Error(`unexpected request ${method} ${path}`);
     });
-    const { root, unmount } = mount();
+    const { root, unmount } = await mount();
     await vi.waitFor(() => expect(lists).toBeGreaterThan(0));
     if (action === 'add') {
       const input = root.querySelector<HTMLInputElement>('#listenbrainz-token')!;
@@ -349,9 +350,8 @@ it('keeps failed add and unlink errors after authoritative reconciliation', asyn
 it('keeps a pending Last.fm authorization current across visibility polls and releases busy', async () => {
   let finishStart!: (response: Response) => void;
   let listCount = 0;
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links') {
       listCount++;
       return Response.json({ items: [] });
@@ -362,7 +362,7 @@ it('keeps a pending Last.fm authorization current across visibility polls and re
       });
     throw new Error(`unexpected request ${init.method ?? 'GET'} ${path}`);
   });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
   await vi.waitFor(() => expect(root.textContent).toContain('Connect Last.fm'));
   await vi.waitFor(() => expect(listCount).toBe(1));
@@ -383,17 +383,16 @@ it('keeps a pending Last.fm authorization current across visibility polls and re
 
 it('hides committed owner data immediately while a replacement session loads', async () => {
   const pending: Array<(response: Response) => void> = [];
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links') return await new Promise<Response>((resolve) => pending.push(resolve));
     throw new Error(`unexpected request ${path}`);
   });
-  const { root, state, unmount } = mount();
+  const { root, state, unmount } = await mount();
   await vi.waitFor(() => expect(pending).toHaveLength(1));
   pending[0]!(Response.json({ items: [link({ remoteUser: 'old-owner-private' })] }));
   await vi.waitFor(() => expect(root.textContent).toContain('old-owner-private'));
-  setSession(state, { ...session, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb', handle: 'bob.test', username: 'bob' });
+  await signIn({ ...session, did: 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb', handle: 'bob.test', username: 'bob' }, state);
   await vi.waitFor(() => expect(pending).toHaveLength(2));
   expect(root.textContent).not.toContain('old-owner-private');
   expect(root.querySelector('.link-card')).toBeNull();
@@ -465,7 +464,7 @@ it('shows terminal sync failures, transient holds, and independent backfill erro
       },
     }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(6));
   const cards = [...root.querySelectorAll<HTMLElement>('.link-card')];
   expect(cards[0]!.querySelector('.link-status-pill')?.textContent).toBe('Error');
@@ -487,7 +486,7 @@ it('shows terminal sync failures, transient holds, and independent backfill erro
 
 it('keeps action errors announced as alerts', async () => {
   const requests = stubLinks([link()], { failPatch: true });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(1));
   const label = [...root.querySelectorAll('label')].find(
@@ -507,7 +506,7 @@ it('supports older responses without sync metadata and shows limits only for Las
     link({ id: 'lastfm-link', service: 'lastfm', remoteUser: 'last-user' }),
     link({ id: 'lb-link', service: 'listenbrainz', remoteUser: 'lb-user' }),
   ]);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(2));
   expect(root.textContent?.match(/Not yet/g)).toHaveLength(2);
   expect(root.querySelector('progress')).toBeNull();
@@ -524,10 +523,9 @@ it('ignores a poll that began before a successful settings mutation', async () =
   const pendingLists: Array<(value: Response) => void> = [];
   let finishPatch!: (value: Response) => void;
   const old = link();
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     const method = init.method ?? 'GET';
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links' && method === 'GET')
       return await new Promise<Response>((resolve) => pendingLists.push(resolve));
     if (path === '/api/v1/links/link-1' && method === 'PATCH')
@@ -536,7 +534,7 @@ it('ignores a poll that began before a successful settings mutation', async () =
       });
     throw new Error(`unexpected request ${method} ${path}`);
   });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   await vi.waitFor(() => expect(pendingLists).toHaveLength(1));
   pendingLists[0]!(Response.json({ items: [old] }));
@@ -550,11 +548,13 @@ it('ignores a poll that began before a successful settings mutation', async () =
   input.dispatchEvent(new Event('change', { bubbles: true }));
   await vi.waitFor(() => expect(finishPatch).toBeTypeOf('function'));
   finishPatch(Response.json({ ...old, forwardScrobbles: false }));
-  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
-  pendingLists[2]!(Response.json({ items: [{ ...old, forwardScrobbles: false }] }));
-  await vi.waitFor(() => expect(input.checked).toBe(false));
+  await vi.waitFor(() => expect(root.textContent).toContain('sync settings updated.'));
   pendingLists[1]!(Response.json({ items: [old] }));
-  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false));
+  await vi.waitFor(() => expect(pendingLists).toHaveLength(3));
+  expect(root.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+  pendingLists[2]!(Response.json({ items: [{ ...old, forwardScrobbles: false }] }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(root.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
   unmount();
 });
 
@@ -562,10 +562,9 @@ it('does not let an earlier poll erase a newly added link', async () => {
   let links: Link[] = [];
   let listCount = 0;
   let finishPoll!: (response: Response) => void;
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     const method = init.method ?? 'GET';
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links' && method === 'GET') {
       listCount++;
       if (listCount === 2)
@@ -580,7 +579,7 @@ it('does not let an earlier poll erase a newly added link', async () => {
     }
     throw new Error(`unexpected request ${method} ${path}`);
   });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   await vi.waitFor(() => expect(root.textContent).toContain('No music services are connected.'));
   document.dispatchEvent(new Event('visibilitychange'));
@@ -600,10 +599,9 @@ it('does not let an earlier poll restore a link after unlink', async () => {
   let listCount = 0;
   let finishPoll!: (response: Response) => void;
   vi.stubGlobal('confirm', () => true);
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+  stubServer(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const path = new URL(String(input), 'https://music.test').pathname;
     const method = init.method ?? 'GET';
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links' && method === 'GET') {
       listCount++;
       if (listCount === 2)
@@ -618,7 +616,7 @@ it('does not let an earlier poll restore a link after unlink', async () => {
     }
     throw new Error(`unexpected request ${method} ${path}`);
   });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(1));
   document.dispatchEvent(new Event('visibilitychange'));
@@ -633,40 +631,41 @@ it('does not let an earlier poll restore a link after unlink', async () => {
   unmount();
 });
 
-it('does not let an older list error replace a newer successful refresh', async () => {
+it('drops a list error once the read that follows it succeeds', async () => {
   const pending: Array<{ resolve: (value: Response) => void; reject: (error: Error) => void }> = [];
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links')
       return await new Promise<Response>((resolve, reject) => pending.push({ resolve, reject }));
     throw new Error(`unexpected request ${path}`);
   });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   await vi.waitFor(() => expect(pending).toHaveLength(1));
   document.dispatchEvent(new Event('visibilitychange'));
-  await vi.waitFor(() => expect(pending.length).toBeGreaterThan(1));
-  pending[pending.length - 1]!.resolve(Response.json({ items: [link()] }));
-  await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(1));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(pending).toHaveLength(1);
   pending[0]!.reject(new Error('old list failed'));
-  await vi.waitFor(() => expect(root.querySelector('[role="alert"]')).toBeNull());
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  await vi.waitFor(() => expect(root.querySelector('[role="alert"]')).not.toBeNull());
+  pending[1]!.resolve(Response.json({ items: [link()] }));
+  await vi.waitFor(() => expect(root.querySelectorAll('.link-card')).toHaveLength(1));
+  expect(root.querySelector('[role="alert"]')).toBeNull();
   expect(root.textContent).toContain('ListenBrainz');
   unmount();
 });
 
 it('applies the newest valid later poll', async () => {
   let listCount = 0;
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links') {
       listCount++;
       return Response.json({ items: [link({ remoteUser: listCount === 1 ? 'first result' : 'new poll result' })] });
     }
     throw new Error(`unexpected request ${path}`);
   });
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   await vi.waitFor(() => expect(root.textContent).toContain('first result'));
   document.dispatchEvent(new Event('visibilitychange'));
@@ -677,13 +676,12 @@ it('applies the newest valid later poll', async () => {
 
 it('fences list responses on unmount and owner-session change', async () => {
   const pending: Array<(value: Response) => void> = [];
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links') return await new Promise<Response>((resolve) => pending.push(resolve));
     throw new Error(`unexpected request ${path}`);
   });
-  const { root, state, unmount } = mount();
+  const { root, state, unmount } = await mount();
   await vi.waitFor(() => expect(pending).toHaveLength(1));
   const nextOwner: Session = {
     ...session,
@@ -691,7 +689,7 @@ it('fences list responses on unmount and owner-session change', async () => {
     handle: 'bob.test',
     username: 'bob',
   };
-  setSession(state, nextOwner);
+  await signIn(nextOwner, state);
   await vi.waitFor(() => expect(pending).toHaveLength(2));
   pending[1]!(Response.json({ items: [link({ remoteUser: 'new owner' })] }));
   await vi.waitFor(() => expect(root.textContent).toContain('new owner'));
@@ -701,13 +699,12 @@ it('fences list responses on unmount and owner-session change', async () => {
   unmount();
 
   const pendingUnmount: Array<(value: Response) => void> = [];
-  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+  stubServer(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Response.json(session);
     if (path === '/api/v1/links') return await new Promise<Response>((resolve) => pendingUnmount.push(resolve));
     throw new Error(`unexpected request ${path}`);
   });
-  const removed = mount();
+  const removed = await mount();
   await vi.waitFor(() => expect(pendingUnmount).toHaveLength(1));
   removed.unmount();
   pendingUnmount[0]!(Response.json({ items: [link()] }));
@@ -716,7 +713,7 @@ it('fences list responses on unmount and owner-session change', async () => {
 it('still connects and disconnects ListenBrainz links', async () => {
   const requests = stubLinks([]);
   vi.stubGlobal('confirm', () => true);
-  const { root, unmount } = mount();
+  const { root, unmount } = await mount();
   await vi.waitFor(() => expect(root.textContent).toContain('Connect ListenBrainz'));
   const input = root.querySelector<HTMLInputElement>('#listenbrainz-token')!;
   input.value = 'secret-token';
@@ -737,14 +734,13 @@ it('still connects and disconnects ListenBrainz links', async () => {
 });
 
 it.each(['success', 'failure'])(
-  'announces a PATCH error when its recovery %s is superseded by a poll',
+  'keeps a PATCH error through its recovery’s %s and every later poll',
   async (outcome) => {
     vi.useFakeTimers();
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     const reads: Array<{ resolve: (value: Response) => void; reject: (error: Error) => void }> = [];
-    vi.stubGlobal('fetch', (input: RequestInfo | URL, init: RequestInit = {}) => {
-      const path = new URL(String(input), 'https://music.test').pathname;
-      if (path === '/api/v1/auth/session') return Promise.resolve(Response.json(session));
+    stubServer((input: RequestInfo | URL, init: RequestInit = {}) => {
+      const _path = new URL(String(input), 'https://music.test').pathname;
       if (init.method === 'PATCH') return Promise.resolve(Response.json({ error: 'failed' }, { status: 502 }));
       return new Promise<Response>((resolve, reject) => reads.push({ resolve, reject }));
     });
@@ -752,9 +748,9 @@ it.each(['success', 'failure'])(
       act(async () => {
         await vi.advanceTimersByTimeAsync(0);
       });
-    let view!: ReturnType<typeof mount>;
-    await act(() => {
-      view = mount();
+    let view!: Awaited<ReturnType<typeof mount>>;
+    await act(async () => {
+      view = await mount();
     });
     try {
       await flush();
@@ -767,6 +763,12 @@ it.each(['success', 'failure'])(
       });
       await flush();
       expect(reads).toHaveLength(2);
+      const actionError = () => view.root.querySelector('[role=alert]')?.textContent;
+      if (outcome === 'success') reads[1]!.resolve(Response.json({ items: [link()] }));
+      else reads[1]!.reject(new Error('failed recovery'));
+      await flush();
+      expect(actionError()).toContain('Connected services could not be updated.');
+      expect(view.root.querySelectorAll('[role=alert]')).toHaveLength(outcome === 'success' ? 1 : 2);
       await act(async () => {
         await vi.advanceTimersByTimeAsync(30_000);
       });
@@ -774,11 +776,8 @@ it.each(['success', 'failure'])(
       reads[2]!.resolve(Response.json({ items: [link({ remoteUser: 'latest-poll' })] }));
       await flush();
       expect(view.root.textContent).toContain('latest-poll');
-      if (outcome === 'success') reads[1]!.resolve(Response.json({ items: [link()] }));
-      else reads[1]!.reject(new Error('discarded recovery'));
-      await flush();
-      expect(view.root.querySelector('[role=alert]')).not.toBeNull();
-      expect(view.root.textContent).toContain('latest-poll');
+      expect(actionError()).toContain('Connected services could not be updated.');
+      expect(view.root.querySelectorAll('[role=alert]')).toHaveLength(1);
     } finally {
       await act(() => view.unmount());
       vi.clearAllTimers();
@@ -787,13 +786,12 @@ it.each(['success', 'failure'])(
   },
 );
 
-it('retires a dismissed PATCH error fence after a successful retry', async () => {
+it('drops a dismissed PATCH error for good, and still shows a later list error', async () => {
   vi.useFakeTimers();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   const reads: Array<{ resolve: (value: Response) => void; reject: (error: Error) => void }> = [];
-  vi.stubGlobal('fetch', (input: RequestInfo | URL, init: RequestInit = {}) => {
-    const path = new URL(String(input), 'https://music.test').pathname;
-    if (path === '/api/v1/auth/session') return Promise.resolve(Response.json(session));
+  stubServer((input: RequestInfo | URL, init: RequestInit = {}) => {
+    const _path = new URL(String(input), 'https://music.test').pathname;
     if (init.method === 'PATCH') return Promise.resolve(Response.json({ error: 'failed' }, { status: 502 }));
     return new Promise<Response>((resolve, reject) => reads.push({ resolve, reject }));
   });
@@ -801,9 +799,9 @@ it('retires a dismissed PATCH error fence after a successful retry', async () =>
     act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-  let view!: ReturnType<typeof mount>;
-  await act(() => {
-    view = mount();
+  let view!: Awaited<ReturnType<typeof mount>>;
+  await act(async () => {
+    view = await mount();
   });
   try {
     await flush();
@@ -820,20 +818,19 @@ it('retires a dismissed PATCH error fence after a successful retry', async () =>
     await flush();
     expect(view.root.querySelector('[role=alert]')).not.toBeNull();
 
-    await act(() => view.root.querySelector<HTMLButtonElement>('button')!.click());
-    await flush();
-    expect(reads).toHaveLength(3);
-    reads[2]!.resolve(Response.json({ items: [link()] }));
+    const dismiss = view.root.querySelector<HTMLButtonElement>('[role=alert] button')!;
+    expect(dismiss.textContent).toBe('Dismiss');
+    await act(() => dismiss.click());
     await flush();
     expect(view.root.querySelector('[role=alert]')).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(reads).toHaveLength(4);
-    reads[3]!.reject(new Error('poll failed after retry'));
+    expect(reads).toHaveLength(3);
+    reads[2]!.reject(new Error('poll failed after the dismissal'));
     await flush();
-    expect(view.root.querySelector('[role=alert]')).not.toBeNull();
+    expect(view.root.querySelector('[role=alert]')?.textContent).toContain('could not be loaded');
   } finally {
     await act(() => view.unmount());
     vi.clearAllTimers();
@@ -843,11 +840,65 @@ it('retires a dismissed PATCH error fence after a successful retry', async () =>
 
 it('marks permanent invalid payload forwarding errors on active links as Error', async () => {
   stubLinks([link({ status: 'active', lastError: 'invalid_payload' })]);
-  const view = mount();
+  const view = await mount();
   try {
     await vi.waitFor(() => expect(view.root.querySelector('.link-status-pill')?.textContent).toBe('Error'));
     expect(view.root.textContent).not.toContain('invalid_payload');
   } finally {
     view.unmount();
   }
+});
+
+it('never leaves an unsent change, or the message of an earlier one, on the page as saved', async () => {
+  const turns = () => act(settle);
+  const reads: PromiseWithResolvers<Response>[] = [];
+  const patches: PromiseWithResolvers<Response>[] = [];
+  stubServer((_input, init: RequestInit = {}) => {
+    const held = Promise.withResolvers<Response>();
+    (init.method === 'PATCH' ? patches : reads).push(held);
+    return held.promise;
+  });
+  const failed = () => Response.json({ error: 'failed' }, { status: 503 });
+  const { root, unmount } = await mount();
+  await turns();
+  reads[0]!.resolve(Response.json({ items: [link({ forwardNowPlaying: false })] }));
+  await turns();
+  const box = () =>
+    [...root.querySelectorAll('label')]
+      .find((label) => label.textContent?.trim() === 'Send now playing')!
+      .querySelector('input')!;
+  const toggle = async () => {
+    box().checked = !box().checked;
+    box().dispatchEvent(new Event('change', { bubbles: true }));
+    await turns();
+  };
+  const SAVED = 'ListenBrainz sync settings updated.';
+
+  // The list read after the accepted change fails, so only the answer to the change itself confirms it.
+  await toggle();
+  expect(box().checked).toBe(true);
+  patches[0]!.resolve(Response.json(link({ forwardNowPlaying: true })));
+  await turns();
+  reads[1]!.resolve(failed());
+  await turns();
+  expect(box().checked).toBe(true);
+  expect(root.textContent).toContain(SAVED);
+
+  await toggle();
+  expect(box().checked).toBe(false);
+  expect(box().closest('fieldset')!.disabled).toBe(true);
+  expect.soft(root.textContent).not.toContain(SAVED);
+  patches[1]!.resolve(failed());
+  await turns();
+  expect(box().checked).toBe(true);
+  reads[2]!.resolve(failed());
+  await turns();
+  const dismiss = [...root.querySelectorAll('button')].find((button) => button.textContent === 'Dismiss')!;
+  await act(() => dismiss.click());
+  await turns();
+  expect(root.textContent).not.toContain('could not be updated');
+  expect(box().checked).toBe(true);
+  expect(box().closest('fieldset')!.disabled).toBe(false);
+  expect(root.textContent).not.toContain(SAVED);
+  unmount();
 });

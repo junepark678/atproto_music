@@ -3,6 +3,7 @@
 
 import { ApiDecodeError, ApiError, ApiNetworkError } from '../api/client';
 import { WriteError } from '../api/writes';
+import { SessionCheckFailedError } from '../session/client';
 import { activeTimeZone } from '../state/time-zone';
 
 export interface LocalTimeOptions {
@@ -137,6 +138,7 @@ export function describeFailure(error: unknown): string {
 }
 
 function failureText(error: unknown): string {
+  if (error instanceof SessionCheckFailedError) return error.message;
   if (error instanceof WriteError) {
     if (error.status === 409 && error.code === 'idempotency_conflict')
       return 'This action key was already used for different content. Try the action again once; it will receive a new key.';

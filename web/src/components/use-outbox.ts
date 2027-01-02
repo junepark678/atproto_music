@@ -3,16 +3,15 @@
 // `useOutbox()` yields the OutboxService once the session is signed in and the
 // deployment can publish (meta advertises `publication` with an owned prefix);
 // otherwise the write UI stays hidden. `useOutboxOps()` keeps the DID's rows
-// current: it re-reads them after every change the local runner reports and,
-// while `live(rows)` holds (something is still moving), on a ticker as well,
-// because another tab may hold the runner lock. The ticker stops as soon as
-// nothing is live, so a terminal state ends all refreshing.
+// current from local notifications. While visible, it also polls the server
+// until no operations are live.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { OutboxOperation } from '../outbox/overlay';
 import { useAppState } from '../state/store';
 import type { OutboxService } from './outbox-service';
 import { useServices } from './services';
+import { useCatchUp } from './use-refresh';
 
 export type OutboxState =
   | { readonly status: 'anonymous' }
@@ -72,6 +71,7 @@ export function useOutboxOps(
   const [ops, setOps] = useState<OutboxOperation[] | null>(null);
   const liveRef = useRef(live);
   liveRef.current = live;
+  const catchUp = useRef(() => {});
 
   useEffect(() => {
     setOps(null);
@@ -79,37 +79,43 @@ export function useOutboxOps(
     let active = true;
     let generation = 0;
     let stopTicker: (() => void) | null = null;
-    const syncTicker = (rows: readonly OutboxOperation[]) => {
-      const wanted = liveRef.current(rows);
-      if (wanted && stopTicker === null) stopTicker = services.ticker.every(OUTBOX_REFRESH_MS, reload);
-      if (!wanted && stopTicker !== null) {
-        stopTicker();
-        stopTicker = null;
-      }
-    };
-    function reload(): void {
-      const mine = ++generation;
-      outbox
-        ?.refresh()
-        .then(() => outbox.list())
-        .then(
-          (rows) => {
-            if (!active || mine !== generation) return;
-            setOps(rows);
-            syncTicker(rows);
-          },
-          () => undefined,
-        );
-    }
-    const unsubscribe = outbox.subscribe(reload);
-    reload();
-    return () => {
-      active = false;
-      unsubscribe();
+    const pause = () => {
       stopTicker?.();
       stopTicker = null;
     };
+    const showLocal = async () => {
+      if (!active) return;
+      const mine = ++generation;
+      const rows = await outbox.list();
+      if (!active || mine !== generation) return;
+      setOps(rows);
+      if (document.hidden || !liveRef.current(rows)) pause();
+      else stopTicker ??= services.ticker.every(OUTBOX_REFRESH_MS, () => refresh());
+    };
+    // A failed refresh keeps the last locally available rows.
+    const refresh = (returned = false) =>
+      void outbox
+        .refresh(returned)
+        .catch(() => undefined)
+        .then(showLocal)
+        .catch(() => undefined);
+    const onVisibilityChange = () => {
+      if (document.hidden) pause();
+    };
+    catchUp.current = () => refresh(true);
+    const unsubscribe = outbox.subscribe(() => void showLocal().catch(() => undefined));
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    if (document.hidden) void showLocal().catch(() => undefined);
+    else refresh();
+    return () => {
+      active = false;
+      unsubscribe();
+      catchUp.current = () => {};
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      pause();
+    };
   }, [outbox, services]);
+  useCatchUp(() => catchUp.current());
 
   return ops;
 }

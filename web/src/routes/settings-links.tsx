@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import type { Did } from '@atmusic/core/api-types';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { addListenbrainzLink, type Link, listLinks, patchLink, startLastfmLink, unlink } from '../api/account';
 import { formatLocalTime, scrubDids } from '../components/format';
+import { sessionGuard, useSessionScope } from '../components/session-scope';
 import { SettingsNav } from '../components/settings-nav';
-import { EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import { ActionError, EmptyState, ErrorState, LoadingState, SignInPrompt } from '../components/state-views';
+import { usePolledRead } from '../components/use-refresh';
+import type { Session } from '../session/client';
 import { useAppState } from '../state/store';
+
+type SettingsPatch = Parameters<typeof patchLink>[1];
 
 const serviceName = (service: Link['service']) => (service === 'lastfm' ? 'Last.fm' : 'ListenBrainz');
 
@@ -90,110 +96,10 @@ function errorWords(error: string, service: string, history = false): string {
 
 export default function SettingsLinks() {
   const session = useAppState().session.value;
-  const activeSession = useRef(session);
-  activeSession.current = session;
-  const lifecycleSession = useRef(session);
+  const scope = useSessionScope();
   const ownerDid = useRef(session?.did ?? null);
   if (ownerDid.current === null && session !== null) ownerDid.current = session.did;
-  const [links, setLinks] = useState<Link[] | null>(null);
-  const [token, setToken] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  const [message, setMessage] = useState('');
-  const [dataSession, setDataSession] = useState(session);
-  const requestGeneration = useRef(0);
-  const actionGeneration = useRef(0);
-  const currentActionError = useRef<{ session: typeof session; generation: number; error: unknown } | null>(null);
-  const mounted = useRef(true);
-  const mutationInFlight = useRef(0);
-  const refresh = useCallback(async (preserveError = false) => {
-    const requestSession = activeSession.current;
-    const generation = ++requestGeneration.current;
-    const isCurrent = () =>
-      mounted.current &&
-      activeSession.current === requestSession &&
-      mutationInFlight.current === 0 &&
-      generation === requestGeneration.current;
-    try {
-      const result = await listLinks();
-      if (!isCurrent()) return false;
-      setLinks(result.items);
-      setDataSession(requestSession);
-      if (!preserveError) setError(null);
-    } catch (e) {
-      if (!isCurrent()) return false;
-      if (!preserveError) setError(e);
-      return false;
-    }
-    return true;
-  }, []);
-
-  useEffect(() => {
-    if (!session) {
-      lifecycleSession.current = null;
-      mutationInFlight.current = 0;
-      actionGeneration.current++;
-      currentActionError.current = null;
-      return;
-    }
-    mounted.current = true;
-    if (lifecycleSession.current !== session) {
-      lifecycleSession.current = session;
-      setLinks(null);
-      setDataSession(session);
-      setError(null);
-      setMessage('');
-      setToken('');
-      setBusy(false);
-      mutationInFlight.current = 0;
-      actionGeneration.current++;
-      currentActionError.current = null;
-    }
-    void refresh();
-    let polling = false;
-    const poll = async () => {
-      if (!mounted.current || document.visibilityState !== 'visible' || polling || mutationInFlight.current > 0) return;
-      polling = true;
-      const generation = ++requestGeneration.current;
-      const pollSession = session;
-      try {
-        const result = await listLinks();
-        if (
-          mounted.current &&
-          activeSession.current === pollSession &&
-          mutationInFlight.current === 0 &&
-          generation === requestGeneration.current
-        ) {
-          setLinks(result.items);
-          setDataSession(pollSession);
-          if (currentActionError.current === null) setError(null);
-        }
-      } catch (e) {
-        if (
-          mounted.current &&
-          activeSession.current === pollSession &&
-          mutationInFlight.current === 0 &&
-          generation === requestGeneration.current
-        )
-          if (currentActionError.current === null) setError(e);
-      } finally {
-        polling = false;
-      }
-    };
-    const timer = window.setInterval(() => void poll(), 30_000);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') void poll();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      mounted.current = false;
-      requestGeneration.current++;
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [session, refresh]);
-
-  if (!session)
+  if (!session || !scope)
     return (
       <section aria-labelledby="page-title">
         <h1 id="page-title">Connected services</h1>
@@ -201,170 +107,140 @@ export default function SettingsLinks() {
         <SignInPrompt>Sign in to manage connected services.</SignInPrompt>
       </section>
     );
-  const expectedDid = ownerDid.current ?? session.did;
+  return <SessionLinks key={scope.id} session={session} expectedDid={ownerDid.current ?? session.did} />;
+}
+
+/** The links, a typed token and pending actions belong to one session and are unmounted with it. */
+function SessionLinks({ session, expectedDid }: { session: Session; expectedDid: Did }) {
+  const state = useAppState();
+  const [isCurrentSession] = useState(() => sessionGuard(state));
+  /** As the server last confirmed them. */
+  const [links, setLinks] = useState<Link[] | null>(null);
+  /** The change being sent, which shows only until its request settles. */
+  const [change, setChange] = useState<{ id: string; patch: SettingsPatch } | null>(null);
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [listError, setListError] = useState<unknown>(null);
+  const [actionError, setActionError] = useState<unknown>(null);
+  const [message, setMessage] = useState('');
+  const actions = useRef({ started: 0, pending: 0 });
+  const mounted = useRef(true);
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
   const canManage = session.status === 'active' && session.did === expectedDid;
-  async function submit(e: Event) {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    const operationSession = session;
-    const generation = ++actionGeneration.current;
-    currentActionError.current = null;
-    requestGeneration.current++;
-    mutationInFlight.current++;
-    let actionError: unknown = null;
-    try {
-      await addListenbrainzLink(token, expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
-      setToken('');
-      setMessage('ListenBrainz connected.');
-    } catch (e) {
-      actionError = e;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setError(e);
-    } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        void refresh(Boolean(actionError));
-    }
-  }
-  async function lastfm() {
-    setBusy(true);
-    setError(null);
-    const operationSession = session;
-    const generation = ++actionGeneration.current;
-    currentActionError.current = null;
-    requestGeneration.current++;
-    mutationInFlight.current++;
-    try {
-      const { authorizeUrl } = await startLastfmLink(expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
-      window.location.assign(authorizeUrl);
-    } catch (e) {
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setError(e);
-    } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
-    }
-  }
-  async function remove(link: Link) {
-    if (!window.confirm(`Disconnect ${serviceName(link.service)} account ${scrubDids(link.remoteUser)}?`)) return;
-    setBusy(true);
-    setError(null);
-    const operationSession = session;
-    const generation = ++actionGeneration.current;
-    currentActionError.current = null;
-    requestGeneration.current++;
-    mutationInFlight.current++;
-    let actionError: unknown = null;
-    try {
-      await unlink(link.id, expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
-      setMessage(`${serviceName(link.service)} disconnected.`);
-    } catch (e) {
-      actionError = e;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setError(e);
-    } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        void refresh(Boolean(actionError));
-    }
-  }
-  async function changeSetting(link: Link, patch: Parameters<typeof patchLink>[1]) {
-    const operationSession = session;
-    const generation = ++actionGeneration.current;
-    currentActionError.current = null;
-    requestGeneration.current++;
-    mutationInFlight.current++;
-    setLinks(
-      (current) =>
-        current?.map((item) =>
-          item.id === link.id
-            ? {
-                ...item,
-                ...(patch.forwardScrobbles === undefined ? {} : { forwardScrobbles: patch.forwardScrobbles }),
-                ...(patch.forwardNowPlaying === undefined ? {} : { forwardNowPlaying: patch.forwardNowPlaying }),
-                ...(item.sync && patch.pullEnabled !== undefined
-                  ? { sync: { ...item.sync, pullEnabled: patch.pullEnabled } }
-                  : {}),
-              }
-            : item,
-        ) ?? current,
-    );
-    setBusy(true);
-    setError(null);
-    let actionError: unknown = null;
-    try {
-      const updated = await patchLink(link.id, patch, expectedDid);
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
-      setLinks((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current);
-      setMessage(`${serviceName(link.service)} sync settings updated.`);
-    } catch (e) {
-      if (!mounted.current || activeSession.current !== operationSession || generation !== actionGeneration.current)
-        return;
-      actionError = e;
-      currentActionError.current = { session: operationSession, generation, error: e };
-    } finally {
-      if (activeSession.current === operationSession) mutationInFlight.current--;
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current)
-        setBusy(false);
-      if (mounted.current && activeSession.current === operationSession && generation === actionGeneration.current) {
-        await refresh(Boolean(actionError));
-        if (
-          actionError &&
-          mounted.current &&
-          activeSession.current === operationSession &&
-          generation === actionGeneration.current &&
-          currentActionError.current?.session === operationSession &&
-          currentActionError.current.generation === generation
-        )
-          setError(actionError);
+  const lane = usePolledRead(
+    async () => {
+      // A pending action asks for a read when it ends, and one that starts during this read makes the answer stale.
+      if (actions.current.pending > 0) return;
+      const { started } = actions.current;
+      try {
+        const { items } = await listLinks(session.did);
+        if (started !== actions.current.started) return;
+        setLinks(items);
+        setListError(null);
+      } catch (e) {
+        if (started === actions.current.started) setListError(e);
       }
+    },
+    30_000,
+    [],
+  );
+
+  /** An action's outcome counts only while it is the latest one, on this page and in this session. */
+  async function act<T>(request: () => Promise<T>, accept: (result: T) => void) {
+    const mine = ++actions.current.started;
+    actions.current.pending++;
+    const isHere = () => mounted.current && isCurrentSession();
+    const isLatest = () => isHere() && mine === actions.current.started;
+    setBusy(true);
+    setActionError(null);
+    setMessage('');
+    try {
+      const result = await request();
+      if (isLatest()) accept(result);
+    } catch (e) {
+      if (isLatest()) setActionError(e);
+    } finally {
+      actions.current.pending--;
+      if (isLatest()) {
+        setBusy(false);
+        setChange(null);
+      }
+      if (isHere() && actions.current.pending === 0) void lane.next();
     }
+  }
+  function submit(e: Event) {
+    e.preventDefault();
+    void act(
+      () => addListenbrainzLink(token, expectedDid),
+      (added) => {
+        setLinks((current) => current && [...current.filter((item) => item.id !== added.id), added]);
+        setToken('');
+        setMessage('ListenBrainz connected.');
+      },
+    );
+  }
+  function lastfm() {
+    void act(
+      () => startLastfmLink(expectedDid),
+      ({ authorizeUrl }) => window.location.assign(authorizeUrl),
+    );
+  }
+  function remove(link: Link) {
+    if (!window.confirm(`Disconnect ${serviceName(link.service)} account ${scrubDids(link.remoteUser)}?`)) return;
+    void act(
+      () => unlink(link.id, expectedDid),
+      () => {
+        setLinks((current) => current?.filter((item) => item.id !== link.id) ?? null);
+        setMessage(`${serviceName(link.service)} disconnected.`);
+      },
+    );
+  }
+  function changeSetting(link: Link, patch: SettingsPatch) {
+    setChange({ id: link.id, patch });
+    void act(
+      () => patchLink(link.id, patch, expectedDid),
+      (updated) => {
+        setLinks((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current);
+        setMessage(`${serviceName(link.service)} sync settings updated.`);
+      },
+    );
   }
 
-  const displayLinks = dataSession === session ? links : null;
-  const displayError = dataSession === session ? error : null;
-  const displayMessage = dataSession === session ? message : '';
   return (
     <section aria-labelledby="page-title">
       <h1 id="page-title">Connected services</h1>
       <SettingsNav />
       {!canManage && <p role="status">Sign in again before changing connected services.</p>}
-      {displayMessage && <p role="status">{displayMessage}</p>}
-      {displayError && (
-        <ErrorState
+      {message && <p role="status">{message}</p>}
+      {actionError && (
+        <ActionError
           title="Connected services could not be updated."
-          error={displayError}
-          onRetry={() => {
-            const actionError = currentActionError.current;
-            void refresh().then((succeeded) => {
-              if (succeeded && actionError && currentActionError.current === actionError)
-                currentActionError.current = null;
-            });
-          }}
+          error={actionError}
+          onDismiss={() => setActionError(null)}
         />
       )}
-      {displayLinks === null ? (
-        displayError ? null : (
+      {listError && (
+        <ErrorState
+          title="Connected services could not be loaded."
+          error={listError}
+          onRetry={() => void lane.next()}
+        />
+      )}
+      {links === null ? (
+        listError ? null : (
           <LoadingState label="Loading connected services…" />
         )
-      ) : displayLinks.length === 0 ? (
+      ) : links.length === 0 ? (
         <EmptyState>No music services are connected.</EmptyState>
       ) : (
         <ul class="link-card-list">
-          {displayLinks.map((link) => {
+          {links.map((link) => {
+            const shown = change?.id === link.id ? change.patch : {};
             const name = serviceName(link.service);
             const status = syncStatus(link);
             const syncedAt = lastSynced(link);
@@ -372,7 +248,7 @@ export default function SettingsLinks() {
             const lastError = link.sync?.lastError ?? link.lastError;
             const holdMessage = link.sync?.holdReason ? holdWords(link.sync.holdReason, name) : undefined;
             const backfillError = backfill?.lastError ? errorWords(backfill.lastError, name, true) : undefined;
-            const pullEnabled = link.sync?.pullEnabled ?? true;
+            const pullEnabled = shown.pullEnabled ?? link.sync?.pullEnabled ?? true;
             return (
               <li key={link.id} class="link-card">
                 <div class="link-card-heading">
@@ -412,9 +288,9 @@ export default function SettingsLinks() {
                   <legend>Sync settings</legend>
                   <label>
                     <input
-                      checked={link.forwardScrobbles}
+                      checked={shown.forwardScrobbles ?? link.forwardScrobbles}
                       onChange={(event) =>
-                        void changeSetting(link, {
+                        changeSetting(link, {
                           forwardScrobbles: (event.currentTarget as HTMLInputElement).checked,
                         })
                       }
@@ -424,9 +300,9 @@ export default function SettingsLinks() {
                   </label>
                   <label>
                     <input
-                      checked={link.forwardNowPlaying}
+                      checked={shown.forwardNowPlaying ?? link.forwardNowPlaying}
                       onChange={(event) =>
-                        void changeSetting(link, {
+                        changeSetting(link, {
                           forwardNowPlaying: (event.currentTarget as HTMLInputElement).checked,
                         })
                       }
@@ -438,7 +314,7 @@ export default function SettingsLinks() {
                     <input
                       checked={pullEnabled}
                       onChange={(event) =>
-                        void changeSetting(link, { pullEnabled: (event.currentTarget as HTMLInputElement).checked })
+                        changeSetting(link, { pullEnabled: (event.currentTarget as HTMLInputElement).checked })
                       }
                       type="checkbox"
                     />
@@ -451,7 +327,7 @@ export default function SettingsLinks() {
                   </p>
                 ) : null}
                 {canManage ? (
-                  <button type="button" disabled={busy} onClick={() => void remove(link)}>
+                  <button type="button" disabled={busy} onClick={() => remove(link)}>
                     Disconnect {name}
                   </button>
                 ) : null}
@@ -482,7 +358,7 @@ export default function SettingsLinks() {
       <section aria-labelledby="lastfm-title">
         <h2 id="lastfm-title">Connect Last.fm</h2>
         {canManage ? (
-          <button type="button" disabled={busy} onClick={() => void lastfm()}>
+          <button type="button" disabled={busy} onClick={lastfm}>
             Connect Last.fm
           </button>
         ) : null}

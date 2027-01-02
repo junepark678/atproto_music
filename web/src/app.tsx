@@ -9,6 +9,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useMemo } from 'preact/hooks';
 import { LocationProvider, useLocation } from 'preact-iso';
+import { PrivatePart } from './components/session-gate';
 import { AppRouter, matchRoute } from './router';
 import { type AppState, AppStateContext, createAppState, loadMeta, useAppState } from './state/store';
 
@@ -62,17 +63,17 @@ export function Shell() {
             </li>
             {session ? (
               <>
-                <li>
+                <PrivatePart as="li">
                   <NavLink href={`/u/${session.did}`}>My profile</NavLink>
-                </li>
+                </PrivatePart>
                 {canPublish ? (
-                  <li>
+                  <PrivatePart as="li">
                     <NavLink href="/scrobble">Add scrobble</NavLink>
-                  </li>
+                  </PrivatePart>
                 ) : null}
-                <li>
+                <PrivatePart as="li">
                   <NavLink href="/settings">Settings</NavLink>
-                </li>
+                </PrivatePart>
               </>
             ) : (
               <>
@@ -87,15 +88,15 @@ export function Shell() {
           </ul>
         </nav>
         {session ? (
-          <p class="session-identity">
+          <PrivatePart as="p" class="session-identity">
             <span class="visually-hidden">Signed in as </span>
             {handle ? <span class="handle">@{handle}</span> : <span class="handle">your account</span>}
-          </p>
+          </PrivatePart>
         ) : null}
         {state.reauthRequired.value ? (
-          <p class="notice" role="alert">
+          <PrivatePart as="p" class="notice" role="alert">
             Your session has ended. <a href="/signin">Sign in again</a> to keep publishing.
-          </p>
+          </PrivatePart>
         ) : null}
       </header>
       <main id="main" tabIndex={-1}>

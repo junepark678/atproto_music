@@ -1,9 +1,12 @@
 import type { Did, NowPlaying } from '@atmusic/core/api-types';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import type { ApiClient } from '../../src/api/client';
 import { ListeningNow, NowPlayingCard } from '../../src/components/now-playing';
+import { type Session, sessionClient } from '../../src/session/client';
+import { listenForSessionReady } from '../../src/session/reauth-channel';
+import { settle as turns } from '../settle';
 
 const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa' as Did;
 const recordingMbid = '00000000-0000-4000-8000-000000000001';
@@ -30,7 +33,6 @@ async function setup(
   serverOffsetMs = 0,
   serverTimeNow = false,
 ) {
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   const nowPlaying = vi.fn(async () => ({
     ...value,
     serverTime: serverTimeNow
@@ -67,15 +69,21 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+const settle = () => act(turns);
 const feedItem = { did, handle: 'bjork.example', nowPlaying: item };
+// These pages have no session, and hear of a return as main.tsx has it.
+beforeEach(() => {
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 401 }));
+  return listenForSessionReady(sessionClient());
+});
 afterEach(() => {
   vi.useRealTimers();
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  vi.unstubAllGlobals();
+  delete (document as { hidden?: boolean }).hidden;
 });
 
 it('ticks elapsed time against the server clock skew and refreshes on visibility', async () => {
   vi.useFakeTimers();
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
   const clockItem = { ...item, startedAt: '2026-01-15T11:48:31Z' };
   const app = await setup({ nowPlaying: clockItem, serverTime: response.serverTime }, did, 30_000);
@@ -87,14 +95,14 @@ it('ticks elapsed time against the server clock skew and refreshes on visibility
   await vi.waitFor(() => expect(app.root.textContent).toContain('for 12 min'));
   await vi.advanceTimersByTimeAsync(45_000);
   await vi.waitFor(() => expect(app.root.textContent).toContain('for 12 min'));
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
   document.dispatchEvent(new Event('visibilitychange'));
   const calls = app.nowPlaying.mock.calls.length;
   const elapsedBeforeHidden = app.root.querySelector('.now-playing-meta')?.textContent;
   await vi.advanceTimersByTimeAsync(60_000);
   expect(app.nowPlaying).toHaveBeenCalledTimes(calls);
   expect(app.root.querySelector('.now-playing-meta')?.textContent).toBe(elapsedBeforeHidden);
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  delete (document as { hidden?: boolean }).hidden;
   document.dispatchEvent(new Event('visibilitychange'));
   await vi.waitFor(() => expect(app.nowPlaying.mock.calls.length).toBe(calls + 1));
   app.cleanup();
@@ -127,7 +135,7 @@ it('drops the previous profile immediately and ignores its deferred response aft
   root.remove();
 });
 
-it('ignores an older card refresh when a newer visibility refresh returns empty', async () => {
+it('reads the card again after a read that was out when the user returned', async () => {
   const older = deferred<NowPlayingResponse>();
   const newer = deferred<NowPlayingResponse>();
   const nowPlaying = vi.fn().mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
@@ -137,16 +145,13 @@ it('ignores an older card refresh when a newer visibility refresh returns empty'
   render(<NowPlayingCard api={api} did={did} owner />, root);
   await vi.waitFor(() => expect(nowPlaying).toHaveBeenCalledTimes(1));
   document.dispatchEvent(new Event('visibilitychange'));
+  await settle();
+  expect(nowPlaying).toHaveBeenCalledTimes(1);
+  older.resolve({ ...response, nowPlaying: { ...item, track: 'Old stale track' } });
   await vi.waitFor(() => expect(nowPlaying).toHaveBeenCalledTimes(2));
-  await act(async () => {
-    newer.resolve({ nowPlaying: null, serverTime: response.serverTime });
-    await newer.promise;
-  });
-  expect(root.textContent).toContain('Nothing playing right now');
-  await act(async () => {
-    older.resolve({ ...response, nowPlaying: { ...item, track: 'Old stale track' } });
-    await older.promise;
-  });
+  newer.resolve({ nowPlaying: null, serverTime: response.serverTime });
+  await settle();
+  expect(nowPlaying).toHaveBeenCalledTimes(2);
   expect(root.textContent).toContain('Nothing playing right now');
   expect(root.textContent).not.toContain('Old stale track');
   render(null, root);
@@ -185,7 +190,7 @@ it('clears an owner-only snapshot synchronously and fences its old session respo
   root.remove();
 });
 
-it('keeps the newer empty listening feed when an older request completes later', async () => {
+it('reads the listening feed again after a read that was out when the user returned', async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
   const older = deferred<{ items: (typeof feedItem)[]; serverTime: string }>();
@@ -197,16 +202,51 @@ it('keeps the newer empty listening feed when an older request completes later',
   render(<ListeningNow api={api} viewer={did} />, root);
   await vi.waitFor(() => expect(nowPlayingFeed).toHaveBeenCalledTimes(1));
   document.dispatchEvent(new Event('visibilitychange'));
+  await act(async () => void (await vi.advanceTimersByTimeAsync(50)));
+  expect(nowPlayingFeed).toHaveBeenCalledTimes(1);
+  older.resolve({ items: [feedItem], serverTime: response.serverTime });
   await vi.waitFor(() => expect(nowPlayingFeed).toHaveBeenCalledTimes(2));
-  await act(async () => {
-    newer.resolve({ items: [], serverTime: response.serverTime });
-    await newer.promise;
-  });
-  await act(async () => {
-    older.resolve({ items: [feedItem], serverTime: response.serverTime });
-    await older.promise;
-  });
-  expect(root.querySelector('.listening-now')).toBeNull();
+  newer.resolve({ items: [], serverTime: response.serverTime });
+  await vi.waitFor(() => expect(root.querySelector('.listening-now')).toBeNull());
+  render(null, root);
+  root.remove();
+});
+
+it.each([
+  ['the card', 'while the tab is hidden', true],
+  ['the card', 'in sight', false],
+  ['the listening feed', 'while the tab is hidden', true],
+  ['the listening feed', 'in sight', false],
+])('%s does not show a track that ended before its answer arrived %s', async (screen, _where, hidden) => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-01-15T12:00:30Z'));
+  const ending = { ...item, shared: true, expiresAt: '2026-01-15T12:00:35Z' };
+  const serverTime = '2026-01-15T12:00:30Z';
+  const slow = deferred<unknown>();
+  const read = vi.fn().mockReturnValueOnce(slow.promise).mockRejectedValue(new Error('503'));
+  const api = { nowPlaying: read, nowPlayingFeed: read } as unknown as ApiClient;
+  const root = document.createElement('div');
+  document.body.append(root);
+  const card = screen === 'the card';
+  render(card ? <NowPlayingCard api={api} did={did} owner={false} /> : <ListeningNow api={api} viewer={did} />, root);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  if (hidden) {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
+  await act(async () => void (await vi.advanceTimersByTimeAsync(8_000)));
+  slow.resolve(
+    card ? { nowPlaying: ending, serverTime } : { items: [{ ...feedItem, nowPlaying: ending }], serverTime },
+  );
+  await act(async () => void (await vi.advanceTimersByTimeAsync(1_000)));
+  expect(root.textContent).toBe('');
+  if (hidden) {
+    delete (document as { hidden?: boolean }).hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1_000)));
+    expect(root.textContent).toBe('');
+  }
   render(null, root);
   root.remove();
 });
@@ -483,7 +523,6 @@ it('falls back to the glyph after an image error and resets when the release cha
 });
 
 it('drops the listening rail synchronously on viewer change and fences the prior request', async () => {
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   const oldViewer = did;
   const nextViewer = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Did;
   const oldRead = deferred<{ items: (typeof feedItem)[]; serverTime: string }>();
@@ -557,7 +596,6 @@ it('uses server skew on both sides of client time at the expiry boundary', async
 
 it('expires rail entries at successive skew-corrected deadlines without renewing on poll failure', async () => {
   vi.useFakeTimers();
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
   const first = { ...item, track: 'First expires', expiresAt: '2026-01-15T12:01:00Z' };
   const second = { ...item, track: 'Second expires', expiresAt: '2026-01-15T12:02:00Z' };
@@ -612,7 +650,7 @@ it('keeps expired rail entries discarded after a backward clock adjustment and f
     vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(50);
     });
     expect(nowPlayingFeed).toHaveBeenCalledTimes(2);
     expect(root.querySelector('.listening-now')).toBeNull();
@@ -640,7 +678,7 @@ it('keeps an expired profile empty after a backward clock adjustment and failed 
     vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(50);
     });
     expect(app.root.querySelector('.now-playing-card')).toBeNull();
     expect(app.root.textContent).toContain('Nothing playing right now');
@@ -648,4 +686,151 @@ it('keeps an expired profile empty after a backward clock adjustment and failed 
   } finally {
     await act(async () => app.cleanup());
   }
+});
+
+const alice: Session = {
+  did,
+  handle: 'alice.test',
+  username: 'alice',
+  csrfToken: 'csrf',
+  status: 'active',
+  expiresAt: '2026-12-01T00:00:00Z',
+};
+it.each([
+  ['a signed-out visitor’s card at once, without waiting for the check', null],
+  ['a card beside a session once, after the check has succeeded', alice],
+])('on a return, reads %s', async (_name, session) => {
+  const answer = () => (session === null ? new Response(null, { status: 401 }) : Response.json(session));
+  let check: PromiseWithResolvers<Response> | null = null;
+  vi.stubGlobal('fetch', async () => check?.promise ?? answer());
+  await sessionClient().refresh();
+  onTestFinished(() => sessionClient().unauthorized());
+  const app = await setup(response, 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Did);
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(1);
+
+  check = Promise.withResolvers<Response>();
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new Event('focus'));
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(session === null ? 2 : 1);
+  check.resolve(answer());
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(2);
+  app.cleanup();
+});
+
+it('starts no poll while the session is in doubt, and one read once it is confirmed', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  let answer = async () => Response.json(alice);
+  vi.stubGlobal('fetch', () => answer());
+  await sessionClient().refresh();
+  onTestFinished(() => sessionClient().unauthorized());
+  const app = await setup();
+  await settle();
+  const check = Promise.withResolvers<Response>();
+  answer = () => check.promise;
+  // Another tab's announcement: nobody came back, so only the poll that waited is left to do.
+  sessionClient()
+    .refresh({ hide: true })
+    .catch(() => undefined);
+  await vi.advanceTimersByTimeAsync(60_000);
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(1);
+  check.resolve(new Response(null, { status: 503 }));
+  await settle();
+  await vi.advanceTimersByTimeAsync(30_000);
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(1);
+  answer = async () => Response.json(alice);
+  await sessionClient().refresh({ hide: true });
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(2);
+  app.cleanup();
+});
+
+const visible = (value: boolean) => {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: !value });
+  document.dispatchEvent(new Event('visibilitychange'));
+};
+
+it.each([
+  ['a signed-out visitor’s profile', null],
+  ['the listening feed of a session', alice],
+])('keeps a track that expired while hidden off %s, whatever the answer from before says', async (_name, session) => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(new Date('2026-01-15T12:00:00Z'));
+  const answer = () => (session === null ? new Response(null, { status: 401 }) : Response.json(session));
+  let check: PromiseWithResolvers<Response> | null = null;
+  vi.stubGlobal('fetch', async () => check?.promise ?? answer());
+  await sessionClient().refresh();
+  onTestFinished(() => sessionClient().unauthorized());
+  const older = deferred<object>();
+  const newer = deferred<object>();
+  const shown = { ...response, items: [feedItem] };
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(shown)
+    .mockReturnValueOnce(older.promise)
+    .mockReturnValueOnce(newer.promise);
+  const api = { nowPlaying: read, nowPlayingFeed: read } as unknown as ApiClient;
+  const root = document.createElement('div');
+  document.body.append(root);
+  onTestFinished(() => {
+    render(null, root);
+    root.remove();
+  });
+  render(
+    session === null ? <NowPlayingCard api={api} did={did} owner={false} /> : <ListeningNow api={api} viewer={did} />,
+    root,
+  );
+  await settle();
+  expect(root.textContent).toContain('Jóga');
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(read).toHaveBeenCalledTimes(2);
+
+  visible(false);
+  vi.setSystemTime(new Date('2026-01-15T12:04:00Z'));
+  check = Promise.withResolvers<Response>();
+  visible(true);
+  await settle();
+  expect(root.textContent).not.toContain('Jóga');
+  // The check of the session is still out, and so is the read that follows the return.
+  older.resolve({ ...shown, serverTime: '2026-01-15T12:00:30Z' });
+  await settle();
+  expect(root.textContent).not.toContain('Jóga');
+  check.resolve(answer());
+  await settle();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(root.textContent).not.toContain('Jóga');
+  newer.reject(new Error('503'));
+  await settle();
+  expect(root.textContent).not.toContain('Jóga');
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+it('reads once for a visitor whose session ended elsewhere after a return check had failed', async () => {
+  let answer = async () => Response.json(alice);
+  vi.stubGlobal('fetch', () => answer());
+  await sessionClient().refresh();
+  const app = await setup(response, 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb' as Did);
+  await settle();
+  answer = async () => new Response(null, { status: 503 });
+  visible(true);
+  await settle();
+  expect(sessionClient().lock.value).toBe('failed');
+  visible(false);
+  sessionClient().signedOutElsewhere(alice.csrfToken);
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(1);
+
+  const check = Promise.withResolvers<Response>();
+  answer = () => check.promise;
+  visible(true);
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(2);
+  check.resolve(new Response(null, { status: 401 }));
+  await settle();
+  expect(app.nowPlaying).toHaveBeenCalledTimes(2);
+  app.cleanup();
 });

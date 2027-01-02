@@ -94,10 +94,11 @@ test('a time zone chosen signed out survives a reload and reaches the other open
   await expect(page.getByLabel('Display time zone')).toHaveValue('Asia/Tokyo');
 });
 
-test('a new app password survives another read of the same session and is gone after a new sign-in', async ({
+test('a new app password survives another read of the same session and is gone once another tab signs out or in', async ({
   page,
   context,
 }) => {
+  test.setTimeout(90_000);
   const signIn = async (tab: typeof page) => {
     await tab.goto('/signin');
     await tab.getByLabel('Your handle').fill(carol.handle);
@@ -106,37 +107,40 @@ test('a new app password survives another read of the same session and is gone a
     await tab.waitForURL((url) => url.pathname === '/feed');
   };
   await signIn(page);
-  await page.goto('/settings/credentials');
-  const label = `e2e-session-${Date.now()}`;
-  await page.getByLabel('Label', { exact: true }).first().fill(label);
-  await page.getByRole('button', { name: 'Create app password' }).click();
   const secret = page.getByRole('textbox', { name: 'App password' });
-  const value = await secret.inputValue();
-  await expect(page.getByText(label)).toBeVisible();
-
-  const other = await context.newPage();
-  await other.goto('/feed');
-  /** Makes the first tab read its cookie session again, as a sign-in in another tab does. */
-  const announce = async () => {
-    const read = page.waitForResponse((response) => response.url().endsWith('/api/v1/auth/session'));
-    await other.evaluate(() => {
-      const channel = new BroadcastChannel('atmusic-session');
-      channel.postMessage('session-ready');
-      channel.close();
-    });
-    return (await (await read).json()) as { did: string; csrfToken: string };
+  const create = async (label: string) => {
+    await page.getByLabel('Label', { exact: true }).first().fill(label);
+    await page.getByRole('button', { name: 'Create app password' }).click();
+    await expect(secret).toHaveValue(/./);
+    await expect(page.getByText(label)).toBeVisible();
   };
-  const same = await announce();
+  const labels = [`e2e-sign-out-${Date.now()}`, `e2e-sign-in-${Date.now()}`] as const;
+
+  await page.goto('/settings/credentials');
+  await create(labels[0]);
+  const value = await secret.inputValue();
+  const read = page.waitForResponse((response) => response.url().endsWith('/api/v1/auth/session'));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  expect((await read).status()).toBe(200);
   await page.evaluate(() => new Promise((done) => setTimeout(done, 200)));
   await expect(secret).toHaveValue(value);
 
+  // The first tab gets no focus and no event from here on: the other tab tells it.
+  const other = await context.newPage();
+  await other.goto('/settings');
+  await other.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(secret).toHaveCount(0);
+  await expect(page.getByText(labels[0])).toHaveCount(0);
+
+  await signIn(other);
+  await expect(page.getByText(labels[0])).toBeVisible();
+  await create(labels[1]);
   await context.clearCookies();
   await signIn(other);
-  const replacement = await announce();
-  expect(replacement.did).toBe(same.did);
-  expect(replacement.csrfToken).not.toBe(same.csrfToken);
   await expect(secret).toHaveCount(0);
-  await expect(page.getByText(label)).toBeVisible();
-  await page.getByRole('listitem').filter({ hasText: label }).getByRole('button', { name: 'Revoke' }).click();
-  await expect(page.getByText(label)).toHaveCount(0);
+
+  for (const label of labels) {
+    await page.getByRole('listitem').filter({ hasText: label }).getByRole('button', { name: 'Revoke' }).click();
+    await expect(page.getByText(label)).toHaveCount(0);
+  }
 });

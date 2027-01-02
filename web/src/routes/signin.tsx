@@ -8,6 +8,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useServices } from '../components/services';
+import { PrivatePart } from '../components/session-gate';
 import { useSessionHandle } from '../components/session-identity';
 import { SignInStartError } from '../session/client';
 import { useAppState } from '../state/store';
@@ -48,10 +49,57 @@ function startText({ status, code }: SignInStartError): string | undefined {
 
 export default function SignIn() {
   const state = useAppState();
-  const services = useServices();
   const session = state.session.value;
+  const reauthRequired = state.reauthRequired.value;
   const verifiedHandle = state.handle.value;
   useSessionHandle();
+  // Whose form this is. A session that only expired keeps it, and so does a visitor whom no session has replaced.
+  const owner = useRef<string | null>(null);
+  if (session !== null) owner.current = session.csrfToken;
+  else if (reauthRequired) owner.current ??= 'expired';
+  else owner.current = 'nobody';
+
+  if (session !== null && session.status === 'active') {
+    const canResumeDraft = state.scrobbleDraft.value?.did === session.did && state.canPublish.value;
+    return (
+      <section aria-labelledby="page-title">
+        <h1 id="page-title">Sign in</h1>
+        <PrivatePart>
+          <p>
+            You are signed in as <strong>{verifiedHandle ? `@${verifiedHandle}` : 'your account'}</strong>.{' '}
+            <a href="/feed">Go to the feed</a> or <a href="/settings">manage your session</a>.
+          </p>
+          {canResumeDraft ? (
+            <p>
+              <a href="/scrobble">Return to your saved scrobble draft</a>
+            </p>
+          ) : null}
+        </PrivatePart>
+      </section>
+    );
+  }
+
+  return (
+    <section aria-labelledby="page-title">
+      <h1 id="page-title">Sign in</h1>
+      <p>
+        Sign in with your AT Protocol account. Your provider asks you to allow this app to write music records to your
+        repository; this app never sees your password.
+      </p>
+      {reauthRequired ? (
+        <PrivatePart as="p" role="status">
+          Your previous session has ended. Sign in again to keep publishing.
+        </PrivatePart>
+      ) : null}
+      <SignInForm key={owner.current} />
+    </section>
+  );
+}
+
+/** What is typed here, and how far the sign-in got, goes with the form when another session takes over. */
+function SignInForm() {
+  const state = useAppState();
+  const services = useServices();
   const [handle, setHandleState] = useState('');
   // The latest input, updated synchronously, so a submit right after typing uses it.
   const handleRef = useRef(handle);
@@ -61,14 +109,17 @@ export default function SignIn() {
   };
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const inputRef = useRef<HTMLInputElement>(null);
-  const busy = useRef(false);
+  /** The attempt whose outcome the form waits for. */
+  const attempt = useRef<object | null>(null);
+  const [gone] = useState(() => new AbortController());
+  useEffect(() => () => gone.abort(), [gone]);
 
   // Back from the authorization server through the back/forward cache: the
   // redirect did not complete, so the form is usable again.
   useEffect(() => {
     const onShow = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
-      busy.current = false;
+      attempt.current = null;
       setPhase({ kind: 'idle' });
     };
     addEventListener('pageshow', onShow);
@@ -79,8 +130,8 @@ export default function SignIn() {
     const onFocus = () => {
       // The user may close the OAuth popup without completing sign-in. Let
       // them retry instead of leaving the form disabled indefinitely.
-      if (!state.reauthRequired.value || !busy.current) return;
-      busy.current = false;
+      if (!state.reauthRequired.value || attempt.current === null) return;
+      attempt.current = null;
       setPhase({ kind: 'idle' });
     };
     addEventListener('focus', onFocus);
@@ -88,41 +139,25 @@ export default function SignIn() {
   }, [state]);
 
   const start = async () => {
-    if (busy.current) return;
-    busy.current = true;
+    if (attempt.current !== null) return;
+    const mine = {};
+    attempt.current = mine;
     setPhase({ kind: 'redirecting' });
     try {
       if (state.reauthRequired.value && services.reauthenticate) {
-        await services.reauthenticate(handleRef.current);
+        await services.reauthenticate(handleRef.current, gone.signal);
         return;
       }
       const port = await services.session();
-      await port.signIn(handleRef.current);
+      await port.signIn(handleRef.current, gone.signal);
       // The library is navigating away to the authorization server.
     } catch (error) {
-      busy.current = false;
+      if (attempt.current !== mine) return;
+      attempt.current = null;
       setPhase({ kind: 'error', error });
       inputRef.current?.focus();
     }
   };
-
-  if (session !== null && session.status === 'active') {
-    const canResumeDraft = state.scrobbleDraft.value?.did === session.did && state.canPublish.value;
-    return (
-      <section aria-labelledby="page-title">
-        <h1 id="page-title">Sign in</h1>
-        <p>
-          You are signed in as <strong>{verifiedHandle ? `@${verifiedHandle}` : 'your account'}</strong>.{' '}
-          <a href="/feed">Go to the feed</a> or <a href="/settings">manage your session</a>.
-        </p>
-        {canResumeDraft ? (
-          <p>
-            <a href="/scrobble">Return to your saved scrobble draft</a>
-          </p>
-        ) : null}
-      </section>
-    );
-  }
 
   const callbackError = new URLSearchParams(window.location.search).get('error');
   const recoveryMessage =
@@ -147,49 +182,46 @@ export default function SignIn() {
   const fieldError = startError?.status === 422;
 
   return (
-    <section aria-labelledby="page-title">
-      <h1 id="page-title">Sign in</h1>
-      <p>
-        Sign in with your AT Protocol account. Your provider asks you to allow this app to write music records to your
-        repository; this app never sees your password.
-      </p>
-      {state.reauthRequired.value ? (
-        <p role="status">Your previous session has ended. Sign in again to keep publishing.</p>
-      ) : null}
-      <form
-        noValidate
-        onSubmit={(event) => {
-          event.preventDefault();
-          void start();
-        }}
-      >
-        <div class="field">
-          <label for="signin-handle">Your handle</label>
-          <input
-            ref={inputRef}
-            id="signin-handle"
-            name="handle"
-            type="text"
-            autoComplete="username"
-            autoCapitalize="none"
-            spellcheck={false}
-            required
-            aria-invalid={fieldError ? 'true' : undefined}
-            aria-describedby={message ? 'signin-hint signin-error' : 'signin-hint'}
-            value={handle}
-            onInput={(e) => setHandle((e.currentTarget as HTMLInputElement).value)}
-          />
-          <span class="field-hint" id="signin-hint">
-            For example alice.example.social or your own domain.
-          </span>
-        </div>
-        {message ? (
+    <form
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        void start();
+      }}
+    >
+      <PrivatePart class="field">
+        <label for="signin-handle">Your handle</label>
+        <input
+          ref={inputRef}
+          id="signin-handle"
+          name="handle"
+          type="text"
+          autoComplete="username"
+          autoCapitalize="none"
+          spellcheck={false}
+          required
+          aria-invalid={fieldError ? 'true' : undefined}
+          aria-describedby={message ? 'signin-hint signin-error' : 'signin-hint'}
+          value={handle}
+          onInput={(e) => setHandle((e.currentTarget as HTMLInputElement).value)}
+        />
+        <span class="field-hint" id="signin-hint">
+          For example alice.example.social or your own domain.
+        </span>
+      </PrivatePart>
+      {message ? (
+        // Everyone may see what the callback said, but while locked the page has one retry button of its own.
+        <PrivatePart when={phase.kind === 'error'}>
           <div class="state state-error" role="alert" id="signin-error">
             <p class="state-title">{message.title}</p>
             <p>{message.message}</p>
-            <button type="submit">Try again</button>
+            <PrivatePart as="span">
+              <button type="submit">Try again</button>
+            </PrivatePart>
           </div>
-        ) : null}
+        </PrivatePart>
+      ) : null}
+      <PrivatePart>
         {phase.kind === 'redirecting' ? (
           <p role="status" data-state="loading">
             {state.reauthRequired.value ? 'Opening a sign-in window…' : 'Contacting your account provider…'}
@@ -200,7 +232,7 @@ export default function SignIn() {
             Sign in
           </button>
         )}
-      </form>
-    </section>
+      </PrivatePart>
+    </form>
   );
 }

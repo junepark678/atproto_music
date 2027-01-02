@@ -17,6 +17,7 @@ import {
 } from '@atmusic/core/spa-routes';
 import { type AnyComponent, Component, type ComponentChildren } from 'preact';
 import { lazy, Route, Router, useLocation } from 'preact-iso';
+import { PublicScreen, SessionGate } from './components/session-gate';
 
 // The route table itself lives in @atmusic/core/spa-routes, so the Worker's
 // asset-miss handling (worker/src/router.ts, ADR 0004 §15 Q9) serves
@@ -31,6 +32,20 @@ export {
 type ScreenModule = { default: AnyComponent<Record<string, unknown>> };
 
 const screenLoaders = import.meta.glob<ScreenModule>('./routes/*.tsx');
+
+/** These hide only their private parts. Everything else is account data, which needs a confirmed session. */
+const PUBLIC_SCREENS: ReadonlySet<RouteModule> = new Set<RouteModule>(['feed', 'profile', 'signin']);
+
+function within(
+  Gate: typeof SessionGate | typeof PublicScreen,
+  Screen: AnyComponent<Record<string, unknown>>,
+): AnyComponent<Record<string, unknown>> {
+  return (props) => (
+    <Gate>
+      <Screen {...props} />
+    </Gate>
+  );
+}
 
 function placeholder(title: string): AnyComponent<Record<string, unknown>> {
   function Placeholder() {
@@ -56,7 +71,7 @@ export function screenFor(entry: RouteEntry): AnyComponent<Record<string, unknow
     screen = load
       ? lazy(() =>
           load().then(
-            (m) => m.default,
+            (m) => within(PUBLIC_SCREENS.has(entry.module) ? PublicScreen : SessionGate, m.default),
             (): AnyComponent<Record<string, unknown>> => ScreenLoadError,
           ),
         )
@@ -77,6 +92,7 @@ export function NotFound() {
     </section>
   );
 }
+const NotFoundScreen = within(PublicScreen, NotFound);
 
 export function ScreenLoadError() {
   return (
@@ -127,7 +143,7 @@ export function AppRouter({ onRouteChange, onScreenError }: AppRouterProps) {
       <Router onRouteChange={onRouteChange}>
         {[
           ...ROUTES.map((entry) => <Route key={entry.path} path={entry.path} component={screenFor(entry)} />),
-          <Route key="not-found" default component={NotFound} />,
+          <Route key="not-found" default component={NotFoundScreen} />,
         ]}
       </Router>
     </ScreenBoundary>

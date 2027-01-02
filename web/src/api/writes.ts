@@ -166,12 +166,12 @@ export const writes = {
     ),
 };
 
-export async function getOperation(id: string, signal?: AbortSignal): Promise<ServerOperation> {
-  const response = await sessionFetch(`/api/v1/operations/${encodeURIComponent(id)}`, {
-    credentials: 'same-origin',
-    cache: 'no-store',
-    signal,
-  });
+export async function getOperation(id: string, did: Did, signal?: AbortSignal): Promise<ServerOperation> {
+  const response = await sessionFetch(
+    `/api/v1/operations/${encodeURIComponent(id)}`,
+    { cache: 'no-store', signal },
+    did,
+  );
   if (!response.ok) throw new Error(`Operation request failed (${response.status})`);
   return decodeOperation(await response.json());
 }

@@ -18,10 +18,12 @@ import { withDueAt } from '../components/operation-status';
 import type { OutboxService } from '../components/outbox-service';
 import { usePaged } from '../components/paged';
 import { type ListItem, ScrobbleList } from '../components/scrobble-list';
+import { PrivatePart } from '../components/session-gate';
 import { useSessionHandle } from '../components/session-identity';
 import { EmptyState, ErrorState, LoadingState, SignInPrompt, StaleNotice } from '../components/state-views';
 import { useOutbox, useOutboxOps } from '../components/use-outbox';
 import { type OutboxOperation, overlayScrobbles } from '../outbox/overlay';
+import { sessionClient } from '../session/client';
 import { useAppState } from '../state/store';
 
 const SCOPES: readonly { id: FeedScope; label: string }[] = [
@@ -71,10 +73,10 @@ export default function Feed() {
         <h1 id="page-title">Feed</h1>
       </header>
       {session !== null ? (
-        <>
+        <PrivatePart>
           <NowPlayingCard api={state.api} did={session.did} owner />
           <ListeningNow key={session.did} api={state.api} viewer={session.did} />
-        </>
+        </PrivatePart>
       ) : null}
       <div class="tabs" role="tablist" aria-label="Feed scope">
         {SCOPES.map((s, index) => (
@@ -104,7 +106,9 @@ export default function Feed() {
         {scope === 'following' && session === null ? (
           <SignInPrompt>Sign in to see scrobbles from the accounts you follow.</SignInPrompt>
         ) : (
-          <FeedList key={viewer ?? scope} scope={scope} viewer={viewer} outbox={outbox} ops={ops} />
+          <PrivatePart when={viewer !== null}>
+            <FeedList key={viewer ?? scope} scope={scope} viewer={viewer} outbox={outbox} ops={ops} />
+          </PrivatePart>
         )}
       </div>
     </section>
@@ -139,9 +143,11 @@ function FeedList({ scope, viewer, outbox, ops }: FeedListProps) {
     return <ErrorState title="The feed could not be loaded." error={paged.error} onRetry={paged.retry} />;
   }
 
+  // Until the session is confirmed, a public list has the rows that a signed-out visitor gets.
+  const showHidden = sessionClient().lock.value !== 'open';
   const items: ListItem[] =
     session !== null && ops !== null
-      ? overlayScrobbles(paged.items, ops, session.did, { includePending: false }).items.map((item) =>
+      ? overlayScrobbles(paged.items, ops, session.did, { includePending: false, showHidden }).items.map((item) =>
           item.local === undefined ? item : { ...item, local: withDueAt(item.local, ops) },
         )
       : paged.items.map((scrobble) => ({ scrobble }));
@@ -157,10 +163,10 @@ function FeedList({ scope, viewer, outbox, ops }: FeedListProps) {
             <>
               No scrobbles yet.
               {state.canPublish.value && session?.status === 'active' ? (
-                <>
+                <PrivatePart as="span">
                   {' '}
                   <a href="/scrobble">Add scrobble</a>
-                </>
+                </PrivatePart>
               ) : null}
             </>
           )}

@@ -31,6 +31,9 @@
 //   web_sessions and carries no Set-Cookie. When the admitted request renewed
 //   the session, `session.renewCookie` is set; `withSessionCookie(response,
 //   session)` appends it.
+// - **Whose answer it is.** A found session is remembered for the request, so
+//   the dispatcher can name its DID in `x-atmusic-session-did` whatever the
+//   route answers (node/dispatch.ts). A 403 `csrf_failed` therefore names it too.
 
 import type { CsrfFailureReason } from './csrf';
 import { checkCsrf } from './csrf';
@@ -110,6 +113,13 @@ export function resolveRequestSession(req: Request, ctx: Pick<SessionGuardCtx, '
   return found === null ? null : ctx.sessions.renew(found);
 }
 
+const sessionDids = new WeakMap<Request, string>();
+
+/** The DID whose session cookie `requireSession` found on `req`, if any. */
+export function sessionDidOf(req: Request): string | undefined {
+  return sessionDids.get(req);
+}
+
 export function requireSession(
   req: Request,
   ctx: SessionGuardCtx,
@@ -131,6 +141,7 @@ export function requireSession(
       failure: { reason: 'no_session' },
     };
   }
+  sessionDids.set(req, found.did);
   if (isUnsafeMethod(req.method) || options.unsafe === true) {
     const check = checkCsrf(req.headers, {
       publicOrigin: ctx.publicOrigin,
