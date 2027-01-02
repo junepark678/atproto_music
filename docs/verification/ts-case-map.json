@@ -302,9 +302,10 @@
       "case": "M2.1.2/redirect_rebinding",
       "target": "packages/atproto/test/safe-fetch.test.ts › 3xx response is refused and Location is not followed",
       "also": [
-        "packages/atproto/test/doh.test.ts › mixed public+private answer set is rejected"
+        "packages/atproto/test/doh.test.ts › mixed public+private answer set is rejected",
+        "worker/test/node/policy-fetch.test.ts › a POST with a form body is sent through the pinned agent with method, headers and body bytes intact, and a lookup answer of 10.0.0.5 is refused with blocked_address before any connect"
       ],
-      "note": "DNS pinning is impossible on Workers (A5); the rebinding TOCTOU residual is probed live (W6-05)."
+      "note": "On Node, policyFetch pins the checked address at connect time; SafeFetch refuses redirects, and private DNS answers are rejected before connect."
     },
     {
       "case": "M2.1.2/fetch_bounds",
@@ -573,8 +574,11 @@
     },
     {
       "case": "M3.2.1/status_contract",
-      "target": "worker/test/http/record-status.test.ts › states indexed/pending/absent/excluded/unknown with cid and revision",
-      "note": "GET /api/v1/operations/{id} is dropped; public indexing status is GET /api/v1/records/status (N2)."
+      "target": "worker/test/node/http/writes.test.ts › GET /api/v1/operations/{id} is 200 for its owner and 404 for any other session",
+      "also": [
+        "worker/test/node/http/writes.test.ts › an HTTP delete failure hides the local record while reporting failure without claiming remote absence"
+      ],
+      "note": "Node restores the owner-bound operations route; GET /api/v1/records/status remains the separate public indexing-status route."
     },
     {
       "case": "M3.2.1/rkey_persistence",
@@ -706,7 +710,8 @@
         "worker/test/node/http/writes.test.ts › a listen already accepted under one Idempotency-Key and re-sent under another is 422 and leaves the second key unbound",
         "worker/test/node/journey/scrobbler-journey.test.ts › that scrobble is forwarded exactly once to fake Last.fm and to fake ListenBrainz, and a resend changes nothing",
         "packages/core/test/record-key.test.ts › TIDs are monotonic and valid for fixed clock and seeded random"
-      ]
+      ],
+      "note": "Distinct AT URIs at the same timestamp remain distinct indexed listens. On the write path an identical listen creates no second operation while its listen_keys row exists (ADR 0005 §7.7)."
     },
     {
       "case": "M3.4.2/kill_after_create",
@@ -1342,7 +1347,7 @@
     {
       "case": "M6.3.2/export_owner",
       "target": "worker/test/read/export.test.ts › export contains only indexed public records, attachment header, 404 for inactive",
-      "note": "Covers the public snapshot payload/data-selection portion under A9 only; this unauthenticated request does not satisfy the published owner-auth requirement (see export_auth)."
+      "note": "Under A9 the export is public for each DID, so the case checks the payload and its selection; there is no owner check (see export_auth)."
     },
     {
       "case": "M6.3.2/export_auth",
